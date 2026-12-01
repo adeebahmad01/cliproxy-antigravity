@@ -908,9 +908,15 @@ func drainACP(limit time.Duration) {
 	})
 }
 
-// runACP executes one prompt on the resident agy for cfg's account. onDelta, when set, receives
-// assistant text as it streams; returning an error from it cancels the ACP turn.
-func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
+// acpStream receives a turn's output as it streams; returning an error from either callback
+// cancels the ACP turn. Thoughts are agy's reasoning summaries, kept apart from the reply text.
+type acpStream struct {
+	onDelta   func(string) error
+	onThought func(string) error
+}
+
+// runACP executes one prompt on the resident agy for cfg's account, streaming it through stream.
+func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, stream acpStream, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -918,13 +924,16 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	defer cancel()
 
 	emitted := false
-	wrapped := func(text string) error {
-		emitted = true
-		if onDelta == nil {
-			return nil
+	forward := func(callback func(string) error) func(string) error {
+		return func(text string) error {
+			emitted = true
+			if callback == nil {
+				return nil
+			}
+			return callback(text)
 		}
-		return onDelta(text)
 	}
+	wrapped := acpStream{onDelta: forward(stream.onDelta), onThought: forward(stream.onThought)}
 	var blocks []acpPromptBlock
 	var reuse *acpConv
 	if plan.reuse != nil {
@@ -955,7 +964,7 @@ func sessionGone(err error) bool {
 
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onDelta func(string) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, stream acpStream, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	if reuse != nil {
@@ -993,7 +1002,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onDelta)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, stream)
 	if err != nil {
 		c.closeSession(sessionID)
 		return result, nil, err, retryable
@@ -1002,8 +1011,8 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
 }
 
-// runACPTurn sends one prompt on an open session and streams its reply through onDelta.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onDelta func(string) error) (agyResult, error, bool) {
+// runACPTurn sends one prompt on an open session and streams its reply and thoughts through stream.
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, stream acpStream) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -1021,12 +1030,19 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	}
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
-			if u.Kind != "agent_message_chunk" || u.Text == "" {
+			if u.Text == "" {
 				continue
 			}
-			text.WriteString(u.Text)
-			if err := onDelta(u.Text); err != nil {
-				return err
+			switch u.Kind {
+			case "agent_message_chunk":
+				text.WriteString(u.Text)
+				if err := stream.onDelta(u.Text); err != nil {
+					return err
+				}
+			case "agent_thought_chunk":
+				if err := stream.onThought(u.Text); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
