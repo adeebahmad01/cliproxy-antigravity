@@ -191,7 +191,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 			for _, call := range calls {
 				var args map[string]json.RawMessage
 				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-				b.WriteString("<invoke name=\"" + call.Function.Name + "\">\n")
+				b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
 				for _, key := range slices.Sorted(maps.Keys(args)) {
 					text := string(args[key])
 					_ = json.Unmarshal(args[key], &text)
@@ -720,7 +720,7 @@ func resolveToolName(name string, declared []string) string {
 
 // ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
 var (
-	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)">(.*?)</invoke>`)
+	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)"[^>]*>((?:\s*<parameter name="[^"]+">.*?</parameter>)*)\s*</invoke>`)
 	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
 )
 
@@ -728,12 +728,16 @@ var (
 // commands and regexes need no JSON escaping; the older JSON form is still accepted.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
 	names := toolNamesFromSpecs(tools)
-	types := map[string]map[string]struct{ Type any }{}
+	type property struct {
+		Type any
+		Enum []any
+	}
+	types := map[string]map[string]property{}
 	for _, raw := range tools {
 		var tool struct {
 			Function struct {
 				Name       string
-				Parameters struct{ Properties map[string]struct{ Type any } }
+				Parameters struct{ Properties map[string]property }
 			}
 		}
 		_ = json.Unmarshal(raw, &tool)
@@ -752,7 +756,8 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		args := map[string]any{}
 		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
 			args[param[1]] = param[2]
-			if !strings.Contains(fmt.Sprint(types[name][param[1]].Type), "string") && json.Valid([]byte(param[2])) {
+			// A schema allowing strings, by type or by a string enum value, keeps the text as is.
+			if prop := types[name][param[1]]; !strings.Contains(fmt.Sprint(prop.Type), "string") && !slices.Contains(prop.Enum, any(param[2])) && json.Valid([]byte(param[2])) {
 				args[param[1]] = json.RawMessage(param[2])
 			}
 		}

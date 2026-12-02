@@ -678,7 +678,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
 		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, "<invoke name=\"bash\">\n<parameter name=\"cmd\">ls</parameter>\n</invoke>") {
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, "<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"cmd\">ls</parameter>\n</invoke>") {
 		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
 	}
 }
@@ -1154,8 +1154,8 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 }
 
 func TestParseToolCallsInvokeFormat(t *testing.T) {
-	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}}}]}`))
-	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\">\n<parameter name=\"command\">42</parameter>\n</invoke>\n```\nSee <invoke name=\"bash\"></invoke>"
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"},"mode":{"enum":["42"]}}}}}]}`))
+	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"command\">printf '</invoke>'</parameter>\n<parameter name=\"mode\">42</parameter>\n</invoke>\n```\nSee <invoke name=\"bash\"></invoke>"
 	calls, ok := parseToolCalls(response, tools)
 	if !ok || len(calls) != 2 {
 		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
@@ -1163,8 +1163,8 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 	if calls[0].Function.Name != "bash" || calls[0].Function.Arguments != `{"command":"rg -n 'version\\s*=' \"a b\"\necho done","timeout":30}` {
 		t.Fatalf("unexpected first call: %s %s", calls[0].Function.Name, calls[0].Function.Arguments)
 	}
-	if calls[1].Function.Arguments != `{"command":"42"}` {
-		t.Fatalf("string parameter must stay a string, got %s", calls[1].Function.Arguments)
+	if calls[1].Function.Arguments != `{"command":"printf '\u003c/invoke\u003e'","mode":"42"}` {
+		t.Fatalf("a closing tag in a value or a string enum must survive, got %s", calls[1].Function.Arguments)
 	}
 	if _, ok := parseToolCalls(`Example: <invoke name="bash"></invoke>`, tools); ok {
 		t.Fatal("a block quoted inside prose must stay text")
