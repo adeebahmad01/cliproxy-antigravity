@@ -836,7 +836,7 @@ func TestACPStagesOversizedPromptAndRemovesItOnRelease(t *testing.T) {
 	}
 }
 
-func TestACPOversizedFollowUpReplaysStagedInsteadOfReusingSession(t *testing.T) {
+func TestACPOversizedFollowUpStagesNewMessagesOnReusedSession(t *testing.T) {
 	useTempStagingDir(t)
 	t.Cleanup(dropAllConvs)
 	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
@@ -856,14 +856,21 @@ func TestACPOversizedFollowUpReplaysStagedInsteadOfReusingSession(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(plan.releaseMedia)
-	if plan.reuse != nil || takeConv(key) != nil {
-		t.Fatal("an oversized follow-up must not be sent inline on the reused session")
+	if plan.reuse == nil || plan.reuse.sessionID != "sess-1" || plan.hasFull {
+		t.Fatalf("an oversized follow-up should stay on the reused session, got reuse=%+v full=%v", plan.reuse, plan.hasFull)
 	}
-	inline, _ := plan.full[0]["text"].(string)
-	staged, err := os.ReadFile(stagedPathFromHandoff(t, inline))
-	if err != nil || !strings.Contains(string(staged), blob) || !strings.Contains(string(staged), "hello") {
-		t.Fatalf("staged replay should hold the whole transcript: %v", err)
+	inline, _ := plan.follow[0]["text"].(string)
+	if len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
+		t.Fatalf("expected a short handoff prompt, got %d bytes", len(inline))
+	}
+	path := stagedPathFromHandoff(t, inline)
+	staged, err := os.ReadFile(path)
+	if err != nil || string(staged) != blob {
+		t.Fatalf("staged file should hold only the new message: %v", err)
+	}
+	plan.releaseMedia()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("staged follow-up %s should be removed after the turn, stat err=%v", path, err)
 	}
 }
 

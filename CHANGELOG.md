@@ -10,7 +10,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- `mode: acp` stages prompts over `max_prompt_bytes` like print mode instead of letting `agy` drop their tail; an oversized follow-up replays the whole transcript staged on a fresh session.
+- `mode: acp` stages prompts over `max_prompt_bytes` like print mode instead of letting `agy` drop their tail; an oversized follow-up stages only its new messages and stays on the reused session.
 
 ## [0.7.1] - 2026-11-26
 
