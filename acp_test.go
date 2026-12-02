@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -192,6 +193,15 @@ func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	modelsRaw, _ := os.ReadFile(modelLog)
 	if !strings.Contains(string(modelsRaw), "gemini-4-hydrogen-xhigh") {
 		t.Fatalf("expected xhigh model variant selected, got %q", string(modelsRaw))
+	}
+	levels := map[string][]string{}
+	accountCfg := currentConfig()
+	accountCfg.AccountHome = acctHome
+	for _, m := range discoverModels(accountCfg) {
+		levels[m.ID] = m.Thinking.Levels
+	}
+	if !reflect.DeepEqual(levels["agy/gemini-4-hydrogen"], []string{"xhigh", "max"}) || len(levels["agy/gemini-4-hydrogen-xhigh"]) != 0 {
+		t.Fatalf("effort levels should come from the model's agy variants, got %v", levels)
 	}
 	promptsRaw, _ := os.ReadFile(promptLog)
 	promptLines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")

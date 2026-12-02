@@ -389,6 +389,7 @@ func discoverModels(cfg pluginConfig) []modelInfo {
 
 func builtinCatalog() ([]modelInfo, map[string]string) {
 	models := standardBuiltinModels()
+	setEffortLevels(models)
 	nativeByID := map[string]string{
 		"agy/default":                     "",
 		"antigravity/default":             "",
@@ -518,10 +519,33 @@ func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
 	for i := range models {
 		models[i].Name = models[i].ID
 	}
+	setEffortLevels(models)
 	if discoveryComplete {
 		writeModelCatalogCache(cfg, models, nativeByID)
 	}
 	return models, nativeByID, discoveryComplete
+}
+
+// setEffortLevels lists on each base model the efforts agy offers as <base>-<effort> variants.
+// Every model gets a non-nil level list, or CLIProxyAPI fills in GPT's levels.
+func setEffortLevels(models []modelInfo) {
+	efforts := map[string]map[string]bool{}
+	for _, m := range models {
+		if base, effort, _ := splitEffortSuffix(m.ID); effort != "" {
+			if efforts[base] == nil {
+				efforts[base] = map[string]bool{}
+			}
+			efforts[base][effort] = true
+		}
+	}
+	for i := range models {
+		models[i].Thinking.Levels = []string{}
+		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+			if efforts[models[i].ID][effort] {
+				models[i].Thinking.Levels = append(models[i].Thinking.Levels, effort)
+			}
+		}
+	}
 }
 
 // mergeDiscoveredNativeMap records direct and base-slug mappings deterministically.
@@ -561,6 +585,7 @@ func normalizeCachedModelNames(models []modelInfo) []modelInfo {
 			out[i].Name = out[i].ID
 		}
 	}
+	setEffortLevels(out)
 	return out
 }
 

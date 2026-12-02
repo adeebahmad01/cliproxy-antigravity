@@ -186,6 +186,9 @@ type modelInfo struct {
 	Description                string   `json:"Description"`
 	SupportedGenerationMethods []string `json:"SupportedGenerationMethods"`
 	UserDefined                bool     `json:"UserDefined"`
+	Thinking                   struct {
+		Levels []string `json:"Levels"`
+	} `json:"Thinking"`
 }
 
 type rpcExecutorRequest struct {
