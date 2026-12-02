@@ -919,10 +919,12 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 
 	emitted := false
 	wrapped := func(u acpUpdate) error {
-		emitted = true
 		if onUpdate == nil {
+			// Non-streaming turns only collect message text, so a discarded thought must not block a retry.
+			emitted = emitted || u.Kind == "agent_message_chunk"
 			return nil
 		}
+		emitted = true
 		return onUpdate(u)
 	}
 	var blocks []acpPromptBlock
