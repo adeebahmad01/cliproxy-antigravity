@@ -55,11 +55,6 @@ type openAIFunctionCallDesc struct {
 	Arguments string `json:"arguments"`
 }
 
-type toolCallCandidate struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
-}
-
 func decodeChatRequest(raw []byte) (chatCompletionRequest, error) {
 	var req chatCompletionRequest
 	if len(raw) == 0 {
@@ -479,9 +474,7 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 	return strings.Join(parts, "\n"), nil
 }
 
-// declaredTools lists the tool specs the client advertised. Bare JSON tool
-// calls are only recovered when the request actually declared tools, so ordinary
-// prose that happens to start with "[" is never mistaken for a tool call.
+// declaredTools lists the tool specs the client advertised.
 func declaredTools(payload []byte) []json.RawMessage {
 	var req struct {
 		Tools []json.RawMessage `json:"tools"`
@@ -506,101 +499,6 @@ func toolNamesFromSpecs(tools []json.RawMessage) []string {
 		}
 	}
 	return names
-}
-
-// jsonValueEnd returns the index just past the JSON object or array that starts
-// at start, honouring strings and escapes. Tool arguments often embed markdown
-// fences or braces, so the first "```" after the opening fence is not a safe
-// terminator.
-func jsonValueEnd(s string, start int) int {
-	if start < 0 || start >= len(s) {
-		return -1
-	}
-	var open, close byte
-	switch s[start] {
-	case '{':
-		open, close = '{', '}'
-	case '[':
-		open, close = '[', ']'
-	default:
-		return -1
-	}
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(s); i++ {
-		c := s[i]
-		if inString {
-			switch {
-			case escaped:
-				escaped = false
-			case c == '\\':
-				escaped = true
-			case c == '"':
-				inString = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inString = true
-		case open:
-			depth++
-		case close:
-			depth--
-			if depth == 0 {
-				return i + 1
-			}
-		}
-	}
-	return -1
-}
-
-// payloadAfterFence returns the JSON payload that starts inside the fence whose
-// body begins at start. A fence that closes before any JSON container means the
-// block has no payload ("```json null```" followed by prose), so the search stops
-// there instead of picking up whatever follows.
-func payloadAfterFence(text string, start int) string {
-	body := text[start:]
-	brace := strings.IndexAny(body, "[{")
-	fence := strings.Index(body, "```")
-	if fence >= 0 && (brace < 0 || fence < brace) {
-		return ""
-	}
-	if brace >= 0 {
-		if end := jsonValueEnd(body, brace); end > 0 {
-			return strings.TrimSpace(body[brace:end])
-		}
-	}
-	return ""
-}
-
-// fencedToolCallPayloads returns fenced candidates in priority order: a leading
-// ```json fence first, then a ```tool_calls block. A ```tool_calls marker inside
-// a string argument of the leading payload would otherwise become the start
-// point, while a leading example block followed by a genuine tool_calls fence
-// still gets its call recovered by the second candidate.
-func fencedToolCallPayloads(text string) []string {
-	var out []string
-	add := func(payload string) {
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			return
-		}
-		for _, existing := range out {
-			if existing == payload {
-				return
-			}
-		}
-		out = append(out, payload)
-	}
-	if strings.HasPrefix(text, "```json") {
-		add(payloadAfterFence(text, len("```json")))
-	}
-	if idx := strings.Index(text, "```tool_calls"); idx >= 0 {
-		add(payloadAfterFence(text, idx+len("```tool_calls")))
-	}
-	return out
 }
 
 // compactJSON removes insignificant whitespace from valid JSON so multi-line
@@ -637,15 +535,6 @@ func normalizeArguments(raw json.RawMessage) string {
 		return compactJSON(trimmed)
 	}
 	return trimmed
-}
-
-func hasNamedToolCandidate(candidates []toolCallCandidate) bool {
-	for _, c := range candidates {
-		if strings.TrimSpace(c.Name) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // toolNameAliases maps the human names models reach for onto the tool names
@@ -725,7 +614,7 @@ var (
 )
 
 // parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
-// commands and regexes need no JSON escaping; the older JSON form is still accepted.
+// commands and regexes need no JSON escaping.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
 	names := toolNamesFromSpecs(tools)
 	types := map[string]map[string]json.RawMessage{}
@@ -739,13 +628,13 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		_ = json.Unmarshal(raw, &tool)
 		types[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
-	// Like the JSON form, calls must open the reply or follow the fence, and only back-to-back
-	// blocks count, so examples quoted in prose stay text.
+	// Calls must open the reply or follow the fence, and only back-to-back blocks count, so
+	// examples quoted in prose stay text.
 	body := strings.TrimSpace(response)
 	if _, after, ok := strings.Cut(body, "```tool_calls"); ok && !strings.HasPrefix(body, "<invoke") {
 		body = after
 	}
-	var candidates []toolCallCandidate
+	var calls []openAIToolCall
 	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {
 		body = body[len(m[0]):]
 		name := resolveToolName(m[1], names)
@@ -760,78 +649,10 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 			}
 		}
 		raw, _ := json.Marshal(args)
-		candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
+		i := len(calls)
+		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
-	if calls, ok := buildToolCalls(candidates); ok {
-		return calls, true
-	}
-	calls, ok := extractToolCalls(response, len(tools) > 0)
-	for i := range calls {
-		calls[i].Function.Name = resolveToolName(calls[i].Function.Name, names)
-	}
-	return calls, ok
-}
-
-func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
-	trimmed := strings.TrimSpace(response)
-
-	// Candidates are tried in order. A bare payload leads when tools were declared
-	// and the response opens with a JSON container: its arguments may contain a
-	// fence marker ("echo ```json"), which would otherwise be mistaken for the
-	// payload terminator. The fenced form stays as fallback so a fenced block after
-	// prose is still recovered.
-	var blocks []string
-	if allowBare && (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{")) {
-		if end := jsonValueEnd(trimmed, 0); end > 0 {
-			blocks = append(blocks, strings.TrimSpace(trimmed[:end]))
-		} else {
-			blocks = append(blocks, trimmed)
-		}
-	}
-	blocks = append(blocks, fencedToolCallPayloads(trimmed)...)
-
-	var candidates []toolCallCandidate
-	for _, block := range blocks {
-		if block == "" {
-			continue
-		}
-		var arr []toolCallCandidate
-		if err := json.Unmarshal([]byte(block), &arr); err == nil && hasNamedToolCandidate(arr) {
-			candidates = arr
-			break
-		}
-		var single toolCallCandidate
-		if errSingle := json.Unmarshal([]byte(block), &single); errSingle == nil && strings.TrimSpace(single.Name) != "" {
-			candidates = []toolCallCandidate{single}
-			break
-		}
-	}
-
-	return buildToolCalls(candidates)
-}
-
-func buildToolCalls(candidates []toolCallCandidate) ([]openAIToolCall, bool) {
-	var calls []openAIToolCall
-	for i, c := range candidates {
-		if strings.TrimSpace(c.Name) == "" {
-			continue
-		}
-		args := normalizeArguments(c.Arguments)
-		calls = append(calls, openAIToolCall{
-			Index: i,
-			ID:    fmt.Sprintf("call_%s_%d", newCallID(), i),
-			Type:  "function",
-			Function: openAIFunctionCallDesc{
-				Name:      c.Name,
-				Arguments: args,
-			},
-		})
-	}
-
-	if len(calls) == 0 {
-		return nil, false
-	}
-	return calls, true
+	return calls, len(calls) > 0
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
