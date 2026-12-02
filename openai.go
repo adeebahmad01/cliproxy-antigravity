@@ -182,7 +182,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 				b.WriteString(compactJSON(string(msg.ToolCalls)) + "\n")
 				continue
 			}
-			b.WriteString("```tool_calls\n")
+			b.WriteString("<function_calls>\n")
 			for _, call := range calls {
 				var args map[string]json.RawMessage
 				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
@@ -194,7 +194,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 				}
 				b.WriteString("</invoke>\n")
 			}
-			b.WriteString("```\n")
+			b.WriteString("</function_calls>\n")
 		}
 	}
 
@@ -215,9 +215,9 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 		b.WriteString("\n")
 	}
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
-	b.WriteString("```tool_calls\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n```\n")
-	b.WriteString("Write each value exactly as the tool should receive it, without quoting or escaping. Use JSON only for number, boolean, array and object values.\n")
-	b.WriteString("If no tool call is needed, provide your regular assistant response without the ```tool_calls code block.\n")
+	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
+	b.WriteString("String and scalar parameters are written as is, without quoting or escaping; lists and objects use JSON.\n")
+	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -320,7 +320,7 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
-		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls block described there.\n")
+		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
@@ -628,11 +628,14 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		_ = json.Unmarshal(raw, &tool)
 		types[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
-	// Calls must open the reply or follow the fence, and only back-to-back blocks count, so
-	// examples quoted in prose stay text.
+	// Calls must open the reply or follow the wrapper, and only back-to-back blocks count, so
+	// examples quoted in prose stay text. The ```tool_calls fence is the earlier wrapper.
 	body := strings.TrimSpace(response)
-	if _, after, ok := strings.Cut(body, "```tool_calls"); ok && !strings.HasPrefix(body, "<invoke") {
-		body = after
+	for _, wrapper := range []string{"<function_calls>", "```tool_calls"} {
+		if _, after, ok := strings.Cut(body, wrapper); ok && !strings.HasPrefix(body, "<invoke") {
+			body = after
+			break
+		}
 	}
 	var calls []openAIToolCall
 	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {

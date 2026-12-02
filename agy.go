@@ -1686,7 +1686,7 @@ const (
 	toolPrefixNone
 )
 
-var toolCallMarkers = []string{"```tool_calls", "<invoke"}
+var toolCallMarkers = []string{"<function_calls", "```tool_calls", "<invoke"}
 
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`").

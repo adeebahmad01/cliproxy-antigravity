@@ -6,7 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls as `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema.
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema.
 
 ### Removed
 

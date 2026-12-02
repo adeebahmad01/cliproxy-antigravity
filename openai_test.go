@@ -145,7 +145,7 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
 	raw, err := makeChatCompletion("gemini-3.8-flash-high", declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"search"}}]}`)), agyResult{
 		Status:   "SUCCESS",
-		Response: "```tool_calls\n<invoke name=\"search\">\n<parameter name=\"query\">golang</parameter>\n</invoke>\n```",
+		Response: "<function_calls>\n<invoke name=\"search\">\n<parameter name=\"query\">golang</parameter>\n</invoke>\n</function_calls>",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -527,11 +527,11 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
 	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false)
-	if strings.Contains(withoutTools, "tool_calls") {
+	if strings.Contains(withoutTools, "function_calls") {
 		t.Fatalf("did not expect tool_calls instructions when hasTools=false: %s", withoutTools)
 	}
 	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true)
-	if !strings.Contains(withTools, "tool_calls") {
+	if !strings.Contains(withTools, "function_calls") {
 		t.Fatalf("expected tool_calls instructions when hasTools=true: %s", withTools)
 	}
 }
@@ -997,7 +997,7 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 
 func TestParseToolCallsInvokeFormat(t *testing.T) {
 	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"},"mode":{"enum":["42"]},"pattern":{"anyOf":[{"type":"string"}]}}}}}]}`))
-	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"command\">printf '</invoke>'</parameter>\n<parameter name=\"mode\">42</parameter>\n<parameter name=\"pattern\">7</parameter>\n</invoke>\n```\nSee <invoke name=\"bash\"></invoke>"
+	response := "<function_calls>\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"command\">printf '</invoke>'</parameter>\n<parameter name=\"mode\">42</parameter>\n<parameter name=\"pattern\">7</parameter>\n</invoke>\n</function_calls>\nSee <invoke name=\"bash\"></invoke>"
 	calls, ok := parseToolCalls(response, tools)
 	if !ok || len(calls) != 2 {
 		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
@@ -1010,5 +1010,8 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 	}
 	if _, ok := parseToolCalls(`Example: <invoke name="bash"></invoke>`, tools); ok {
 		t.Fatal("a block quoted inside prose must stay text")
+	}
+	if calls, ok := parseToolCalls("Running it:\n```tool_calls\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n```", tools); !ok || calls[0].Function.Arguments != `{"command":"ls"}` {
+		t.Fatalf("the earlier ```tool_calls fence must still parse, got ok=%v calls=%v", ok, calls)
 	}
 }
