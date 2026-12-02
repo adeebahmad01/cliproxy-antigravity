@@ -728,16 +728,12 @@ var (
 // commands and regexes need no JSON escaping; the older JSON form is still accepted.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
 	names := toolNamesFromSpecs(tools)
-	type property struct {
-		Type any
-		Enum []any
-	}
-	types := map[string]map[string]property{}
+	types := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
 			Function struct {
 				Name       string
-				Parameters struct{ Properties map[string]property }
+				Parameters struct{ Properties map[string]json.RawMessage }
 			}
 		}
 		_ = json.Unmarshal(raw, &tool)
@@ -756,8 +752,10 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		args := map[string]any{}
 		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
 			args[param[1]] = param[2]
-			// A schema allowing strings, by type or by a string enum value, keeps the text as is.
-			if prop := types[name][param[1]]; !strings.Contains(fmt.Sprint(prop.Type), "string") && !slices.Contains(prop.Enum, any(param[2])) && json.Valid([]byte(param[2])) {
+			// ponytail: a schema naming "string" anywhere (type, anyOf, nullable) or listing the value as a
+			// string (enum, const) keeps the text as is; a quoted "string" in a description also does.
+			schema := string(types[name][param[1]])
+			if !strings.Contains(schema, `"string"`) && !strings.Contains(schema, `"`+param[2]+`"`) && json.Valid([]byte(param[2])) {
 				args[param[1]] = json.RawMessage(param[2])
 			}
 		}
