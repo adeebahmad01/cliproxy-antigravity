@@ -1347,9 +1347,9 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 		if buildErr != nil {
 			return agyExecution{}, buildErr
 		}
-		path, writeErr := writePromptFile(staged)
-		if writeErr != nil {
-			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
+		path, err := writePromptFile(staged)
+		if err != nil {
+			return agyExecution{}, err
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
 		run.prompt = fileHandoffPromptFor(path, len(staged), len(chatReq.Tools) > 0)
@@ -1620,11 +1620,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
-		if run.stagedBytes > 0 {
-			out.closeError(emptyResponseErrorForStaged(run.stagedBytes))
-		} else {
-			out.closeError(emptyResponseError())
-		}
+		out.closeError(emptyResponseErrorForStaged(run.stagedBytes))
 		return
 	}
 	if opts.HasTools && isToolCall {

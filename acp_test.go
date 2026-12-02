@@ -140,23 +140,9 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 
 	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
 	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
-	var deltas []map[string]any
+	var stream strings.Builder
 	chatStreamEmitChunk = func(_ string, chunk []byte) error {
-		data := bytes.TrimPrefix(bytes.TrimSpace(chunk), []byte("data: "))
-		if string(data) == "[DONE]" {
-			return nil
-		}
-		var parsed struct {
-			Choices []struct {
-				Delta map[string]any `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal(data, &parsed); err != nil {
-			t.Fatalf("bad chunk %q: %v", chunk, err)
-		}
-		if len(parsed.Choices) > 0 {
-			deltas = append(deltas, parsed.Choices[0].Delta)
-		}
+		stream.Write(chunk)
 		return nil
 	}
 	var closeErr error
@@ -174,22 +160,11 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 		t.Fatalf("stream closed with error: %v", closeErr)
 	}
 
-	var reasoning, content strings.Builder
-	reasoningFirst := false
-	for _, delta := range deltas {
-		if r, ok := delta["reasoning_content"].(string); ok {
-			reasoningFirst = reasoningFirst || content.Len() == 0
-			reasoning.WriteString(r)
-		}
-		if c, ok := delta["content"].(string); ok {
-			content.WriteString(c)
-		}
-	}
-	if reasoning.String() != "**Thinking** it over" || !reasoningFirst {
-		t.Fatalf("reasoning_content = %q (before content: %v), deltas %v", reasoning.String(), reasoningFirst, deltas)
-	}
-	if !strings.HasPrefix(content.String(), "acp ok (") || strings.Contains(content.String(), "Thinking") {
-		t.Fatalf("content = %q, want the reply without thoughts", content.String())
+	s := stream.String()
+	thought := strings.Index(s, `"reasoning_content":"**Thinking** it over"`)
+	reply := strings.Index(s, `"content":"acp ok (`)
+	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
+		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
 	}
 }
 
@@ -814,11 +789,7 @@ func TestACPStagesOversizedPromptAndRemovesItOnRelease(t *testing.T) {
 	useTempStagingDir(t)
 	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
 	blob := strings.Repeat("x", 30000)
-	req := rpcExecutorRequest{
-		Model:   "agy/gemini-4-hydrogen",
-		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + `"}]}`),
-	}
-	plan, err := planACP(req, agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+	plan, err := planACP(stagedRequest(t, len(blob)), agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

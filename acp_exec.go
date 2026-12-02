@@ -185,42 +185,39 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 	}
 }
 
-type acpStagedPrompt struct {
-	path  string
-	bytes int
-}
-
-// buildACPBlocks renders the full prompt. Like print mode, an oversized prompt is staged to a
-// private file that agy reads in full, since agy truncates long inline prompts from the tail;
-// the caller removes the staged file after the turn.
-func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) ([]acpPromptBlock, []string, acpStagedPrompt, error) {
+// buildFull renders the full prompt into p.full. Like print mode, an oversized prompt is staged to
+// a private file that agy reads in full, since agy truncates long inline prompts from the tail;
+// releaseMedia removes the staged file after the turn.
+func (p *acpPlan) buildFull() error {
+	chatReq, opts, cfg := p.chatReq, p.opts, p.cfg
 	var attachments []acpPromptBlock
-	var staged acpStagedPrompt
 	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
 	if err != nil {
-		return nil, nil, staged, err
+		return err
 	}
 	if cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		releaseMediaRefs(mediaPathsFromBlocks(attachments))
 		if cfg.MaxPromptAction == promptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-			return nil, nil, staged, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+			return promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
 		attachments = nil
 		full, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, true, &attachments)
 		if err != nil {
-			return nil, nil, staged, err
+			return err
 		}
-		if staged.path, err = writePromptFile(full); err != nil {
+		if p.stagedPath, err = writePromptFile(full); err != nil {
 			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			return nil, nil, acpStagedPrompt{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
+			return err
 		}
-		staged.bytes = len(full)
+		p.stagedBytes = len(full)
 		log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(full), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		prompt = fileHandoffPromptFor(staged.path, len(full), len(chatReq.Tools) > 0)
+		prompt = fileHandoffPromptFor(p.stagedPath, len(full), len(chatReq.Tools) > 0)
 	}
-	blocks := []acpPromptBlock{{"type": "text", "text": prompt}}
-	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), staged, nil
+	p.full = append([]acpPromptBlock{{"type": "text", "text": prompt}}, attachments...)
+	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
+	p.hasFull = true
+	return nil
 }
 
 func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {
@@ -230,7 +227,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	}
 	defer plan.releaseMedia()
 
-	result, conv, err := runACP(context.Background(), cfg, opts, plan, acpStream{}, nil, nil)
+	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
 		return agyResult{}, err
 	}
@@ -259,8 +256,11 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
-	onDelta := func(delta string) error {
-		streamed.WriteString(delta)
+	onUpdate := func(u acpUpdate) error {
+		if u.Kind == "agent_thought_chunk" {
+			return out.emit(map[string]any{"reasoning_content": u.Text}, nil, nil)
+		}
+		streamed.WriteString(u.Text)
 		if toolDecisionPending {
 			switch toolCallPrefixState(streamed.String()) {
 			case toolPrefixMatch:
@@ -277,9 +277,6 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		emittedLen = streamed.Len()
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
-	onThought := func(thought string) error {
-		return out.emit(map[string]any{"reasoning_content": thought}, nil, nil)
-	}
 
 	acpCtx, acpCancel := context.WithCancel(context.Background())
 	defer acpCancel()
@@ -288,7 +285,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		cfg,
 		opts,
 		plan,
-		acpStream{onDelta: onDelta, onThought: onThought},
+		onUpdate,
 		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
 		func() bool { return !out.hasSent() },
 	)
@@ -315,7 +312,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCall = isToolCall && opts.HasTools
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		out.closeError(plan.emptyResponseError())
+		out.closeError(emptyResponseErrorForStaged(plan.stagedBytes))
 		return
 	}
 	if isToolCall {

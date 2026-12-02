@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -126,22 +125,10 @@ func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, staged, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
-	if err != nil {
+	if err := p.buildFull(); err != nil {
 		return nil, err
 	}
-	p.full = full
-	p.hasFull = true
-	p.mediaRefs = append(p.mediaRefs, paths...)
-	p.stagedPath, p.stagedBytes = staged.path, staged.bytes
 	return p.full, nil
-}
-
-func (p *acpPlan) emptyResponseError() error {
-	if p.stagedBytes > 0 {
-		return emptyResponseErrorForStaged(p.stagedBytes)
-	}
-	return emptyResponseError()
 }
 
 func (p *acpPlan) releaseMedia() {
@@ -149,10 +136,8 @@ func (p *acpPlan) releaseMedia() {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
-	if p.stagedPath != "" {
-		removeStagedPrompt(p.stagedPath)
-		p.stagedPath = ""
-	}
+	removeStagedPrompt(p.stagedPath)
+	p.stagedPath = ""
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -188,20 +173,15 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if conv != nil {
 		var attachments []acpPromptBlock
 		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		oversized := err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes
-		if oversized && cfg.MaxPromptAction == promptActionError {
-			oversized = false
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
-		}
-		if err == nil && oversized {
-			// agy would cut an oversized follow-up from the tail, so stage just the new messages.
-			if path, writeErr := writePromptFile(text); writeErr != nil {
-				err = pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
-			} else {
+		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
+			if cfg.MaxPromptAction == promptActionError {
+				log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
+				err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+			} else if plan.stagedPath, err = writePromptFile(text); err == nil {
+				// agy would cut an oversized follow-up from the tail, so stage just the new messages.
 				log.Printf("cliproxy-antigravity: staged oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-				plan.stagedPath, plan.stagedBytes = path, len(text)
-				text = followUpHandoffPrompt(path, len(text), len(chatReq.Tools) > 0)
+				plan.stagedBytes = len(text)
+				text = followUpHandoffPrompt(plan.stagedPath, len(text))
 			}
 		}
 		if err != nil {
@@ -257,17 +237,12 @@ func startsWithSlash(text string) bool {
 }
 
 // followUpHandoffPrompt points a reused session at its staged new messages; the earlier
-// conversation, including any client tool contract, is already in the session.
-func followUpHandoffPrompt(path string, promptBytes int, hasTools bool) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: the newest messages of this conversation (%d bytes) are stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
-	b.WriteString("Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n")
-	if hasTools {
-		b.WriteString("When a client tool call is required, reply ONLY with the fenced tool_calls JSON block as instructed earlier in this conversation.\n")
-	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
-	return b.String()
+// conversation is already in the session, and the staged text ends with any tool reminder.
+func followUpHandoffPrompt(path string, promptBytes int) string {
+	return fmt.Sprintf("READ THIS FIRST: the newest messages of this conversation (%d bytes) are stored in the file %s .\n", promptBytes, path) +
+		"Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n" +
+		"Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n" +
+		"Do not modify files, run local commands, or inspect the machine beyond reading that file.\n"
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {

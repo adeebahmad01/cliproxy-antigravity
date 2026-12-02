@@ -243,7 +243,12 @@ func ensurePrivateStagingDir() (string, error) {
 
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
-func writePromptFile(prompt string) (string, error) {
+func writePromptFile(prompt string) (path string, err error) {
+	defer func() {
+		if err != nil {
+			err = pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
+		}
+	}()
 	base, err := ensurePrivateStagingDir()
 	if err != nil {
 		return "", err
@@ -260,7 +265,7 @@ func writePromptFile(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, "prompt.txt")
+	path = filepath.Join(dir, "prompt.txt")
 	// O_EXCL: never follow or reuse a file someone else placed here.
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -783,6 +788,9 @@ func emptyResponseError() error {
 }
 
 func emptyResponseErrorForStaged(stagedBytes int) error {
+	if stagedBytes == 0 {
+		return emptyResponseError()
+	}
 	return pRetryableError(
 		"empty_assistant_response",
 		fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
