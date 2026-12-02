@@ -487,7 +487,7 @@ func TestResolveToolNameSkipsAmbiguousNamespace(t *testing.T) {
 	}
 }
 
-func TestNormalizeToolCallsRewritesAlias(t *testing.T) {
+func TestParseToolCallsRewritesAlias(t *testing.T) {
 	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"subagent"}}]}`))
 	raw, err := makeChatCompletion("agy/test", tools, agyResult{
 		Status:   "SUCCESS",
@@ -678,7 +678,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
 		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, `<parameter name="cmd">ls</parameter>`) {
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, "<invoke name=\"bash\">\n<parameter name=\"cmd\">ls</parameter>\n</invoke>") {
 		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
 	}
 }
@@ -1163,22 +1163,13 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 	if !ok || len(calls) != 2 {
 		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
 	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
-		t.Fatal(err)
-	}
-	if calls[0].Function.Name != "bash" || args["command"] != command || args["timeout"] != float64(30) {
+	if calls[0].Function.Name != "bash" || calls[0].Function.Arguments != `{"command":"rg -n 'version\\s*=' \"a b\"\necho done","timeout":30}` {
 		t.Fatalf("unexpected first call: %s %s", calls[0].Function.Name, calls[0].Function.Arguments)
 	}
 	if calls[1].Function.Arguments != `{"command":"42"}` {
 		t.Fatalf("string parameter must stay a string, got %s", calls[1].Function.Arguments)
 	}
-
-	prompt, err := buildChatPrompt(chatCompletionRequest{Tools: tools, Messages: []chatMessage{{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]`)}}}, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(prompt, "<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>") {
-		t.Fatalf("prior tool calls must be replayed in the invoke format:\n%s", prompt)
+	if _, ok := parseToolCalls(`Example: <invoke name="bash"></invoke>`, tools); ok {
+		t.Fatal("a block quoted inside prose must stay text")
 	}
 }

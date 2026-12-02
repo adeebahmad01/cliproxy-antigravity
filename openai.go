@@ -201,10 +201,8 @@ func writeInvokeCalls(b *strings.Builder, raw json.RawMessage) {
 		_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
 		b.WriteString("<invoke name=\"" + call.Function.Name + "\">\n")
 		for _, key := range slices.Sorted(maps.Keys(args)) {
-			var text string
-			if json.Unmarshal(args[key], &text) != nil {
-				text = string(args[key])
-			}
+			text := string(args[key])
+			_ = json.Unmarshal(args[key], &text)
 			b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
 		}
 		b.WriteString("</invoke>\n")
@@ -498,32 +496,6 @@ func declaredTools(payload []byte) []json.RawMessage {
 	return req.Tools
 }
 
-// paramTypes maps each declared tool to the JSON type of its parameters.
-func paramTypes(tools []json.RawMessage) map[string]map[string]string {
-	types := map[string]map[string]string{}
-	for _, raw := range tools {
-		var tool struct {
-			Function struct {
-				Name       string `json:"name"`
-				Parameters struct {
-					Properties map[string]struct {
-						Type any `json:"type"`
-					} `json:"properties"`
-				} `json:"parameters"`
-			} `json:"function"`
-		}
-		if json.Unmarshal(raw, &tool) != nil {
-			continue
-		}
-		params := map[string]string{}
-		for name, prop := range tool.Function.Parameters.Properties {
-			params[name], _ = prop.Type.(string)
-		}
-		types[tool.Function.Name] = params
-	}
-	return types
-}
-
 // toolNamesFromSpecs extracts the advertised function names from tools[].
 func toolNamesFromSpecs(tools []json.RawMessage) []string {
 	names := make([]string, 0, len(tools))
@@ -750,7 +722,7 @@ func resolveToolName(name string, declared []string) string {
 	return trimmed
 }
 
-// ponytail: a value containing "</parameter>" or "</invoke>" ends early; such calls fall back to the JSON form.
+// ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
 var (
 	invokePattern    = regexp.MustCompile(`(?s)<invoke name="([^"]+)">(.*?)</invoke>`)
 	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
@@ -763,22 +735,37 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		return extractToolCalls(response, false)
 	}
 	names := toolNamesFromSpecs(tools)
-	types := paramTypes(tools)
-	var candidates []toolCallCandidate
-	for _, invoke := range invokePattern.FindAllStringSubmatch(response, -1) {
-		name := resolveToolName(invoke[1], names)
-		args := map[string]any{}
-		for _, param := range parameterPattern.FindAllStringSubmatch(invoke[2], -1) {
-			args[param[1]] = param[2]
-			var decoded any
-			if types[name][param[1]] != "string" && json.Unmarshal([]byte(param[2]), &decoded) == nil {
-				args[param[1]] = decoded
+	// Like the JSON form, the block must open the reply or follow the fence, so quoted examples in prose stay text.
+	body := strings.TrimSpace(response)
+	if i := strings.Index(body, "```tool_calls"); i >= 0 && !strings.HasPrefix(body, "<invoke") {
+		body = strings.TrimSpace(body[i+len("```tool_calls"):])
+	}
+	if strings.HasPrefix(body, "<invoke") {
+		types := map[string]map[string]struct{ Type any }{}
+		for _, raw := range tools {
+			var tool struct {
+				Function struct {
+					Name       string
+					Parameters struct{ Properties map[string]struct{ Type any } }
+				}
+			}
+			if json.Unmarshal(raw, &tool) == nil {
+				types[tool.Function.Name] = tool.Function.Parameters.Properties
 			}
 		}
-		raw, _ := json.Marshal(args)
-		candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
-	}
-	if len(candidates) > 0 {
+		var candidates []toolCallCandidate
+		for _, invoke := range invokePattern.FindAllStringSubmatch(body, -1) {
+			name := resolveToolName(invoke[1], names)
+			args := map[string]any{}
+			for _, param := range parameterPattern.FindAllStringSubmatch(invoke[2], -1) {
+				args[param[1]] = param[2]
+				if !strings.Contains(fmt.Sprint(types[name][param[1]].Type), "string") && json.Valid([]byte(param[2])) {
+					args[param[1]] = json.RawMessage(param[2])
+				}
+			}
+			raw, _ := json.Marshal(args)
+			candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
+		}
 		return buildToolCalls(candidates)
 	}
 	calls, ok := extractToolCalls(response, true)
