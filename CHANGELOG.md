@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls as `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema. The JSON form is still accepted.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed

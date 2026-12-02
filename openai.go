@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -178,12 +181,35 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
 			b.WriteString("Prior assistant tool calls:\n")
-			b.WriteString(compactJSON(string(msg.ToolCalls)))
-			b.WriteByte('\n')
+			writeInvokeCalls(&b, msg.ToolCalls)
 		}
 	}
 
 	return b.String(), nil
+}
+
+// writeInvokeCalls replays earlier tool calls in the format the model is asked to answer in.
+func writeInvokeCalls(b *strings.Builder, raw json.RawMessage) {
+	var calls []openAIToolCall
+	if json.Unmarshal(raw, &calls) != nil {
+		b.WriteString(compactJSON(string(raw)) + "\n")
+		return
+	}
+	b.WriteString("```tool_calls\n")
+	for _, call := range calls {
+		var args map[string]json.RawMessage
+		_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+		b.WriteString("<invoke name=\"" + call.Function.Name + "\">\n")
+		for _, key := range slices.Sorted(maps.Keys(args)) {
+			var text string
+			if json.Unmarshal(args[key], &text) != nil {
+				text = string(args[key])
+			}
+			b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
+		}
+		b.WriteString("</invoke>\n")
+	}
+	b.WriteString("```\n")
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -199,8 +225,9 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 		b.WriteString(strings.Join(names, ", "))
 		b.WriteString("\n")
 	}
-	b.WriteString("\nIf a client tool call is needed, reply ONLY with a JSON block in this exact markdown code fence:\n")
-	b.WriteString("```tool_calls\n[\n  {\n    \"name\": \"tool_name\",\n    \"arguments\": { ... }\n  }\n]\n```\n")
+	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
+	b.WriteString("```tool_calls\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n```\n")
+	b.WriteString("Write each value exactly as the tool should receive it, without quoting or escaping. Use JSON only for number, boolean, array and object values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without the ```tool_calls code block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
@@ -304,7 +331,7 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
-		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls block described there.\n")
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
@@ -458,17 +485,43 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 	return strings.Join(parts, "\n"), nil
 }
 
-// declaredToolNames lists the tool names the client advertised. Bare JSON tool
+// declaredTools lists the tool specs the client advertised. Bare JSON tool
 // calls are only recovered when the request actually declared tools, so ordinary
 // prose that happens to start with "[" is never mistaken for a tool call.
-func declaredToolNames(payload []byte) []string {
+func declaredTools(payload []byte) []json.RawMessage {
 	var req struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(payload, &req); err != nil {
 		return nil
 	}
-	return toolNamesFromSpecs(req.Tools)
+	return req.Tools
+}
+
+// paramTypes maps each declared tool to the JSON type of its parameters.
+func paramTypes(tools []json.RawMessage) map[string]map[string]string {
+	types := map[string]map[string]string{}
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name       string `json:"name"`
+				Parameters struct {
+					Properties map[string]struct {
+						Type any `json:"type"`
+					} `json:"properties"`
+				} `json:"parameters"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &tool) != nil {
+			continue
+		}
+		params := map[string]string{}
+		for name, prop := range tool.Function.Parameters.Properties {
+			params[name], _ = prop.Type.(string)
+		}
+		types[tool.Function.Name] = params
+	}
+	return types
 }
 
 // toolNamesFromSpecs extracts the advertised function names from tools[].
@@ -697,14 +750,42 @@ func resolveToolName(name string, declared []string) string {
 	return trimmed
 }
 
-func normalizeToolCalls(calls []openAIToolCall, declared []string) []openAIToolCall {
-	if len(declared) == 0 {
-		return calls
+// ponytail: a value containing "</parameter>" or "</invoke>" ends early; such calls fall back to the JSON form.
+var (
+	invokePattern    = regexp.MustCompile(`(?s)<invoke name="([^"]+)">(.*?)</invoke>`)
+	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
+)
+
+// parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
+// commands and regexes need no JSON escaping; the older JSON form is still accepted.
+func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
+	if len(tools) == 0 {
+		return extractToolCalls(response, false)
 	}
+	names := toolNamesFromSpecs(tools)
+	types := paramTypes(tools)
+	var candidates []toolCallCandidate
+	for _, invoke := range invokePattern.FindAllStringSubmatch(response, -1) {
+		name := resolveToolName(invoke[1], names)
+		args := map[string]any{}
+		for _, param := range parameterPattern.FindAllStringSubmatch(invoke[2], -1) {
+			args[param[1]] = param[2]
+			var decoded any
+			if types[name][param[1]] != "string" && json.Unmarshal([]byte(param[2]), &decoded) == nil {
+				args[param[1]] = decoded
+			}
+		}
+		raw, _ := json.Marshal(args)
+		candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
+	}
+	if len(candidates) > 0 {
+		return buildToolCalls(candidates)
+	}
+	calls, ok := extractToolCalls(response, true)
 	for i := range calls {
-		calls[i].Function.Name = resolveToolName(calls[i].Function.Name, declared)
+		calls[i].Function.Name = resolveToolName(calls[i].Function.Name, names)
 	}
-	return calls
+	return calls, ok
 }
 
 func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
@@ -742,10 +823,10 @@ func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) 
 		}
 	}
 
-	if len(candidates) == 0 {
-		return nil, false
-	}
+	return buildToolCalls(candidates)
+}
 
+func buildToolCalls(candidates []toolCallCandidate) ([]openAIToolCall, bool) {
 	var calls []openAIToolCall
 	for i, c := range candidates {
 		if strings.TrimSpace(c.Name) == "" {
@@ -853,10 +934,9 @@ func estimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
-func makeChatCompletion(requestedModel string, declared []string, result agyResult) ([]byte, error) {
+func makeChatCompletion(requestedModel string, tools []json.RawMessage, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}

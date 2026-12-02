@@ -351,11 +351,11 @@ func TestStreamWantsUsage(t *testing.T) {
 
 func TestDeclaredToolNames(t *testing.T) {
 	payload := []byte(`{"tools":[{"type":"function","function":{"name":"bash"}},{"type":"function","function":{"name":"subagent"}}]}`)
-	got := declaredToolNames(payload)
+	got := toolNamesFromSpecs(declaredTools(payload))
 	if len(got) != 2 || got[0] != "bash" || got[1] != "subagent" {
-		t.Fatalf("declaredToolNames = %v", got)
+		t.Fatalf("declaredTools names = %v", got)
 	}
-	if names := declaredToolNames([]byte(`{"model":"agy/default"}`)); len(names) != 0 {
+	if names := declaredTools([]byte(`{"model":"agy/default"}`)); len(names) != 0 {
 		t.Fatalf("expected no names, got %v", names)
 	}
 }
@@ -488,7 +488,8 @@ func TestResolveToolNameSkipsAmbiguousNamespace(t *testing.T) {
 }
 
 func TestNormalizeToolCallsRewritesAlias(t *testing.T) {
-	raw, err := makeChatCompletion("agy/test", []string{"read", "subagent"}, agyResult{
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"subagent"}}]}`))
+	raw, err := makeChatCompletion("agy/test", tools, agyResult{
 		Status:   "SUCCESS",
 		Response: "```tool_calls\n[{\"name\":\"Agent\",\"arguments\":{\"agent\":\"scout\",\"task\":\"look\"}}]\n```",
 	})
@@ -677,7 +678,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
 		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, `"id":"call_1"`) {
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, `<parameter name="cmd">ls</parameter>`) {
 		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
 	}
 }
@@ -1149,5 +1150,35 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 	defer mu.Unlock()
 	if !errors.Is(closedErr, emitErr) {
 		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
+	}
+}
+
+// Values inside <parameter> are taken verbatim, so a regex like \s or a quote never
+// needs JSON escaping and cannot break the call.
+func TestParseToolCallsInvokeFormat(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}}}]}`))
+	command := "rg -n 'version\\s*=' \"a b\"\necho done"
+	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">" + command + "</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\">\n<parameter name=\"command\">42</parameter>\n</invoke>\n```"
+	calls, ok := parseToolCalls(response, tools)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if calls[0].Function.Name != "bash" || args["command"] != command || args["timeout"] != float64(30) {
+		t.Fatalf("unexpected first call: %s %s", calls[0].Function.Name, calls[0].Function.Arguments)
+	}
+	if calls[1].Function.Arguments != `{"command":"42"}` {
+		t.Fatalf("string parameter must stay a string, got %s", calls[1].Function.Arguments)
+	}
+
+	prompt, err := buildChatPrompt(chatCompletionRequest{Tools: tools, Messages: []chatMessage{{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]`)}}}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>") {
+		t.Fatalf("prior tool calls must be replayed in the invoke format:\n%s", prompt)
 	}
 }

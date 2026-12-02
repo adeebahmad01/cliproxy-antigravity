@@ -1381,7 +1381,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+		payload, err := makeChatCompletion(req.Model, declaredTools(req.Payload), result)
 		if err != nil {
 			return executorResponse{}, err
 		}
@@ -1418,7 +1418,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
 
-	payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+	payload, err := makeChatCompletion(req.Model, declaredTools(req.Payload), result)
 	if err != nil {
 		var pe *pluginError
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1614,8 +1614,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		fullResponse = streamedText.String()
 	}
 
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
-	toolCalls = normalizeToolCalls(toolCalls, declaredToolNames(req.Payload))
+	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
@@ -1687,7 +1686,7 @@ const (
 	toolPrefixNone
 )
 
-var toolCallMarkers = []string{"```tool_calls", "```json", "[", "{"}
+var toolCallMarkers = []string{"```tool_calls", "```json", "<invoke", "[", "{"}
 
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`").
