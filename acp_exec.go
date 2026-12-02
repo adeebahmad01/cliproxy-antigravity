@@ -206,6 +206,7 @@ func (p *acpPlan) buildFull() error {
 		if err != nil {
 			return err
 		}
+		removeStagedPrompt(p.stagedPath)
 		if p.stagedPath, err = writePromptFile(full); err != nil {
 			releaseMediaRefs(mediaPathsFromBlocks(attachments))
 			return err

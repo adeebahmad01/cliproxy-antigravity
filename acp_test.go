@@ -839,9 +839,20 @@ func TestACPOversizedFollowUpStagesNewMessagesOnReusedSession(t *testing.T) {
 	if err != nil || string(staged) != blob {
 		t.Fatalf("staged file should hold only the new message: %v", err)
 	}
-	plan.releaseMedia()
+
+	// The reused session died, so runACP replays the full prompt, which stages it again.
+	full, err := plan.ensureFull()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("staged follow-up %s should be removed after the turn, stat err=%v", path, err)
+		t.Fatalf("staged follow-up %s should be removed when the full replay restages, stat err=%v", path, err)
+	}
+	fullText, _ := full[0]["text"].(string)
+	fullPath := stagedPathFromHandoff(t, fullText)
+	plan.releaseMedia()
+	if _, err := os.Stat(fullPath); !os.IsNotExist(err) {
+		t.Fatalf("staged replay %s should be removed after the turn, stat err=%v", fullPath, err)
 	}
 }
 
