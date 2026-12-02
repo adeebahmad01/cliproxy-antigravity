@@ -181,33 +181,29 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
 			b.WriteString("Prior assistant tool calls:\n")
-			writeInvokeCalls(&b, msg.ToolCalls)
+			// Replayed in the format the model is asked to answer in.
+			var calls []openAIToolCall
+			if json.Unmarshal(msg.ToolCalls, &calls) != nil {
+				b.WriteString(compactJSON(string(msg.ToolCalls)) + "\n")
+				continue
+			}
+			b.WriteString("```tool_calls\n")
+			for _, call := range calls {
+				var args map[string]json.RawMessage
+				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+				b.WriteString("<invoke name=\"" + call.Function.Name + "\">\n")
+				for _, key := range slices.Sorted(maps.Keys(args)) {
+					text := string(args[key])
+					_ = json.Unmarshal(args[key], &text)
+					b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
+				}
+				b.WriteString("</invoke>\n")
+			}
+			b.WriteString("```\n")
 		}
 	}
 
 	return b.String(), nil
-}
-
-// writeInvokeCalls replays earlier tool calls in the format the model is asked to answer in.
-func writeInvokeCalls(b *strings.Builder, raw json.RawMessage) {
-	var calls []openAIToolCall
-	if json.Unmarshal(raw, &calls) != nil {
-		b.WriteString(compactJSON(string(raw)) + "\n")
-		return
-	}
-	b.WriteString("```tool_calls\n")
-	for _, call := range calls {
-		var args map[string]json.RawMessage
-		_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
-		b.WriteString("<invoke name=\"" + call.Function.Name + "\">\n")
-		for _, key := range slices.Sorted(maps.Keys(args)) {
-			text := string(args[key])
-			_ = json.Unmarshal(args[key], &text)
-			b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
-		}
-		b.WriteString("</invoke>\n")
-	}
-	b.WriteString("```\n")
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -724,51 +720,49 @@ func resolveToolName(name string, declared []string) string {
 
 // ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
 var (
-	invokePattern    = regexp.MustCompile(`(?s)<invoke name="([^"]+)">(.*?)</invoke>`)
+	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)">(.*?)</invoke>`)
 	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
 )
 
 // parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
 // commands and regexes need no JSON escaping; the older JSON form is still accepted.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
-	if len(tools) == 0 {
-		return extractToolCalls(response, false)
-	}
 	names := toolNamesFromSpecs(tools)
-	// Like the JSON form, the block must open the reply or follow the fence, so quoted examples in prose stay text.
+	types := map[string]map[string]struct{ Type any }{}
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name       string
+				Parameters struct{ Properties map[string]struct{ Type any } }
+			}
+		}
+		_ = json.Unmarshal(raw, &tool)
+		types[tool.Function.Name] = tool.Function.Parameters.Properties
+	}
+	// Like the JSON form, calls must open the reply or follow the fence, and only back-to-back
+	// blocks count, so examples quoted in prose stay text.
 	body := strings.TrimSpace(response)
-	if i := strings.Index(body, "```tool_calls"); i >= 0 && !strings.HasPrefix(body, "<invoke") {
-		body = strings.TrimSpace(body[i+len("```tool_calls"):])
+	if _, after, ok := strings.Cut(body, "```tool_calls"); ok && !strings.HasPrefix(body, "<invoke") {
+		body = after
 	}
-	if strings.HasPrefix(body, "<invoke") {
-		types := map[string]map[string]struct{ Type any }{}
-		for _, raw := range tools {
-			var tool struct {
-				Function struct {
-					Name       string
-					Parameters struct{ Properties map[string]struct{ Type any } }
-				}
-			}
-			if json.Unmarshal(raw, &tool) == nil {
-				types[tool.Function.Name] = tool.Function.Parameters.Properties
+	var candidates []toolCallCandidate
+	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {
+		body = body[len(m[0]):]
+		name := resolveToolName(m[1], names)
+		args := map[string]any{}
+		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
+			args[param[1]] = param[2]
+			if !strings.Contains(fmt.Sprint(types[name][param[1]].Type), "string") && json.Valid([]byte(param[2])) {
+				args[param[1]] = json.RawMessage(param[2])
 			}
 		}
-		var candidates []toolCallCandidate
-		for _, invoke := range invokePattern.FindAllStringSubmatch(body, -1) {
-			name := resolveToolName(invoke[1], names)
-			args := map[string]any{}
-			for _, param := range parameterPattern.FindAllStringSubmatch(invoke[2], -1) {
-				args[param[1]] = param[2]
-				if !strings.Contains(fmt.Sprint(types[name][param[1]].Type), "string") && json.Valid([]byte(param[2])) {
-					args[param[1]] = json.RawMessage(param[2])
-				}
-			}
-			raw, _ := json.Marshal(args)
-			candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
-		}
-		return buildToolCalls(candidates)
+		raw, _ := json.Marshal(args)
+		candidates = append(candidates, toolCallCandidate{Name: name, Arguments: raw})
 	}
-	calls, ok := extractToolCalls(response, true)
+	if calls, ok := buildToolCalls(candidates); ok {
+		return calls, true
+	}
+	calls, ok := extractToolCalls(response, len(tools) > 0)
 	for i := range calls {
 		calls[i].Function.Name = resolveToolName(calls[i].Function.Name, names)
 	}

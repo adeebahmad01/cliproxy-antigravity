@@ -1153,12 +1153,9 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 	}
 }
 
-// Values inside <parameter> are taken verbatim, so a regex like \s or a quote never
-// needs JSON escaping and cannot break the call.
 func TestParseToolCallsInvokeFormat(t *testing.T) {
 	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"}}}}}]}`))
-	command := "rg -n 'version\\s*=' \"a b\"\necho done"
-	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">" + command + "</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\">\n<parameter name=\"command\">42</parameter>\n</invoke>\n```"
+	response := "```tool_calls\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\">\n<parameter name=\"command\">42</parameter>\n</invoke>\n```\nSee <invoke name=\"bash\"></invoke>"
 	calls, ok := parseToolCalls(response, tools)
 	if !ok || len(calls) != 2 {
 		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
@@ -1171,5 +1168,8 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 	}
 	if _, ok := parseToolCalls(`Example: <invoke name="bash"></invoke>`, tools); ok {
 		t.Fatal("a block quoted inside prose must stay text")
+	}
+	if calls, ok := parseToolCalls("[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo ```tool_calls <invoke\"}}]", tools); !ok || len(calls) != 1 {
+		t.Fatalf("a JSON call quoting the fence must still parse, got ok=%v calls=%v", ok, calls)
 	}
 }
