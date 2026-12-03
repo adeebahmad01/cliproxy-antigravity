@@ -30,6 +30,7 @@ type pluginConfig struct {
 	MaxPromptBytes          int
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
+	ACPPoolSize             int
 	Mode                    string
 	ConvDebugFile           string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
@@ -47,6 +48,7 @@ func defaultConfig() pluginConfig {
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
 		Mode:                    modePrint,
+		ACPPoolSize:             4,
 	}
 }
 
@@ -76,12 +78,15 @@ func setConfig(cfg pluginConfig) {
 	old := configState.value
 	configState.value = cfg
 	var detached []*acpClient
-	if acpSettingsChanged(old, cfg) {
+	settingsChanged := acpSettingsChanged(old, cfg)
+	if settingsChanged || old.ACPPoolSize > cfg.ACPPoolSize {
 		detached = detachACPGeneration()
 	}
 	configState.Unlock()
-	if len(detached) > 0 {
+	if settingsChanged {
 		closeDetachedACP(detached)
+	} else {
+		drainDetachedACP(detached)
 	}
 	invalidateModels()
 	invalidateLimits()
@@ -412,6 +417,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			} else {
 				cfg.StreamKeepaliveInterval = value
 			}
+		case "acp_pool_size":
+			size, err := strconv.Atoi(value)
+			if err != nil || size < 1 || size > 16 {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_pool_size must be an integer from 1 to 16", lineNo+1)
+			}
+			cfg.ACPPoolSize = size
 		case "mode":
 			mode := strings.ToLower(value)
 			if mode != modeACP && mode != modePrint {

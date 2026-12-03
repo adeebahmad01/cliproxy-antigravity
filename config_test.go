@@ -42,6 +42,20 @@ store:
 	}
 }
 
+func TestConfigACPPoolSize(t *testing.T) {
+	for input, want := range map[string]int{"": 4, "1": 1, "7": 7, "16": 16} {
+		cfg, err := parsePluginConfig([]byte("acp_pool_size: " + input))
+		if err != nil || cfg.ACPPoolSize != want {
+			t.Errorf("size %q: got %d, %v; want %d", input, cfg.ACPPoolSize, err, want)
+		}
+	}
+	for _, input := range []string{"-1", "0", "17", "1.5", "four"} {
+		if _, err := parsePluginConfig([]byte("acp_pool_size: " + input)); err == nil {
+			t.Errorf("accepted size %q", input)
+		}
+	}
+}
+
 func TestParsePluginConfigRejectsBadTimeout(t *testing.T) {
 	if _, err := parsePluginConfig([]byte("print_timeout: forever\n")); err == nil {
 		t.Fatal("expected invalid timeout error")

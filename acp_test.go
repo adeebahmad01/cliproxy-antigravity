@@ -203,6 +203,151 @@ func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	}
 }
 
+func TestACPPoolRoutesConcurrentTurns(t *testing.T) {
+	for _, size := range []int{1, 4} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			cfg, pidLog, _, _ := setupFakeACP(t)
+			cfg.ACPPoolSize = size
+			acquire := func() *acpClient {
+				t.Helper()
+				c, err := acquireACP(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			first := acquire()
+			first.busy.Add(-1)
+			if c := acquire(); c != first {
+				t.Fatal("idle worker was not reused")
+			}
+			first.busy.Add(-1)
+			type lease struct {
+				c   *acpClient
+				err error
+			}
+			leases := make(chan lease, size*3)
+			for range cap(leases) {
+				go func() { c, err := acquireACP(cfg); leases <- lease{c, err} }()
+			}
+			counts := make(map[*acpClient]int64)
+			for range cap(leases) {
+				l := <-leases
+				if l.err != nil {
+					t.Fatal(l.err)
+				}
+				counts[l.c]++
+			}
+			if len(counts) != size {
+				t.Fatalf("got %d workers, want %d", len(counts), size)
+			}
+			raw, err := os.ReadFile(pidLog)
+			if err != nil || len(strings.Fields(string(raw))) != size {
+				t.Fatalf("process starts = %q, err=%v", raw, err)
+			}
+			for c, n := range counts {
+				if c.busy.Load() != n {
+					t.Errorf("busy=%d; want %d", c.busy.Load(), n)
+				}
+				c.busy.Add(-n)
+			}
+			if size > 1 {
+				for c := range counts {
+					c.busy.Store(3)
+				}
+				first.busy.Store(1)
+				if c := acquire(); c != first {
+					t.Fatal("did not select least-busy worker at capacity")
+				}
+			}
+			retireAllACP()
+			for c := range counts {
+				if c.alive() {
+					t.Fatal("worker survived shutdown")
+				}
+			}
+		})
+	}
+}
+
+func TestACPPoolShrinkDrainsBusyWorkers(t *testing.T) {
+	cfg, _, _, _ := setupFakeACP(t)
+	a, err := acquireACP(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := acquireACP(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ACPPoolSize = 1
+	setConfig(cfg)
+	if c := livePooledACP(cfg); c != nil {
+		t.Fatal("detached worker still available")
+	}
+	if !a.alive() || !b.alive() {
+		t.Fatal("shrink interrupted busy turns")
+	}
+	a.busy.Add(-1)
+	b.busy.Add(-1)
+	timeout := time.After(3 * time.Second)
+	for _, c := range []*acpClient{a, b} {
+		select {
+		case <-c.dead:
+		case <-timeout:
+			t.Fatal("detached worker did not retire")
+		}
+	}
+}
+
+func TestACPPoolShutdownDuringStartup(t *testing.T) {
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.ACPPoolSize = 2
+	blocked := strings.Replace(fakeACPAgy, "    initialize)", "    initialize)\n      IFS= read -r ignored || exit 1", 1)
+	if err := os.WriteFile(cfg.BinaryPath, []byte(blocked), 0755); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 3)
+	for range cap(done) {
+		go func() { _, err := acquireACP(cfg); done <- err }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var starting []*acpClient
+	for time.Now().Before(deadline) {
+		acpPool.Lock()
+		if len(acpPool.temps) == cfg.ACPPoolSize {
+			for c := range acpPool.temps {
+				starting = append(starting, c)
+			}
+		}
+		acpPool.Unlock()
+		if len(starting) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	retireAllACP()
+	if len(starting) != cfg.ACPPoolSize {
+		t.Fatalf("only %d parallel startups", len(starting))
+	}
+	timeout := time.After(5 * time.Second)
+	for range cap(done) {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("acquired retired worker")
+			}
+		case <-timeout:
+			t.Fatal("acquisition blocked after shutdown")
+		}
+	}
+	for _, c := range starting {
+		if c.alive() {
+			t.Fatal("startup survived shutdown")
+		}
+	}
+}
+
 func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Mode = modeACP
@@ -276,11 +421,11 @@ func TestACPRetiresDisabledAndLastAccountWithoutKillingBusyTurns(t *testing.T) {
 	residentA, residentB := fakeRes(a), fakeRes(b)
 	residentB.busy.Store(1)
 	acpPool.Lock()
-	acpPool.clients = map[string]*acpClient{residentA.key: residentA, residentB.key: residentB}
+	acpPool.workers = map[string]*acpWorkers{residentA.key: {home: a, clients: []*acpClient{residentA}}, residentB.key: {home: b, clients: []*acpClient{residentB}}}
 	acpPool.Unlock()
 	t.Cleanup(func() {
 		acpPool.Lock()
-		acpPool.clients = map[string]*acpClient{}
+		acpPool.workers = map[string]*acpWorkers{}
 		acpPool.Unlock()
 	})
 

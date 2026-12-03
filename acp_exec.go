@@ -356,8 +356,8 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 			temp.shutdown(errors.New("discovery finished"))
 		}()
 		c = temp
+		c.busy.Add(1)
 	}
-	c.busy.Add(1)
 	defer c.busy.Add(-1)
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()

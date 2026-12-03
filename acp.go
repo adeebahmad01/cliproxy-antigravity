@@ -13,14 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-// Resident `agy acp` mode: one long-lived agy process per account home serves requests
-// through ACP sessions so sign-in, config fetches, and process startup are paid once.
 
 const (
 	acpInitTimeout      = 30 * time.Second
@@ -160,21 +158,31 @@ func (t *tailBuffer) String() string {
 	return string(t.buf)
 }
 
-type acpStart struct {
-	home   string
-	done   chan struct{}
-	client *acpClient
-	err    error
+type acpWorkers struct {
+	home     string
+	clients  []*acpClient
+	starting int
+	changed  *sync.Cond
+}
+
+// Called under the pool lock so a fresh turn can reserve its worker before another selects it.
+func (w *acpWorkers) leastBusy() *acpClient {
+	w.clients = slices.DeleteFunc(w.clients, func(c *acpClient) bool { return !c.alive() })
+	var best *acpClient
+	for _, c := range w.clients {
+		if best == nil || c.busy.Load() < best.busy.Load() {
+			best = c
+		}
+	}
+	return best
 }
 
 var acpPool = struct {
 	sync.Mutex
-	generation uint64
-	retired    bool
-	clients    map[string]*acpClient
-	starting   map[string]*acpStart
-	temps      map[*acpClient]struct{}
-}{clients: map[string]*acpClient{}, starting: map[string]*acpStart{}, temps: map[*acpClient]struct{}{}}
+	retired bool
+	workers map[string]*acpWorkers
+	temps   map[*acpClient]struct{}
+}{workers: map[string]*acpWorkers{}, temps: map[*acpClient]struct{}{}}
 
 func untrackTempACP(c *acpClient) {
 	if c == nil {
@@ -252,112 +260,119 @@ func resolveSessionWorkdir(workdir string) string {
 	return string(filepath.Separator)
 }
 
-// acquireACP returns the live resident client for cfg's account, starting one when needed.
+// acquireACP reserves one turn; the caller must decrement busy when it finishes.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	key := acpPoolKey(cfg)
 	acpPool.Lock()
+	defer acpPool.Unlock()
 	if acpPool.retired {
-		acpPool.Unlock()
 		return nil, pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 	}
-	if c := acpPool.clients[key]; c != nil && c.alive() {
-		acpPool.Unlock()
-		return c, nil
+	w := acpPool.workers[key]
+	if w == nil {
+		w = &acpWorkers{home: cfg.AccountHome, changed: sync.NewCond(&acpPool.Mutex)}
+		acpPool.workers[key] = w
 	}
-	if pending := acpPool.starting[key]; pending != nil {
-		acpPool.Unlock()
-		<-pending.done
-		return pending.client, pending.err
-	}
-	gen := acpPool.generation
-	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
-	acpPool.starting[key] = pending
-	acpPool.Unlock()
-
-	client, err := startACP(cfg, key, false)
-
-	acpPool.Lock()
-	delete(acpPool.temps, client)
-	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
-	if acpPool.starting[key] == pending {
-		delete(acpPool.starting, key)
-	}
-	if err == nil && !stillValid {
-		err = pRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
-		if client != nil {
-			go client.shutdown(err)
-			client = nil
+	for acpPool.workers[key] == w {
+		best := w.leastBusy()
+		full := len(w.clients)+w.starting >= max(1, cfg.ACPPoolSize)
+		if best != nil && (best.busy.Load() == 0 || full) {
+			best.busy.Add(1)
+			return best, nil
 		}
+		if full {
+			w.changed.Wait()
+			continue
+		}
+		w.starting++
+		acpPool.Unlock()
+		client, err := startACP(cfg, key, false)
+		acpPool.Lock()
+		w.starting--
+		w.changed.Broadcast()
+		delete(acpPool.temps, client)
+		if err != nil {
+			if len(w.clients) == 0 && w.starting == 0 && acpPool.workers[key] == w {
+				delete(acpPool.workers, key)
+			}
+			return nil, err
+		}
+		if acpPool.workers[key] != w {
+			client.shutdown(errors.New("agy acp pool invalidated"))
+			break
+		}
+		client.busy.Add(1)
+		w.clients = append(w.clients, client)
+		return client, nil
 	}
-	if err == nil && stillValid {
-		acpPool.clients[key] = client
-	}
-	pending.client, pending.err = client, err
-	acpPool.Unlock()
-	close(pending.done)
-	return pending.client, pending.err
+	return nil, pRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
 }
 
-// retireACPExcept closes the residents of homes outside keep once their turns finish.
+// detachWorkersLocked keeps draining clients visible to plugin shutdown.
+func detachWorkersLocked(keep map[string]bool) []*acpClient {
+	var detached []*acpClient
+	for key, w := range acpPool.workers {
+		if keep[w.home] {
+			continue
+		}
+		delete(acpPool.workers, key)
+		if w.starting > 0 {
+			w.changed.Broadcast()
+		}
+		for _, c := range w.clients {
+			acpPool.temps[c] = struct{}{}
+		}
+		detached = append(detached, w.clients...)
+	}
+	return detached
+}
+
 func retireACPExcept(keep map[string]bool) {
-	var retired []*acpClient
 	acpPool.Lock()
-	for key, pending := range acpPool.starting {
-		if !keep[pending.home] {
-			delete(acpPool.starting, key)
-		}
-	}
-	for key, c := range acpPool.clients {
-		if !keep[c.home] {
-			delete(acpPool.clients, key)
-			retired = append(retired, c)
-		}
-	}
+	detached := detachWorkersLocked(keep)
 	acpPool.Unlock()
-	for _, c := range retired {
-		c := c
+	drainDetachedACP(detached)
+}
+
+func drainDetachedACP(clients []*acpClient) {
+	for _, c := range clients {
 		safeGo("retireACP", func() {
-			for c.busy.Load() > 0 {
+			for c.alive() && c.busy.Load() > 0 {
 				time.Sleep(time.Second)
 			}
-			c.shutdown(errors.New("agy acp account disabled"))
+			if c.alive() {
+				c.shutdown(errors.New("agy acp pool retired"))
+			}
+			untrackTempACP(c)
 		})
 	}
 }
 
-// livePooledACP returns the running resident for cfg's account, or nil when there is none.
+// livePooledACP reserves an existing worker for discovery without growing the pool.
 func livePooledACP(cfg pluginConfig) *acpClient {
 	acpPool.Lock()
 	defer acpPool.Unlock()
-	if acpPool.retired {
-		return nil
-	}
-	if c := acpPool.clients[acpPoolKey(cfg)]; c != nil && c.alive() {
-		return c
+	if w := acpPool.workers[acpPoolKey(cfg)]; w != nil {
+		if c := w.leastBusy(); c != nil {
+			c.busy.Add(1)
+			return c
+		}
 	}
 	return nil
 }
 
-// detachACPGeneration increments the pool generation and returns residents from the
-// previous generation so config reloads never kill residents created for the new config.
 func detachACPGeneration() []*acpClient {
 	acpPool.Lock()
-	acpPool.generation++
-	clients := acpPool.clients
-	acpPool.clients = map[string]*acpClient{}
-	acpPool.starting = map[string]*acpStart{}
+	clients := detachWorkersLocked(nil)
 	acpPool.Unlock()
 	dropAllConvs()
-	out := make([]*acpClient, 0, len(clients))
-	for _, c := range clients {
-		out = append(out, c)
-	}
-	return out
+	return clients
 }
 
 func closeDetachedACP(clients []*acpClient) {
 	for _, c := range clients {
 		c.shutdown(errors.New("agy acp pool closed"))
+		untrackTempACP(c)
 	}
 }
 
@@ -372,17 +387,11 @@ func retireAllACP() {
 
 	acpPool.Lock()
 	acpPool.retired = true
-	acpPool.generation++
-	clients := acpPool.clients
+	detachWorkersLocked(nil)
 	temps := acpPool.temps
-	acpPool.clients = map[string]*acpClient{}
-	acpPool.starting = map[string]*acpStart{}
 	acpPool.temps = map[*acpClient]struct{}{}
 	acpPool.Unlock()
 	dropAllConvs()
-	for _, c := range clients {
-		c.shutdown(errors.New("agy acp pool retired"))
-	}
 	for c := range temps {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}
@@ -970,7 +979,6 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		if c, err = acquireACP(cfg); err != nil {
 			return agyResult{}, nil, err, false
 		}
-		c.busy.Add(1)
 		defer c.busy.Add(-1)
 		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 		if err != nil {
