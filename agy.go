@@ -1214,6 +1214,24 @@ func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
 	return structured, found, strings.Join(text, "\n")
 }
 
+// agyTransientUnavailable reports whether an Antigravity error message is the
+// transient "no capacity" 503 that should cool down the credential and retry
+// instead of being surfaced as a successful empty turn.
+func agyTransientUnavailable(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "no capacity available") ||
+		strings.Contains(lower, "unavailable (code 503)") ||
+		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
+}
+
+// agyUpstreamErrorBanner reports whether the agent surfaced a transient
+// upstream capacity error as its assistant message (a leading ⚠ banner)
+// instead of failing the turn.
+func agyUpstreamErrorBanner(msg string) bool {
+	t := strings.TrimSpace(msg)
+	return strings.HasPrefix(t, "⚠") && agyTransientUnavailable(t)
+}
+
 func classifyAgyError(err error, stderr string) error {
 	structured, hasStructured, stderrText := splitAgyStderr(stderr)
 
@@ -1241,6 +1259,8 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
+		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
+			return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			markLimitsStale()
 			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
@@ -1256,6 +1276,8 @@ func classifyAgyError(err error, stderr string) error {
 	}
 
 	switch {
+	case agyTransientUnavailable(msg):
+		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
 		markLimitsStale()
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)

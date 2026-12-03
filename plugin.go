@@ -112,6 +112,12 @@ func pRetryableError(code, message string, status int) error {
 	return &pluginError{Code: code, Message: message, HTTPStatus: status, Retryable: true}
 }
 
+// pRetryableErrorAfter marks a transient upstream failure retryable and
+// carries an advisory cooldown for hosts that honor retry_after_seconds.
+func pRetryableErrorAfter(code, message string, status, retryAfterSeconds int) error {
+	return &pluginError{Code: code, Message: message, HTTPStatus: status, Retryable: true, RetryAfterSeconds: retryAfterSeconds}
+}
+
 type lifecycleRequest struct {
 	ConfigYAML    []byte `json:"config_yaml"`
 	SchemaVersion uint32 `json:"schema_version"`

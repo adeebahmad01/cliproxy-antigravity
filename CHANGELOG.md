@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity upstream capacity failures (`UNAVAILABLE (code 503): No capacity available ...`) are no longer reported as successful assistant messages with zero usage. ACP turns whose only output is the `⚠ ...` error banner now return a retryable HTTP 503 so CLIProxyAPI can cool the credential down and retry on another account instead of emitting the banner as model content or an empty HTTP 200.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed

@@ -572,6 +572,35 @@ func TestClassifyAgyErrorUnsupportedEffortIsRequestScoped(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorUpstreamUnavailableIsRetryable(t *testing.T) {
+	msgs := []string{
+		"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)",
+		"UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server",
+	}
+	for _, msg := range msgs {
+		pe := asPluginError(classifyAgyError(errors.New(msg), ""))
+		if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+			t.Fatalf("classifyAgyError(%q) = %s/%d retryable=%v, want agy_upstream_unavailable/503 retryable", msg, pe.Code, pe.HTTPStatus, pe.Retryable)
+		}
+	}
+}
+
+func TestAgyUpstreamErrorBanner(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
+		{"OK (v1)", false},
+		{"Here is the result: ⚠ warning, check the logs", false},
+	}
+	for _, tc := range cases {
+		if got := agyUpstreamErrorBanner(tc.msg); got != tc.want {
+			t.Fatalf("agyUpstreamErrorBanner(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
 func TestParseAgyJSONOutputUsesTerminalLine(t *testing.T) {
 	got, err := parseAgyJSONOutput([]byte("diagnostic\n{\"status\":\"SUCCESS\",\"response\":\"ok\"}\n"))
 	if err != nil {

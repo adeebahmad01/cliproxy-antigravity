@@ -250,6 +250,11 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			return nil
 		}
 		pending := streamed.String()[emittedLen:]
+		if emittedLen == 0 && strings.HasPrefix(strings.TrimLeft(pending, " \t\r\n"), "⚠") {
+			// Hold a leading ⚠ banner: upstream failures are surfaced as an
+			// assistant message by agy and must not be emitted as success.
+			return nil
+		}
 		emittedLen = streamed.Len()
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
@@ -308,6 +313,11 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			}
 		}
 		out.finish()
+		return
+	}
+
+	if streamed.Len() == 0 {
+		out.closeError(emptyResponseError())
 		return
 	}
 
