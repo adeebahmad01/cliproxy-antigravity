@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -117,13 +118,16 @@ type acpPlan struct {
 	cfg       pluginConfig
 	debug     string
 	mediaRefs []string
+	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
+	staged      []string
+	stagedBytes int
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
+	full, paths, err := buildACPBlocks(p)
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +142,45 @@ func (p *acpPlan) releaseMedia() {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
+}
+
+// release runs when the turn has ended, so agy has already read any staged prompt file.
+func (p *acpPlan) release() {
+	p.releaseMedia()
+	for _, path := range p.staged {
+		removeStagedPrompt(path)
+	}
+	p.staged = nil
+}
+
+// applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
+func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (string, error) {
+	limit := p.cfg.MaxPromptBytes
+	if limit <= 0 || len(text) <= limit {
+		return text, nil
+	}
+	kind, tools := "prompt", len(p.tools)
+	if followUp {
+		kind = "follow-up prompt"
+	}
+	if p.cfg.MaxPromptAction == promptActionError {
+		log.Printf("cliproxy-antigravity: rejecting oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
+		return "", promptTooLargeErrorWithContext(len(text), limit, messages, tools)
+	}
+	if !followUp {
+		text = withStagedPreamble(text)
+	}
+	path, err := writePromptFile(text)
+	if err != nil {
+		return "", pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
+	}
+	p.staged = append(p.staged, path)
+	p.stagedBytes = len(text)
+	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
+	if followUp {
+		return followUpHandoffPrompt(path, len(text), tools > 0), nil
+	}
+	return fileHandoffPromptFor(path, len(text), tools > 0), nil
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -173,10 +216,10 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if conv != nil {
 		var attachments []acpPromptBlock
 		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil && cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(text) > cfg.MaxPromptBytes {
-			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+		if err == nil {
+			if text, err = plan.applyPromptLimit(text, len(chatReq.Messages)-(last+1), true); err != nil {
+				releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			}
 		}
 		if err == nil {
 			plan.reuse = conv
@@ -262,6 +305,21 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
 	}
 	return b.String(), nil
+}
+
+// followUpHandoffPrompt is sent on a reused session, which already holds the tool contract and history.
+func followUpHandoffPrompt(path string, promptBytes int, hasTools bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: the next messages of this conversation (%d bytes) are stored in the file %s .\n", promptBytes, path)
+	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
+	if hasTools {
+		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the fenced tool_calls JSON block as instructed earlier.\n")
+	} else {
+		b.WriteString("Then continue the conversation from those messages and answer directly without leaving the reply empty.\n")
+	}
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
 }
 
 // convKey fingerprints a transcript. It ignores what proxies rewrite on the way back (tool call IDs,

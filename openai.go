@@ -92,6 +92,25 @@ const (
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
 )
 
+// bridgePreamble opens a prompt that starts a fresh agy session.
+func bridgePreamble(staged bool) string {
+	policy := bridgeReadPolicy
+	if staged {
+		policy = bridgeReadPolicyStaged
+	}
+	return "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
+		"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
+		policy
+}
+
+// withStagedPreamble lets a prompt that was built once (building fetches ACP attachments) be staged.
+func withStagedPreamble(prompt string) string {
+	if rest, ok := strings.CutPrefix(prompt, bridgePreamble(false)); ok {
+		return bridgePreamble(true) + rest
+	}
+	return prompt
+}
+
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
 	return buildChatPromptWithAttachments(req, convID, workdir, false, nil)
 }
@@ -132,13 +151,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	var b strings.Builder
 	if convID == "" {
-		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
-		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
-			b.WriteString(bridgeReadPolicyStaged)
-		} else {
-			b.WriteString(bridgeReadPolicy)
-		}
+		b.WriteString(bridgePreamble(staged))
 	}
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
