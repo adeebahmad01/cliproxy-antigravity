@@ -807,8 +807,8 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
 	if _, err := acpTurnResult("conv-1", licenseBanner, usage); err == nil {
 		t.Fatal("expected license banner turn to fail even when usage is non-zero")
-	} else if pe := asPluginError(err); pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
-		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	} else if pe := asPluginError(err); pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
 	}
 
 	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."

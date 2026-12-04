@@ -1247,10 +1247,9 @@ func agyQuotaReset(msg string) time.Duration {
 
 const tosViolationCode = "tos_violation"
 
-// agyLicenseUnavailable reports the transient ⚠ license banner that agy
-// sometimes emits when its entitlement check fails. The same account can serve
-// a normal turn seconds later, so this is an upstream failure to retry, not
-// assistant content.
+// agyLicenseUnavailable reports the ⚠ license banner that agy emits when its
+// entitlement check fails. The credential cannot serve the request, so this is
+// an account-level rejection rather than assistant content.
 func agyLicenseUnavailable(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "valid license of this product") ||
@@ -1278,14 +1277,34 @@ func agyTOSViolation(msg string) bool {
 		strings.Contains(lower, "terms of service violation")
 }
 
-// agyTOSViolationError builds the credential error for a Terms of Service
-// violation. With auto-disable off it falls back to a plain permission error,
-// so CLIProxyAPI cools the credential down instead of deactivating it.
-func agyTOSViolationError(msg string, autoDisable bool) error {
+// agyAutoDisableError is the shared auto-disable policy for account-level
+// rejections: Terms of Service violations and invalid licenses. With
+// auto-disable on, the tos_violation code tells CLIProxyAPI to deactivate the
+// credential. With it off, cooldown is returned so the host only pauses the
+// credential before retrying.
+func agyAutoDisableError(msg, fallback string, autoDisable bool, cooldown error) error {
 	if autoDisable {
-		return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+		return pError(tosViolationCode, nonEmpty(msg, fallback), http.StatusForbidden)
 	}
-	return pError("agy_permission_denied", nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+	return cooldown
+}
+
+// agyTOSViolationError builds the credential error for a Terms of Service
+// violation under the shared auto-disable policy.
+func agyTOSViolationError(msg string, autoDisable bool) error {
+	const fallback = "Antigravity account has been deactivated for a Terms of Service violation"
+	return agyAutoDisableError(msg, fallback, autoDisable,
+		pError("agy_permission_denied", nonEmpty(msg, fallback), http.StatusForbidden))
+}
+
+// agyLicenseUnavailableError builds the credential error for the invalid
+// license banner under the shared auto-disable policy. With auto-disable off it
+// keeps a brief retryable cooldown because the entitlement check is sometimes
+// transient.
+func agyLicenseUnavailableError(msg string, autoDisable bool) error {
+	const fallback = "Antigravity account does not have a valid license"
+	return agyAutoDisableError(msg, fallback, autoDisable,
+		pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, fallback), http.StatusServiceUnavailable, 30))
 }
 
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
@@ -1336,6 +1355,12 @@ func classifyAgyError(err error, stderr string) error {
 		switch {
 		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
 			return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
+		case agyLicenseUnavailable(msg) || agyLicenseUnavailable(structured.ShortError):
+			detail := msg
+			if !agyLicenseUnavailable(detail) {
+				detail = structured.ShortError
+			}
+			return agyLicenseUnavailableError(detail, currentConfig().AutoDisableTOS)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the
 			// retryable flag, but do not force a 120s credential cooldown for
@@ -1363,9 +1388,9 @@ func classifyAgyError(err error, stderr string) error {
 	case agyTOSViolation(msg):
 		return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
 	case agyLicenseUnavailable(msg):
-		// The license check is flaky: the same credential can serve a normal
-		// turn seconds later, so cool it briefly and retry on another account.
-		return pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, "Antigravity license check failed"), http.StatusServiceUnavailable, 30)
+		// An invalid license means the credential cannot serve, so it follows
+		// the same auto-disable policy as a Terms of Service violation.
+		return agyLicenseUnavailableError(msg, currentConfig().AutoDisableTOS)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
 		markLimitsStale()
 		// An exhausted individual quota can report days until reset; cool the
