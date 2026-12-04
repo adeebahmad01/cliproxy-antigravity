@@ -90,6 +90,10 @@ func addHandoffContext(req *chatCompletionRequest) error {
 const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
+	bridgeReadPolicyMedia  = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
+	// The staged+media variant is only used when an oversized prompt that also
+	// carries attachments is handed off through a staged request file.
+	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. Answer from them, and never leave the reply empty.\n\n"
 )
 
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
@@ -134,9 +138,14 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
+		switch {
+		case staged && requestHasMedia(req):
+			b.WriteString(bridgeReadPolicyStagedMedia)
+		case staged:
 			b.WriteString(bridgeReadPolicyStaged)
-		} else {
+		case requestHasMedia(req):
+			b.WriteString(bridgeReadPolicyMedia)
+		default:
 			b.WriteString(bridgeReadPolicy)
 		}
 	}
@@ -436,6 +445,12 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
 			if attachments == nil {
+				mention, label, err := acpPrintMediaMention(block, workdir)
+				if err != nil {
+					kind, _ := block["type"].(string)
+					return "", fmt.Errorf("staging %s attachment: %w", kind, err)
+				}
+				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue
 			}
 			requestKeep := map[string]bool{}

@@ -1151,3 +1151,25 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
 	}
 }
+
+// Media attachments are staged for print mode and then read by agy itself, so
+// the prompt must permit reading exactly the attachment paths it names instead
+// of carrying the no-read bridge policy.
+func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe this"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	prompt, err := testChatPrompt(t, payload, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("media prompt does not mention the staged attachment")
+	}
+}
