@@ -135,7 +135,7 @@ func noteAccountCooldownFromError(home string, err error) {
 		return
 	}
 	switch pe.Code {
-	case "agy_rate_limit", "agy_license_unavailable":
+	case "agy_rate_limit", "agy_quota_exhausted", "agy_license_unavailable":
 	default:
 		return
 	}

@@ -294,7 +294,12 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
 			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
 		}
-		return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		err := &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		// The limit comes from this account's usage cache, so bench the whole
+		// account: another model in the same weekly bucket would be rejected
+		// by the same window and the worker can be reclaimed right away.
+		noteAccountCooldownFromError(cfg.AccountHome, err)
+		return err
 	}
 	return nil
 }
