@@ -125,6 +125,47 @@ func TestACPMaxWorkersNeverEvictsBusyWorkers(t *testing.T) {
 	}
 }
 
+func TestACPMaxWorkersLoweredConfigEvictsIdle(t *testing.T) {
+	base, _, _, _ := setupFakeACP(t)
+	base.ACPMaxWorkers = 0
+	setConfig(base)
+
+	cfgFor := func(home string) pluginConfig {
+		c := base
+		c.AccountHome = home
+		return c
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := acquireACP(cfgFor(t.TempDir())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acpPool.Lock()
+	before := len(acpPool.clients)
+	acpPool.Unlock()
+	if before != 4 {
+		t.Fatalf("pool len before lowering = %d, want 4", before)
+	}
+
+	lowered := base
+	lowered.ACPMaxWorkers = 2
+	setConfig(lowered)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		acpPool.Lock()
+		n := len(acpPool.clients)
+		acpPool.Unlock()
+		if n == 2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	acpPool.Lock()
+	after := len(acpPool.clients)
+	acpPool.Unlock()
+	t.Fatalf("pool len after lowering = %d, want 2", after)
+}
+
 func TestACPMaxWorkersZeroKeepsUnlimited(t *testing.T) {
 	base, _, _, _ := setupFakeACP(t)
 	base.ACPMaxWorkers = 0

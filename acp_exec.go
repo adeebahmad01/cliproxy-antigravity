@@ -376,7 +376,7 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 		c = temp
 	}
 	c.busy.Add(1)
-	defer c.busy.Add(-1)
+	defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
 	cwd := resolveSessionWorkdir(cfg.Workdir)

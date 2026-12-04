@@ -356,6 +356,38 @@ func evictIdleACPLocked(keep string, max int) []*acpClient {
 	return evicted
 }
 
+// trimACPIdle evicts idle workers beyond max, oldest first. It is safe to call
+// while the pool is empty or within cap.
+func trimACPIdle(max int) {
+	if max <= 0 {
+		return
+	}
+	acpPool.Lock()
+	var evicted []*acpClient
+	if len(acpPool.clients) > max {
+		evicted = evictIdleACPLocked("", max)
+	}
+	acpPool.Unlock()
+	for _, c := range evicted {
+		c := c
+		safeGo("trimACP", func() {
+			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+		})
+	}
+}
+
+// trimACPAfterWork applies the cap once a turn (or model discovery) releases
+// its worker. Reading the config first avoids touching the pool at all when the
+// cap is disabled.
+func trimACPAfterWork() {
+	if currentConfig().ACPMaxWorkers <= 0 {
+		return
+	}
+	safeGo("trimACPAfterWork", func() {
+		trimACPIdle(currentConfig().ACPMaxWorkers)
+	})
+}
+
 // retireACPAccount closes the resident of one account once its turns finish.
 // It backs the account cooldown: an account that cannot serve quota cannot use
 // its worker either, so the memory is returned immediately instead of waiting
@@ -1051,7 +1083,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
 		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		if !c.alive() {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
@@ -1061,7 +1093,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 			return agyResult{}, nil, err, false
 		}
 		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 		if err != nil {
 			return agyResult{}, nil, c.wrapErr(err), !c.alive()

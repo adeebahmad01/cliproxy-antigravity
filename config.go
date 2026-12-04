@@ -94,6 +94,8 @@ func setConfig(cfg pluginConfig) {
 	}
 	invalidateModels()
 	invalidateLimits()
+	// A lowered acp_max_workers applies without waiting for the next turn.
+	trimACPAfterWork()
 }
 
 func currentConfig() pluginConfig {
