@@ -116,14 +116,19 @@ func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]
 // acpPrintMediaMention stages a media attachment and returns an @path mention
 // for agy's print mode. agy -p attaches @mentions natively (including audio
 // and video), so no local decoder or transcription engine is needed.
-func acpPrintMediaMention(block map[string]any, workdir string) (string, string, error) {
+func acpPrintMediaMention(block map[string]any, workdir string, mediaRefs *[]string) (string, string, error) {
 	path, mimeType, err := stageACPMedia(block, workdir, nil)
 	if err != nil {
 		return "", "", err
 	}
-	// The print prompt is built and consumed immediately; drop the ref so the
-	// cache does not pin every attachment until its TTL.
-	releaseMediaRefs([]string{path})
+	// agy reads the file after the prompt is built, so keep the cache ref until
+	// the caller releases it after execution. Releasing here would let the cache
+	// evict a large attachment before agy's read_file reaches it.
+	if mediaRefs != nil {
+		*mediaRefs = append(*mediaRefs, path)
+	} else {
+		releaseMediaRefs([]string{path})
+	}
 	return "@" + path, mediaLabel(mimeType), nil
 }
 

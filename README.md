@@ -203,7 +203,7 @@ ACP only advertises image prompts, so requests carrying `input_audio`, `video_ur
 }
 ```
 
-`video_url`, `input_audio.data`, and `file.file_data` accept base64/data URLs; `video_url.url` and `file.file_url` also accept remote `http(s)` URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The prompt policy only permits reading the staged attachment paths for that request.
+`video_url` and `file.file_data` accept base64/data URLs, while `input_audio.data` expects raw base64; `video_url.url` and `file.file_url` also accept remote `http(s)` URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The prompt policy only permits reading the staged attachment paths for that request.
 
 ### Client-Side Tool Calling
 

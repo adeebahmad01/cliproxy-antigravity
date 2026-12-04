@@ -1354,30 +1354,48 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, err := buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	prompt, mediaRefs, err := buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
 	if err != nil {
+		releaseMediaRefs(mediaRefs)
 		return agyExecution{}, err
 	}
 	run := agyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	cleanup := make([]func(), 0, 2)
+	if len(mediaRefs) > 0 {
+		cleanup = append(cleanup, func() { releaseMediaRefs(mediaRefs) })
+	}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == promptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			for _, fn := range cleanup {
+				fn()
+			}
 			return agyExecution{}, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := buildChatPromptFor(chatReq, nativeID, cfg.Workdir, true)
+		staged, stagedRefs, buildErr := buildChatPromptForTracked(chatReq, nativeID, cfg.Workdir, true)
+		mediaRefs = append(mediaRefs, stagedRefs...)
 		if buildErr != nil {
+			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, buildErr
 		}
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
+			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
 		run.prompt = fileHandoffPromptFor(path, len(staged), len(chatReq.Tools) > 0)
 		run.stagedBytes = len(staged)
-		run.cleanup = func() { removeStagedPrompt(path) }
+		cleanup = append(cleanup, func() { removeStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {
 		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	}
+	if len(cleanup) > 0 {
+		run.cleanup = func() {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+		}
 	}
 	return run, nil
 }
