@@ -1015,3 +1015,26 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 		t.Fatalf("the earlier ```tool_calls fence must still parse, got ok=%v calls=%v", ok, calls)
 	}
 }
+
+func TestParseToolCallsNestedStringSchemas(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"ask_user","parameters":{"properties":{"message":{"type":"string"},"requestedSchema":{"type":"object","properties":{"db":{"type":"string"}}},"items":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"}}}},"paths":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"count":{"type":"integer","description":"number, not a \"string\""},"note":{"type":"string"}}}}}]}`))
+	response := "<function_calls>\n" +
+		"<invoke name=\"ask_user\">\n" +
+		"<parameter name=\"message\">Pick one</parameter>\n" +
+		"<parameter name=\"requestedSchema\">{\"properties\":{\"db\":{\"type\":\"string\"}}}</parameter>\n" +
+		"<parameter name=\"items\">[{\"label\":\"first\"}]</parameter>\n" +
+		"<parameter name=\"paths\">[\"src\",\"test\"]</parameter>\n" +
+		"<parameter name=\"count\">5</parameter>\n" +
+		"<parameter name=\"note\">{\"keep\":\"as string\"}</parameter>\n" +
+		"</invoke>\n" +
+		"</function_calls>"
+
+	calls, ok := parseToolCalls(response, tools)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one call, got ok=%v calls=%v", ok, calls)
+	}
+	const want = `{"count":5,"items":[{"label":"first"}],"message":"Pick one","note":"{\"keep\":\"as string\"}","paths":["src","test"],"requestedSchema":{"properties":{"db":{"type":"string"}}}}`
+	if got := calls[0].Function.Arguments; got != want {
+		t.Fatalf("arguments:\n got %s\nwant %s", got, want)
+	}
+}

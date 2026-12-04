@@ -644,11 +644,13 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		args := map[string]any{}
 		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
 			args[param[1]] = param[2]
-			// ponytail: a schema naming "string" anywhere (type, anyOf, nullable) or listing the value as a
-			// string (enum, const) keeps the text as is; a quoted "string" in a description also does.
-			schema := string(types[name][param[1]])
-			if !strings.Contains(schema, `"string"`) && !strings.Contains(schema, `"`+param[2]+`"`) && json.Valid([]byte(param[2])) {
-				args[param[1]] = json.RawMessage(param[2])
+			value := strings.TrimSpace(param[2])
+			if value == "" || value[0] == '"' || !json.Valid([]byte(value)) {
+				continue
+			}
+			schema := types[name][param[1]]
+			if !schemaAccepts(schema, '"') || (value[0] == '{' || value[0] == '[') && schemaAccepts(schema, value[0]) {
+				args[param[1]] = json.RawMessage(value)
 			}
 		}
 		raw, _ := json.Marshal(args)
@@ -656,6 +658,31 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
 	return calls, len(calls) > 0
+}
+
+// schemaAccepts reports whether a parameter schema's top level (type, enum, const, anyOf, oneOf)
+// allows JSON values that start with first: '"' string, '{' object, '[' array.
+// ponytail: any string enum member keeps scalars as text, so enum ["42", 5] turns 5 into "5"; match the literal if that matters.
+func schemaAccepts(raw json.RawMessage, first byte) bool {
+	var s struct {
+		Type         any
+		Enum         []json.RawMessage
+		Const        json.RawMessage
+		AnyOf, OneOf []json.RawMessage
+	}
+	if json.Unmarshal(raw, &s) != nil {
+		return false
+	}
+	name := map[byte]string{'"': "string", '{': "object", '[': "array"}[first]
+	if list, ok := s.Type.([]any); s.Type == name || ok && slices.Contains(list, any(name)) {
+		return true
+	}
+	for _, literal := range append(s.Enum, s.Const) {
+		if len(literal) > 0 && literal[0] == first {
+			return true
+		}
+	}
+	return slices.ContainsFunc(append(s.AnyOf, s.OneOf...), func(branch json.RawMessage) bool { return schemaAccepts(branch, first) })
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
