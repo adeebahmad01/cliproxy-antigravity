@@ -1226,6 +1226,16 @@ func agyTransientUnavailable(msg string) bool {
 
 const tosViolationCode = "tos_violation"
 
+// agyLicenseUnavailable reports the transient ⚠ license banner that agy
+// sometimes emits when its entitlement check fails. The same account can serve
+// a normal turn seconds later, so this is an upstream failure to retry, not
+// assistant content.
+func agyLicenseUnavailable(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "valid license of this product") ||
+		strings.Contains(lower, "request a license")
+}
+
 // isAgyTOSReason reports whether an upstream policy reason means the account
 // has been deactivated for a Terms of Service violation.
 func isAgyTOSReason(reason string) bool {
@@ -1261,7 +1271,7 @@ func agyTOSViolationError(msg string, autoDisable bool) error {
 // as its assistant message (a leading ⚠ banner) instead of failing the turn.
 func agyErrorBanner(msg string) bool {
 	t := strings.TrimSpace(msg)
-	return strings.HasPrefix(t, "⚠") && (agyTransientUnavailable(t) || agyTOSViolation(t))
+	return strings.HasPrefix(t, "⚠") && (agyTransientUnavailable(t) || agyTOSViolation(t) || agyLicenseUnavailable(t))
 }
 
 func classifyAgyError(err error, stderr string) error {
@@ -1319,6 +1329,10 @@ func classifyAgyError(err error, stderr string) error {
 	switch {
 	case agyTOSViolation(msg):
 		return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
+	case agyLicenseUnavailable(msg):
+		// The license check is flaky: the same credential can serve a normal
+		// turn seconds later, so cool it briefly and retry on another account.
+		return pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, "Antigravity license check failed"), http.StatusServiceUnavailable, 30)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
 		markLimitsStale()
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)

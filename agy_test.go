@@ -653,6 +653,14 @@ func TestClassifyAgyErrorSpecificClassesBeatCapacityWording(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorLicenseBannerIsRetryable(t *testing.T) {
+	banner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
+	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+}
+
 func TestAgyErrorBanner(t *testing.T) {
 	cases := []struct {
 		msg  string
@@ -660,6 +668,7 @@ func TestAgyErrorBanner(t *testing.T) {
 	}{
 		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
 		{"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", true},
+		{"⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again.", true},
 		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
 		{"OK (v1)", false},
 		{"Here is the result: ⚠ warning, check the logs", false},

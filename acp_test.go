@@ -804,6 +804,13 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 		t.Fatalf("got %s/%d, want agy_upstream_unavailable/503", pe.Code, pe.HTTPStatus)
 	}
 
+	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	if _, err := acpTurnResult("conv-1", licenseBanner, usage); err == nil {
+		t.Fatal("expected license banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
 	answer := "⚠ Heads up: the build finished successfully, see the log for details."
 	res, err := acpTurnResult("conv-1", answer, usage)
 	if err != nil {
