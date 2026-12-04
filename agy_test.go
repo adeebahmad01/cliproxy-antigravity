@@ -683,6 +683,59 @@ func TestClassifyAgyErrorLicenseBannerSharesAutoDisable(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorEligibilitySharesAutoDisable(t *testing.T) {
+	msg := "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue."
+	orig := currentConfig()
+	defer setConfig(orig)
+
+	autoDisable := orig
+	autoDisable.AutoDisableTOS = true
+	setConfig(autoDisable)
+	pe := asPluginError(classifyAgyError(errors.New(msg), ""))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	coolDown := orig
+	coolDown.AutoDisableTOS = false
+	setConfig(coolDown)
+	pe = asPluginError(classifyAgyError(errors.New(msg), ""))
+	if pe.Code != "agy_account_not_eligible" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable off: got %s/%d retryable=%v, want agy_account_not_eligible/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"Eligibility check failed: account is not eligible for Antigravity."}`
+	setConfig(autoDisable)
+	pe = asPluginError(classifyAgyError(errors.New("agent failed"), structured))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("structured auto-disable on: got %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	}
+}
+
+func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
+	resetAt := time.Date(2026, 12, 8, 14, 15, 22, 0, time.UTC)
+	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)"
+	structured := `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"` + short + `"}`
+	pe := asPluginError(classifyAgyError(errors.New("agent failed"), structured))
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	want := int(time.Until(resetAt).Seconds())
+	if diff := pe.RetryAfterSeconds - want; diff < -5 || diff > 5 {
+		t.Fatalf("retry after = %d, want ~%d", pe.RetryAfterSeconds, want)
+	}
+}
+
+func TestAgyQuotaResetAbsolute(t *testing.T) {
+	resetAt := time.Now().Add(93*time.Hour + 25*time.Minute).UTC().Truncate(time.Second)
+	msg := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"
+	got := agyQuotaReset(msg)
+	want := time.Until(resetAt)
+	if got < want-2*time.Second || got > want+2*time.Second {
+		t.Fatalf("agyQuotaReset(absolute) = %v, want ~%v", got, want)
+	}
+}
+
 func TestClassifyAgyErrorQuotaBannerIsRateLimit(t *testing.T) {
 	banner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
 	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
@@ -721,6 +774,8 @@ func TestAgyErrorBanner(t *testing.T) {
 		{"⚠ A violation of Terms of Service can lead to account suspension; please review the policy.", false},
 		{"⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again.", true},
 		{"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s.", true},
+		{"⚠ Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)", true},
+		{"⚠ Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", true},
 		{"⚠ Individual quota reached is a dashboard metric you can monitor.", false},
 		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
 		{"OK (v1)", false},
