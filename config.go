@@ -24,6 +24,7 @@ type pluginConfig struct {
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
 	AutoDisableTOS             bool
+	ModelAPIMaxRetries         int
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage" or "error") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
@@ -45,6 +46,7 @@ func defaultConfig() pluginConfig {
 		LimitsTracking:          true,
 		LimitsRefreshInterval:   "1m",
 		AutoDisableTOS:          true,
+		ModelAPIMaxRetries:      0,
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
@@ -113,17 +115,20 @@ func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, e
 	return cfg, nil
 }
 
-// applyAccountEnv points agy at the account's home, where it keeps its login and sessions.
+// applyAccountEnv configures the agy child process environment: the account
+// home (where agy keeps its login and sessions) and the model API retry budget.
+// Setting the retry budget from the plugin avoids relying on server-wide env
+// configuration and lets exhausted capacity fail over to another account quickly.
 func applyAccountEnv(cmd *exec.Cmd, cfg pluginConfig) {
-	if cfg.AccountHome == "" {
-		return
-	}
 	// Later duplicates win, so these override the inherited values.
-	env := append(os.Environ(), "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
-	if runtime.GOOS == "linux" {
-		// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
-		// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
-		env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+	env := append(os.Environ(), "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(cfg.ModelAPIMaxRetries))
+	if cfg.AccountHome != "" {
+		env = append(env, "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
+		if runtime.GOOS == "linux" {
+			// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
+			// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
+			env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+		}
 	}
 	cmd.Env = env
 }
@@ -396,6 +401,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo+1)
 			}
 			cfg.AutoDisableTOS = parsed
+		case "model_api_max_retries":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: model_api_max_retries must be a non-negative integer", lineNo+1)
+			}
+			cfg.ModelAPIMaxRetries = parsed
 		case "max_prompt_bytes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || (parsed != 0 && parsed < 16*1024) {

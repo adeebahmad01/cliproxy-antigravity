@@ -79,12 +79,13 @@ func TestWithAccount(t *testing.T) {
 func TestApplyAccountEnv(t *testing.T) {
 	cmd := exec.Command("agy")
 	applyAccountEnv(cmd, defaultConfig())
-	if cmd.Env != nil {
-		t.Fatalf("default account should inherit the environment, got %v", cmd.Env)
+	if got := envValue(cmd.Env, "AGY_CLI_MODEL_API_MAX_RETRIES"); got != "0" {
+		t.Fatalf("default AGY_CLI_MODEL_API_MAX_RETRIES = %q, want 0", got)
 	}
 
 	cfg := defaultConfig()
 	cfg.AccountHome = "/accounts/work"
+	cfg.ModelAPIMaxRetries = 2
 	applyAccountEnv(cmd, cfg)
 	var home, dbusAddr, sshConn string
 	for _, kv := range cmd.Env {
@@ -100,6 +101,9 @@ func TestApplyAccountEnv(t *testing.T) {
 	}
 	if home != "/accounts/work" {
 		t.Fatalf("HOME = %q", home)
+	}
+	if got := envValue(cmd.Env, "AGY_CLI_MODEL_API_MAX_RETRIES"); got != "2" {
+		t.Fatalf("AGY_CLI_MODEL_API_MAX_RETRIES = %q, want 2", got)
 	}
 	if runtime.GOOS == "linux" {
 		if dbusAddr != "/dev/null" {
@@ -257,4 +261,14 @@ func TestQuotaFetchUsesAccountHome(t *testing.T) {
 	if got != home {
 		t.Fatalf("quota fetch used home %q, want %q", got, home)
 	}
+}
+
+func envValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, key+"="); ok {
+			value = v
+		}
+	}
+	return value
 }

@@ -143,6 +143,19 @@ func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
 	if cfg.AutoDisableTOS {
 		t.Fatal("auto_disable_tos should be false")
 	}
+	if cfg.ModelAPIMaxRetries != 0 {
+		t.Fatalf("model_api_max_retries should default to 0, got %d", cfg.ModelAPIMaxRetries)
+	}
+	cfg, err = parsePluginConfig([]byte("model_api_max_retries: 3\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelAPIMaxRetries != 3 {
+		t.Fatalf("model_api_max_retries = %d, want 3", cfg.ModelAPIMaxRetries)
+	}
+	if _, err = parsePluginConfig([]byte("model_api_max_retries: -1\n")); err == nil {
+		t.Fatal("negative model_api_max_retries should be rejected")
+	}
 }
 
 func TestExpandHome(t *testing.T) {
