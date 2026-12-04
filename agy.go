@@ -1352,7 +1352,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, len(staged), len(chatReq.Tools) > 0)
+		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0)
 		run.stagedBytes = len(staged)
 		run.cleanup = func() { removeStagedPrompt(path) }
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {

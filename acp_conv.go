@@ -181,7 +181,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 				// agy would cut an oversized follow-up from the tail, so stage just the new messages.
 				log.Printf("cliproxy-antigravity: staged oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
 				plan.stagedBytes = len(text)
-				text = followUpHandoffPrompt(plan.stagedPath, len(text))
+				text = followUpHandoffPrompt(plan.stagedPath, text)
 			}
 		}
 		if err != nil {
@@ -238,11 +238,13 @@ func startsWithSlash(text string) bool {
 
 // followUpHandoffPrompt points a reused session at its staged new messages; the earlier
 // conversation is already in the session, and the staged text ends with any tool reminder.
-func followUpHandoffPrompt(path string, promptBytes int) string {
-	return fmt.Sprintf("READ THIS FIRST: the newest messages of this conversation (%d bytes) are stored in the file %s .\n", promptBytes, path) +
-		"Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n" +
-		"Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n" +
-		"Do not modify files, run local commands, or inspect the machine beyond reading that file.\n"
+func followUpHandoffPrompt(path, staged string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: the newest messages of this conversation (%d bytes) are stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged)
+	b.WriteString("Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n")
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {

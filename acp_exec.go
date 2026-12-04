@@ -213,7 +213,7 @@ func (p *acpPlan) buildFull() error {
 		}
 		p.stagedBytes = len(full)
 		log.Printf("cliproxy-antigravity: staged oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(full), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		prompt = fileHandoffPromptFor(p.stagedPath, len(full), len(chatReq.Tools) > 0)
+		prompt = fileHandoffPromptFor(p.stagedPath, full, len(chatReq.Tools) > 0)
 	}
 	p.full = append([]acpPromptBlock{{"type": "text", "text": prompt}}, attachments...)
 	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
