@@ -6,6 +6,8 @@ All notable changes to this project will be documented here.
 
 ### Added
 
+- Per-account cooldown: a quota/rate-limit or invalid-license error benches the whole Antigravity account until its reset window, because the host only cools the failed model while Antigravity spends quota per account. While cooling, every model returns the retryable `agy_account_cooling` 429 with the remaining seconds, and the account's idle `agy acp` worker is shut down to return its memory. Transient capacity errors stay model-scoped.
+- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish.
 - `model_api_max_retries` (default `0`) is passed to every `agy` child as `AGY_CLI_MODEL_API_MAX_RETRIES`, so exhausted-capacity turns fail over to another account immediately without requiring server-wide environment configuration. Set a higher value to let `agy` retry internally first.
 
 ### Fixed

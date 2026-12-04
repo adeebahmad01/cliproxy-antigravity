@@ -360,6 +360,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := accountCoolingError(cfg); err != nil {
+			return nil, err
+		}
 		opts, acp := resolveExecutionOptionsForRequest(req, cfg)
 		if acp {
 			if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
@@ -578,6 +581,7 @@ func pluginRegistration() registration {
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full in mode: print) or error (reject with HTTP 413 request_scoped so the client can compact). Ignored when max_prompt_bytes is 0."},
 				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
 				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{modePrint, modeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},

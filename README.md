@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`)
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and account cooldowns retire the worker of an exhausted account
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`)
@@ -120,6 +120,8 @@ plugins:
       enabled: true
       binary_path: "agy"
       workdir: "/absolute/path/to/your/project"
+      mode: "print" # print (default) or acp
+      acp_max_workers: 0 # cap resident acp workers; idle LRU are evicted (0 = unlimited)
       print_timeout: "30m"
       dangerously_skip_permissions: false
       sandbox: false
@@ -304,6 +306,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file for `agy` to read in `mode: print`) or `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying). Ignored when `max_prompt_bytes` is `0`. |
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
 | `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home, reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache, and supports `input_audio`, `video_url`, and `file` attachments). Requests carrying a `conversation_id` stay on `print` mode. |
+| `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `accounts_dir` | empty | Directory holding one agy home per account. Accounts added from the panel go here (`~/.agy-accounts` when empty). See [Multiple accounts](#multiple-accounts). |
 
@@ -335,6 +338,8 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
+
+Antigravity quotas are consumed per account while CLIProxyAPI cools credentials per model. To stop the host from picking the same exhausted account for another model, the plugin also keeps a **per-account cooldown**: a quota or invalid-license error benches the whole account until its reset time, every model returns the retryable `agy_account_cooling` 429 while it lasts, and the account's idle `agy acp` worker is shut down to return its memory. Transient capacity errors stay model-scoped.
 
 Errors use the codes CLIProxyAPI's routing pipeline understands: malformed client payloads are `request_scoped` (HTTP 400, no credential cooldown), and models `agy` does not recognise are `model_not_found` (HTTP 404). Streaming failures are reported through `host.stream.close` with a structured `error_detail`, so they keep their HTTP status instead of collapsing into a generic 500.
 

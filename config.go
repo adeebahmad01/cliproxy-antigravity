@@ -33,7 +33,11 @@ type pluginConfig struct {
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
 	Mode                    string
-	ConvDebugFile           string
+	// ACPMaxWorkers, when > 0, caps resident `agy acp` processes. Idle workers
+	// are evicted least-recently-used first; busy workers are never killed. 0
+	// keeps one resident per account (the historical behavior).
+	ACPMaxWorkers int
+	ConvDebugFile string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string
@@ -438,6 +442,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: mode must be acp or print", lineNo+1)
 			}
 			cfg.Mode = mode
+		case "acp_max_workers":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_max_workers must be a non-negative integer (0 = unlimited)", lineNo+1)
+			}
+			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
 		case "accounts_dir":
