@@ -742,14 +742,9 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	if !strings.Contains(string(mustHandoff(t)), "Do not read any other file") {
+	if !strings.Contains(fileHandoffPromptFor(filepath.Join(promptStagingDir(), "prompt_x.txt"), "hi\n", true), "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
-}
-
-func mustHandoff(t *testing.T) string {
-	t.Helper()
-	return fileHandoffPrompt(filepath.Join(promptStagingDir(), "prompt_x.txt"), "hi\n")
 }
 
 // The handoff lists read_file ranges that cover every line once, each within agy's per-call limits.
@@ -764,8 +759,8 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 
 	next, longParts := 1, 0
 	for _, c := range stagedReadChunks(text) {
-		if c.split {
-			if c.start != 3001 || c.offset != longParts*agyReadMaxBytes {
+		if c.start == 3001 {
+			if c.end != 3001 || c.offset != longParts*agyReadMaxBytes {
 				t.Fatalf("unexpected split chunk %+v", c)
 			}
 			longParts++
@@ -789,7 +784,7 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 	if next != len(lines)+1 || longParts != 3 {
 		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
 	}
-	handoff := fileHandoffPrompt("/tmp/p.txt", text)
+	handoff := fileHandoffPromptFor("/tmp/p.txt", text, true)
 	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
 		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
 	}

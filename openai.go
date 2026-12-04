@@ -305,64 +305,49 @@ const (
 	agyReadMaxBytes = 46080
 )
 
-type readChunk struct {
-	start, end, offset int
-	split              bool // part of one line longer than a call, read by ByteOffset
-}
+type readChunk struct{ start, end, offset int }
 
 // stagedReadChunks splits text into read_file ranges that each fit one call, so agy can read the
 // whole file in one round of parallel calls. A line too long for one call is read by ByteOffset.
 func stagedReadChunks(text string) []readChunk {
 	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	var chunks []readChunk
-	start, size := 0, 0
-	flush := func(end int) {
-		if start > 0 {
-			chunks = append(chunks, readChunk{start: start, end: end})
-		}
-		start, size = 0, 0
-	}
+	start, size := 1, 0
 	for i, line := range lines {
 		n := i + 1
 		rendered := len(strconv.Itoa(n)) + 2 + len(line) + 1
+		if size > 0 && (size+rendered > agyReadMaxBytes || n-start >= agyReadMaxLines) {
+			chunks = append(chunks, readChunk{start, n - 1, 0})
+			start, size = n, 0
+		}
 		if rendered > agyReadMaxBytes {
-			flush(n - 1)
 			for off := 0; off < rendered-1; off += agyReadMaxBytes {
-				chunks = append(chunks, readChunk{start: n, end: n, offset: off, split: true})
+				chunks = append(chunks, readChunk{n, n, off})
 			}
+			start = n + 1
 			continue
-		}
-		if start > 0 && (size+rendered > agyReadMaxBytes || n-start >= agyReadMaxLines) {
-			flush(n - 1)
-		}
-		if start == 0 {
-			start = n
 		}
 		size += rendered
 	}
-	flush(len(lines))
+	if size > 0 {
+		chunks = append(chunks, readChunk{start, len(lines), 0})
+	}
 	return chunks
 }
 
 // writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
 func writeReadPlan(b *strings.Builder, path, text string) {
-	chunks := stagedReadChunks(text)
-	fmt.Fprintf(b, "Read exactly that one file in full before answering. It has %d lines; your read_file tool returns at most %d lines or %d bytes per call, so it takes these %d calls.\n", len(strings.Split(strings.TrimSuffix(text, "\n"), "\n")), agyReadMaxLines, agyReadMaxBytes, len(chunks))
-	b.WriteString("Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
-	for _, c := range chunks {
+	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
+	for _, c := range stagedReadChunks(text) {
 		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
-		if c.split {
+		if c.offset > 0 {
 			fmt.Fprintf(b, " ByteOffset=%d", c.offset)
 		}
 		b.WriteByte('\n')
 	}
 }
 
-// fileHandoffPrompt is the short inline prompt sent when the request is staged.
-func fileHandoffPrompt(path, staged string) string {
-	return fileHandoffPromptFor(path, staged, true)
-}
-
+// fileHandoffPromptFor is the short inline prompt sent when the request is staged.
 func fileHandoffPromptFor(path, staged string, hasTools bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
