@@ -1002,6 +1002,21 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
 }
 
+// acpTurnResult converts a completed ACP turn into a plugin result. A leading
+// ⚠ error banner is an upstream failure even when the failed turn reports
+// usage, so it must never leak to the client as assistant content.
+func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
+	if agyErrorBanner(text) {
+		return agyResult{}, classifyAgyError(errors.New(strings.TrimSpace(text)), "")
+	}
+	return agyResult{
+		ConversationID: sessionID,
+		Status:         "SUCCESS",
+		Response:       text,
+		Usage:          usage,
+	}, nil
+}
+
 // runACPTurn sends one prompt on an open session and streams its reply through onDelta.
 func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onDelta func(string) error) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
@@ -1063,15 +1078,8 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
 			usage := acpUsageToAgy(res.Usage)
-			if usage.TotalTokens == 0 && agyErrorBanner(text.String()) {
-				return agyResult{}, classifyAgyError(errors.New(strings.TrimSpace(text.String())), ""), false
-			}
-			return agyResult{
-				ConversationID: sessionID,
-				Status:         "SUCCESS",
-				Response:       text.String(),
-				Usage:          usage,
-			}, nil, false
+			result, err := acpTurnResult(sessionID, text.String(), usage)
+			return result, err, false
 		case <-ctx.Done():
 			cancelTurn()
 			waitPrompt(done)

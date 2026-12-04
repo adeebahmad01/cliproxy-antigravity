@@ -585,6 +585,74 @@ func TestClassifyAgyErrorUpstreamUnavailableIsRetryable(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorStructuredUnavailableHonorsRetryable(t *testing.T) {
+	cases := []struct {
+		name          string
+		stderr        string
+		wantRetryable bool
+		wantAfter     int
+	}{
+		{
+			name:          "retryable payload keeps cooldown",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"retryable":true,"short_error":"upstream unavailable"}`,
+			wantRetryable: true,
+			wantAfter:     120,
+		},
+		{
+			name:          "non-retryable payload skips cooldown",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"retryable":false,"short_error":"backend maintenance in progress"}`,
+			wantRetryable: false,
+			wantAfter:     0,
+		},
+		{
+			name:          "recognized capacity stays retryable when flag is absent",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"short_error":"No capacity available for model gemini-4-hydrogen-high on the server"}`,
+			wantRetryable: true,
+			wantAfter:     120,
+		},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(errors.New("agent failed"), tc.stderr))
+		if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || pe.Retryable != tc.wantRetryable || pe.RetryAfterSeconds != tc.wantAfter {
+			t.Fatalf("%s: got %s/%d retryable=%v after=%d, want agy_upstream_unavailable/503 retryable=%v after=%d", tc.name, pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds, tc.wantRetryable, tc.wantAfter)
+		}
+	}
+}
+
+func TestClassifyAgyErrorSpecificClassesBeatCapacityWording(t *testing.T) {
+	cases := []struct {
+		name     string
+		msg      string
+		wantCode string
+		wantHTTP int
+	}{
+		{
+			name:     "quota wins over capacity",
+			msg:      "RESOURCE_EXHAUSTED: no capacity available for model gemini-4-hydrogen",
+			wantCode: "agy_rate_limit",
+			wantHTTP: http.StatusTooManyRequests,
+		},
+		{
+			name:     "auth wins over capacity",
+			msg:      "permission denied: no capacity available until you sign in again",
+			wantCode: "agy_authentication_error",
+			wantHTTP: http.StatusUnauthorized,
+		},
+		{
+			name:     "model not found wins over capacity",
+			msg:      "model gemini-nope not found: no capacity available on another server",
+			wantCode: errorCodeModelNotFound,
+			wantHTTP: http.StatusNotFound,
+		},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(errors.New(tc.msg), ""))
+		if pe.Code != tc.wantCode || pe.HTTPStatus != tc.wantHTTP {
+			t.Fatalf("%s: got %s/%d, want %s/%d", tc.name, pe.Code, pe.HTTPStatus, tc.wantCode, tc.wantHTTP)
+		}
+	}
+}
+
 func TestAgyErrorBanner(t *testing.T) {
 	cases := []struct {
 		msg  string
@@ -592,6 +660,7 @@ func TestAgyErrorBanner(t *testing.T) {
 	}{
 		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
 		{"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", true},
+		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
 		{"OK (v1)", false},
 		{"Here is the result: ⚠ warning, check the logs", false},
 	}

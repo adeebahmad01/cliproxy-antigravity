@@ -316,11 +316,6 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() == 0 {
-		out.closeError(emptyResponseError())
-		return
-	}
-
 	if streamed.Len() > emittedLen {
 		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
 			out.closeError(err)

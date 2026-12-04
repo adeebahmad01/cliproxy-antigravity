@@ -1294,7 +1294,14 @@ func classifyAgyError(err error, stderr string) error {
 		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
 			return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
-			return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
+			// Keep recognized capacity failures retryable even if agy omits the
+			// retryable flag, but do not force a 120s credential cooldown for
+			// UNAVAILABLE payloads that agy marks as non-retryable.
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if structured.Retryable || agyTransientUnavailable(detail) {
+				return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
+			}
+			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			markLimitsStale()
 			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
@@ -1312,8 +1319,6 @@ func classifyAgyError(err error, stderr string) error {
 	switch {
 	case agyTOSViolation(msg):
 		return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
-	case agyTransientUnavailable(msg):
-		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
 		markLimitsStale()
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
@@ -1323,6 +1328,11 @@ func classifyAgyError(err error, stderr string) error {
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
 		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case agyTransientUnavailable(msg):
+		// Check capacity after the more specific quota, request, and credential
+		// classes so an unrelated error that merely quotes capacity wording does
+		// not get misclassified as a retryable 503.
+		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	default:
 		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}

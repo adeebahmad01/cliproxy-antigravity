@@ -794,3 +794,22 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
 	}
 }
+
+func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	banner := "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)"
+	if _, err := acpTurnResult("conv-1", banner, usage); err == nil {
+		t.Fatal("expected an error banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("got %s/%d, want agy_upstream_unavailable/503", pe.Code, pe.HTTPStatus)
+	}
+
+	answer := "⚠ Heads up: the build finished successfully, see the log for details."
+	res, err := acpTurnResult("conv-1", answer, usage)
+	if err != nil {
+		t.Fatalf("ordinary ⚠ answer should succeed, got %v", err)
+	}
+	if res.Response != answer || res.Usage.TotalTokens != 15 || res.ConversationID != "conv-1" || res.Status != "SUCCESS" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+}
