@@ -1224,6 +1224,27 @@ func agyTransientUnavailable(msg string) bool {
 		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
 }
 
+// agyQuotaReset extracts the reset delay from a quota banner such as
+// "⚠ Individual quota reached. ... Resets in 98h43m51s."
+func agyQuotaReset(msg string) time.Duration {
+	lower := strings.ToLower(msg)
+	const marker = "resets in "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+len(marker):]
+	if cut := strings.IndexAny(rest, ".\n\r"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+	d, err := time.ParseDuration(rest)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
 const tosViolationCode = "tos_violation"
 
 // agyLicenseUnavailable reports the transient ⚠ license banner that agy
@@ -1279,7 +1300,9 @@ func agyErrorBanner(msg string) bool {
 	}
 	body := strings.TrimSpace(strings.TrimPrefix(t, "⚠"))
 	lower := strings.ToLower(body)
-	return agyTransientUnavailable(body) ||
+	quotaBanner := strings.HasPrefix(lower, "individual quota reached") &&
+		(strings.Contains(lower, "upgrade your subscription") || strings.Contains(lower, "resets in"))
+	return agyTransientUnavailable(body) || quotaBanner ||
 		strings.HasPrefix(lower, "this service has been disabled in this account") ||
 		strings.HasPrefix(lower, "you do not have a valid license of this product")
 }
@@ -1345,6 +1368,11 @@ func classifyAgyError(err error, stderr string) error {
 		return pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, "Antigravity license check failed"), http.StatusServiceUnavailable, 30)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
 		markLimitsStale()
+		// An exhausted individual quota can report days until reset; cool the
+		// credential until then so every request does not retry a dead account.
+		if reset := agyQuotaReset(msg); reset > 0 {
+			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+		}
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pError(errorCodeRequestScoped, nonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)

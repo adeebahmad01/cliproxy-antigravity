@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAgyModelLines(t *testing.T) {
@@ -661,6 +662,33 @@ func TestClassifyAgyErrorLicenseBannerIsRetryable(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorQuotaBannerIsRateLimit(t *testing.T) {
+	banner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
+	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
+	wantAfter := int((98*time.Hour + 43*time.Minute + 51*time.Second).Seconds())
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != wantAfter {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=%d", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds, wantAfter)
+	}
+}
+
+func TestAgyQuotaReset(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+	}{
+		{"Resets in 98h43m51s.", 98*time.Hour + 43*time.Minute + 51*time.Second},
+		{"resets in 30m", 30 * time.Minute},
+		{"Resets in 98h 43m 51s", 98*time.Hour + 43*time.Minute + 51*time.Second},
+		{"No reset information", 0},
+		{"Resets soon", 0},
+	}
+	for _, tc := range cases {
+		if got := agyQuotaReset(tc.msg); got != tc.want {
+			t.Fatalf("agyQuotaReset(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
 func TestAgyErrorBanner(t *testing.T) {
 	cases := []struct {
 		msg  string
@@ -671,6 +699,8 @@ func TestAgyErrorBanner(t *testing.T) {
 		{"⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal.", true},
 		{"⚠ A violation of Terms of Service can lead to account suspension; please review the policy.", false},
 		{"⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again.", true},
+		{"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s.", true},
+		{"⚠ Individual quota reached is a dashboard metric you can monitor.", false},
 		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
 		{"OK (v1)", false},
 		{"Here is the result: ⚠ warning, check the logs", false},

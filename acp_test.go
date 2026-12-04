@@ -811,6 +811,13 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
 	}
 
+	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
+	if _, err := acpTurnResult("conv-1", quotaBanner, agyUsage{}); err == nil {
+		t.Fatal("expected quota banner turn to fail even with zero usage")
+	} else if pe := asPluginError(err); pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != 355431 {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=355431", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
 	answer := "⚠ Heads up: the build finished successfully, see the log for details."
 	res, err := acpTurnResult("conv-1", answer, usage)
 	if err != nil {
