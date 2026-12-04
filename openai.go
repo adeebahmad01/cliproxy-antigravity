@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -315,15 +316,59 @@ func removeStagedPrompt(path string) {
 	_ = os.Remove(path)
 }
 
-// fileHandoffPrompt is the short inline prompt sent when the request is staged.
-func fileHandoffPrompt(path string, promptBytes int) string {
-	return fileHandoffPromptFor(path, promptBytes, true)
+// agy's read_file returns at most this many lines, or this many bytes of the range rendered as "N: line".
+const (
+	agyReadMaxLines = 800
+	agyReadMaxBytes = 46080
+)
+
+type readChunk struct{ start, end, offset int }
+
+// stagedReadChunks splits text into read_file ranges that each fit one call, so agy can read the
+// whole file in one round of parallel calls. A line too long for one call is read by ByteOffset.
+func stagedReadChunks(text string) []readChunk {
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	var chunks []readChunk
+	start, size := 1, 0
+	for i, line := range lines {
+		n := i + 1
+		rendered := len(strconv.Itoa(n)) + 2 + len(line) + 1
+		if size > 0 && (size+rendered > agyReadMaxBytes || n-start >= agyReadMaxLines) {
+			chunks = append(chunks, readChunk{start, n - 1, 0})
+			start, size = n, 0
+		}
+		if rendered > agyReadMaxBytes {
+			for off := 0; off < rendered-1; off += agyReadMaxBytes {
+				chunks = append(chunks, readChunk{n, n, off})
+			}
+			start = n + 1
+			continue
+		}
+		size += rendered
+	}
+	if size > 0 {
+		chunks = append(chunks, readChunk{start, len(lines), 0})
+	}
+	return chunks
 }
 
-func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
+// writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
+func writeReadPlan(b *strings.Builder, path, text string) {
+	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
+	for _, c := range stagedReadChunks(text) {
+		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
+		if c.offset > 0 {
+			fmt.Fprintf(b, " ByteOffset=%d", c.offset)
+		}
+		b.WriteByte('\n')
+	}
+}
+
+// fileHandoffPromptFor is the short inline prompt sent when the request is staged.
+func fileHandoffPromptFor(path, staged string, hasTools bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged)
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
