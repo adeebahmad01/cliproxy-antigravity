@@ -1063,8 +1063,8 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
 			usage := acpUsageToAgy(res.Usage)
-			if usage.TotalTokens == 0 && agyUpstreamErrorBanner(text.String()) {
-				return agyResult{}, pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(text.String(), "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120), false
+			if usage.TotalTokens == 0 && agyErrorBanner(text.String()) {
+				return agyResult{}, classifyAgyError(errors.New(strings.TrimSpace(text.String())), ""), false
 			}
 			return agyResult{
 				ConversationID: sessionID,

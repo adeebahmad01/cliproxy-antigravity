@@ -585,18 +585,35 @@ func TestClassifyAgyErrorUpstreamUnavailableIsRetryable(t *testing.T) {
 	}
 }
 
-func TestAgyUpstreamErrorBanner(t *testing.T) {
+func TestAgyErrorBanner(t *testing.T) {
 	cases := []struct {
 		msg  string
 		want bool
 	}{
 		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
+		{"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", true},
 		{"OK (v1)", false},
 		{"Here is the result: ⚠ warning, check the logs", false},
 	}
 	for _, tc := range cases {
-		if got := agyUpstreamErrorBanner(tc.msg); got != tc.want {
-			t.Fatalf("agyUpstreamErrorBanner(%q) = %v, want %v", tc.msg, got, tc.want)
+		if got := agyErrorBanner(tc.msg); got != tc.want {
+			t.Fatalf("agyErrorBanner(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyAgyErrorTOSViolationIsCredentialError(t *testing.T) {
+	cases := []struct {
+		err    error
+		stderr string
+	}{
+		{errors.New("This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."), ""},
+		{errors.New("agent failed"), `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"reason":"TOS_VIOLATION","short_error":"This service has been disabled in this account for violation of Terms of Service."}`},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(tc.err, tc.stderr))
+		if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("classifyAgyError(%v, %q) = %s/%d retryable=%v, want tos_violation/403 non-retryable", tc.err, tc.stderr, pe.Code, pe.HTTPStatus, pe.Retryable)
 		}
 	}
 }

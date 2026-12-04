@@ -1224,12 +1224,34 @@ func agyTransientUnavailable(msg string) bool {
 		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
 }
 
-// agyUpstreamErrorBanner reports whether the agent surfaced a transient
-// upstream capacity error as its assistant message (a leading ⚠ banner)
-// instead of failing the turn.
-func agyUpstreamErrorBanner(msg string) bool {
+const tosViolationCode = "tos_violation"
+
+// isAgyTOSReason reports whether an upstream policy reason means the account
+// has been deactivated for a Terms of Service violation.
+func isAgyTOSReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "TOS_VIOLATION", "SERVICE_SUSPENDED":
+		return true
+	}
+	return false
+}
+
+// agyTOSViolation reports whether the agent surfaced a Terms of Service
+// violation. This is a credential-level failure: the account has been
+// deactivated upstream and must be taken out of rotation.
+func agyTOSViolation(msg string) bool {
+	lower := strings.ToLower(msg)
+	return isAgyTOSReason(msg) ||
+		strings.Contains(lower, "tos_violation") ||
+		strings.Contains(lower, "violation of terms of service") ||
+		strings.Contains(lower, "terms of service violation")
+}
+
+// agyErrorBanner reports whether the agent surfaced a terminal upstream error
+// as its assistant message (a leading ⚠ banner) instead of failing the turn.
+func agyErrorBanner(msg string) bool {
 	t := strings.TrimSpace(msg)
-	return strings.HasPrefix(t, "⚠") && agyTransientUnavailable(t)
+	return strings.HasPrefix(t, "⚠") && (agyTransientUnavailable(t) || agyTOSViolation(t))
 }
 
 func classifyAgyError(err error, stderr string) error {
@@ -1259,6 +1281,8 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
+		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
+			return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
@@ -1276,6 +1300,8 @@ func classifyAgyError(err error, stderr string) error {
 	}
 
 	switch {
+	case agyTOSViolation(msg):
+		return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
 	case agyTransientUnavailable(msg):
 		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
@@ -1507,6 +1533,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	_ = model
 	session := run.session
 	out := newChatStream(req, session.clientID())
+	out.authHome = run.cfg.AccountHome
 	defer out.stopKeepalive()
 	updateConversationID := func(nativeID string) {
 		if nativeID = strings.TrimSpace(nativeID); nativeID != "" && nativeID != session.NativeID {

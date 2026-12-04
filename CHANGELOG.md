@@ -7,6 +7,7 @@ All notable changes to this project will be documented here.
 ### Fixed
 
 - Antigravity upstream capacity failures (`UNAVAILABLE (code 503): No capacity available ...`) are no longer reported as successful assistant messages with zero usage. ACP turns whose only output is the `⚠ ...` error banner now return a retryable HTTP 503 so CLIProxyAPI can cool the credential down and retry on another account instead of emitting the banner as model content or an empty HTTP 200.
+- Antigravity Terms of Service violations (`PERMISSION_DENIED`, reason `TOS_VIOLATION`, or the `This service has been disabled in this account for violation of Terms of Service` message) now disable the offending account's auth file and fail over to the next credential, matching native CLIProxyAPI behaviour instead of retrying the deactivated account forever.
 
 ## [0.7.1] - 2026-11-26
 

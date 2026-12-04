@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -364,4 +365,95 @@ func expandHome(path string) string {
 		}
 	}
 	return trimmed
+}
+
+// authHome returns the account home recorded in an auth file's metadata.
+func authHome(meta map[string]any) string {
+	home, _ := meta["home"].(string)
+	return home
+}
+
+// deactivateTOSViolationForHome disables the auth file backing home when err
+// reports a Terms of Service violation. Antigravity deactivates the whole
+// account in that case, so the credential must leave the rotation instead of
+// being retried after a short cooldown.
+func deactivateTOSViolationForHome(home string, err error) {
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.Code != tosViolationCode {
+		return
+	}
+	disableAgyAuthFilesForHome(home)
+}
+
+// disableAgyAuthFilesForHome marks the provider auth file(s) pointing at home
+// as disabled so CLIProxyAPI stops routing new requests to that account.
+func disableAgyAuthFilesForHome(home string) {
+	if dir := currentAuthDir(); dir != "" {
+		disableAgyAuthFilesInDir(dir, home)
+	}
+}
+
+func disableAgyAuthFilesInDir(dir, home string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	home = normalizeAuthHome(home)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var meta struct {
+			Type     string `json:"type"`
+			Home     string `json:"home"`
+			Disabled bool   `json:"disabled"`
+		}
+		if json.Unmarshal(data, &meta) != nil || !strings.EqualFold(meta.Type, providerID) || meta.Disabled {
+			continue
+		}
+		if normalizeAuthHome(meta.Home) != home {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(data, &obj) != nil {
+			continue
+		}
+		obj["disabled"] = json.RawMessage("true")
+		encoded, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		tmp, err := os.CreateTemp(dir, "."+entry.Name()+".*.tmp")
+		if err != nil {
+			continue
+		}
+		tmpName := tmp.Name()
+		_, werr := tmp.Write(append(encoded, '\n'))
+		cerr := tmp.Close()
+		if werr != nil || cerr != nil {
+			os.Remove(tmpName)
+			continue
+		}
+		_ = os.Chmod(tmpName, 0o600)
+		if err := os.Rename(tmpName, path); err != nil {
+			os.Remove(tmpName)
+		}
+	}
+}
+
+// normalizeAuthHome canonicalizes an account home for comparison.
+func normalizeAuthHome(home string) string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return ""
+	}
+	if validated, err := validateWorkdir(home); err == nil {
+		return validated
+	}
+	return filepath.Clean(home)
 }

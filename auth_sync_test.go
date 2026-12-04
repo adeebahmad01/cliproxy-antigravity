@@ -123,3 +123,52 @@ func TestEnsureAuthFileSkipsWhenValidExists(t *testing.T) {
 		t.Errorf("expected exactly 1 file in authDir, found %d", len(files))
 	}
 }
+
+func TestDisableAgyAuthFilesInDir(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	active := write("active.json", `{"type":"agy","home":"/tmp/home-a","disabled":false}`)
+	other := write("other.json", `{"type":"agy","home":"/tmp/home-b","disabled":false}`)
+	native := write("native.json", `{"type":"antigravity","home":"/tmp/home-a","disabled":false}`)
+
+	disableAgyAuthFilesInDir(dir, "/tmp/home-a")
+
+	var meta struct {
+		Type     string `json:"type"`
+		Home     string `json:"home"`
+		Disabled bool   `json:"disabled"`
+	}
+	data, err := os.ReadFile(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.Disabled || meta.Type != "agy" || meta.Home != "/tmp/home-a" {
+		t.Fatalf("active auth file = %s, want disabled agy file with home preserved", data)
+	}
+	for _, path := range []string{other, native} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta = struct {
+			Type     string `json:"type"`
+			Home     string `json:"home"`
+			Disabled bool   `json:"disabled"`
+		}{}
+		if err := json.Unmarshal(data, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta.Disabled {
+			t.Fatalf("%s was disabled, want untouched: %s", path, data)
+		}
+	}
+}

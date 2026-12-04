@@ -229,6 +229,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	defer plan.releaseMedia()
 
 	out := newChatStream(req, "")
+	out.authHome = cfg.AccountHome
 	defer out.stopKeepalive()
 	keepaliveInterval := streamKeepaliveInterval(cfg)
 	var streamed strings.Builder
