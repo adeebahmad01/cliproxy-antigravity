@@ -67,7 +67,8 @@ const (
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
-		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries
 }
 
 var configState = struct {

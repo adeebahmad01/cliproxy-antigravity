@@ -668,6 +668,8 @@ func TestAgyErrorBanner(t *testing.T) {
 	}{
 		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
 		{"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", true},
+		{"⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal.", true},
+		{"⚠ A violation of Terms of Service can lead to account suspension; please review the policy.", false},
 		{"⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again.", true},
 		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
 		{"OK (v1)", false},

@@ -280,3 +280,15 @@ stream_keepalive_interval: 15s
 		}
 	}
 }
+
+func TestACPSettingsChangedIncludesRetryBudget(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ModelAPIMaxRetries = base.ModelAPIMaxRetries + 1
+	if !acpSettingsChanged(base, changed) {
+		t.Fatal("expected ModelAPIMaxRetries change to retire resident agy processes")
+	}
+	if acpSettingsChanged(base, base) {
+		t.Fatal("identical config must not be reported as changed")
+	}
+}

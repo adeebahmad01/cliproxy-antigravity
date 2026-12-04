@@ -1269,9 +1269,19 @@ func agyTOSViolationError(msg string, autoDisable bool) error {
 
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
 // as its assistant message (a leading ⚠ banner) instead of failing the turn.
+// The account-level checks are anchored to the known upstream banner wording so
+// an ordinary answer that merely discusses Terms of Service or licensing is not
+// rejected as an account failure.
 func agyErrorBanner(msg string) bool {
 	t := strings.TrimSpace(msg)
-	return strings.HasPrefix(t, "⚠") && (agyTransientUnavailable(t) || agyTOSViolation(t) || agyLicenseUnavailable(t))
+	if !strings.HasPrefix(t, "⚠") {
+		return false
+	}
+	body := strings.TrimSpace(strings.TrimPrefix(t, "⚠"))
+	lower := strings.ToLower(body)
+	return agyTransientUnavailable(body) ||
+		strings.HasPrefix(lower, "this service has been disabled in this account") ||
+		strings.HasPrefix(lower, "you do not have a valid license of this product")
 }
 
 func classifyAgyError(err error, stderr string) error {

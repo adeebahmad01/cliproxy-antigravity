@@ -820,3 +820,25 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 		t.Fatalf("unexpected result: %#v", res)
 	}
 }
+
+func TestStreamHeldForLeadingBanner(t *testing.T) {
+	cases := []struct {
+		streamed string
+		emitted  int
+		want     bool
+	}{
+		{"", 0, true},
+		{" ", 0, true},
+		{"\n\t ", 0, true},
+		{" hello", 0, false},
+		{"⚠ No capacity available", 0, true},
+		{" \n⚠ No capacity available", 0, true},
+		{"hello", 5, false},
+		{"⚠ later", 5, false},
+	}
+	for _, tc := range cases {
+		if got := streamHeldForLeadingBanner(tc.streamed, tc.emitted); got != tc.want {
+			t.Fatalf("streamHeldForLeadingBanner(%q, %d) = %v, want %v", tc.streamed, tc.emitted, got, tc.want)
+		}
+	}
+}
