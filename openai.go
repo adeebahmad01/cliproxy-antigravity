@@ -231,6 +231,9 @@ func promptStagingDir() string {
 // stagingDirOverride lets tests isolate the staging root.
 var stagingDirOverride string
 
+// activeStagedDirs holds the turn directories still in use, which the sweep must not remove.
+var activeStagedDirs sync.Map
+
 // ensurePrivateStagingDir creates the staging root and refuses to use one another
 // local user could control. MkdirAll keeps an existing directory's mode and owner,
 // so a shared /tmp entry created first by someone else would otherwise be accepted.
@@ -261,11 +264,15 @@ func writePromptFile(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Sweep directories left behind by a crashed turn.
+	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
 	if entries, readErr := os.ReadDir(base); readErr == nil {
 		for _, entry := range entries {
+			stale := filepath.Join(base, entry.Name())
+			if _, active := activeStagedDirs.Load(stale); active {
+				continue
+			}
 			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+				_ = os.RemoveAll(stale)
 			}
 		}
 	}
@@ -289,6 +296,7 @@ func writePromptFile(prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
+	activeStagedDirs.Store(filepath.Dir(path), struct{}{})
 	return path, nil
 }
 
@@ -298,6 +306,7 @@ func removeStagedPrompt(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
+	activeStagedDirs.Delete(dir)
 	// Only clean up directories this plugin created.
 	if filepath.Dir(dir) == promptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
 		_ = os.RemoveAll(dir)
