@@ -11,6 +11,7 @@ All notable changes to this project will be documented here.
 ### Fixed
 
 - `mode: acp` stages prompts over `max_prompt_bytes` like print mode instead of letting `agy` drop their tail; an oversized follow-up stages only its new messages and stays on the reused session.
+- The staged-prompt handoff lists every `read_file` range, so `agy` reads the file in one round of parallel calls instead of 2–3 (about half the read time).
 
 ## [0.7.1] - 2026-11-26
 
