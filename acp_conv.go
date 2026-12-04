@@ -105,31 +105,29 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	full        []acpPromptBlock
+	hasFull     bool
+	follow      []acpPromptBlock
+	reuse       *acpConv
+	scope       string
+	tools       []json.RawMessage
+	messages    []chatMessage
+	chatReq     chatCompletionRequest
+	opts        agyOptions
+	cfg         pluginConfig
+	debug       string
+	mediaRefs   []string
+	stagedPath  string
+	stagedBytes int
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
-	if err != nil {
+	if err := p.buildFull(); err != nil {
 		return nil, err
 	}
-	p.full = full
-	p.hasFull = true
-	p.mediaRefs = append(p.mediaRefs, paths...)
 	return p.full, nil
 }
 
@@ -138,6 +136,8 @@ func (p *acpPlan) releaseMedia() {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
+	removeStagedPrompt(p.stagedPath)
+	p.stagedPath = ""
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -173,19 +173,26 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if conv != nil {
 		var attachments []acpPromptBlock
 		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil && cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(text) > cfg.MaxPromptBytes {
+		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
+			if cfg.MaxPromptAction == promptActionError {
+				log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
+				err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+			} else if plan.stagedPath, err = writePromptFile(text); err == nil {
+				// agy would cut an oversized follow-up from the tail, so stage just the new messages.
+				log.Printf("cliproxy-antigravity: staged oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
+				plan.stagedBytes = len(text)
+				text = followUpHandoffPrompt(plan.stagedPath, text)
+			}
+		}
+		if err != nil {
 			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+			restoreConv(key, conv)
+			return nil, err
 		}
-		if err == nil {
-			plan.reuse = conv
-			plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
-			plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
-			return plan, nil
-		}
-		restoreConv(key, conv)
-		return nil, err
+		plan.reuse = conv
+		plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
+		plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
+		return plan, nil
 	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
@@ -227,6 +234,17 @@ func lastAssistantIndex(messages []chatMessage) int {
 
 func startsWithSlash(text string) bool {
 	return strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "/")
+}
+
+// followUpHandoffPrompt points a reused session at its staged new messages; the earlier
+// conversation is already in the session, and the staged text ends with any tool reminder.
+func followUpHandoffPrompt(path, staged string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: the newest messages of this conversation (%d bytes) are stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged)
+	b.WriteString("Then continue this conversation from those messages and answer the latest one, without leaving the reply empty.\n")
+	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	return b.String()
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {

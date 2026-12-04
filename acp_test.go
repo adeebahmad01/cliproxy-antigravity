@@ -51,6 +51,7 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
       ;;
@@ -128,6 +129,42 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	}
 	if got := acpModelChoice(agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
 		t.Fatalf("missing variant should fall back to base model, got %q", got)
+	}
+}
+
+func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _, _ := setupFakeACP(t)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+
+	req := rpcExecutorRequest{
+		StreamID:     "s-thoughts",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": acctHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	cfg.AccountHome = acctHome
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr != nil {
+		t.Fatalf("stream closed with error: %v", closeErr)
+	}
+
+	s := stream.String()
+	thought := strings.Index(s, `"reasoning_content":"**Thinking** it over"`)
+	reply := strings.Index(s, `"content":"acp ok (`)
+	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
+		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
 	}
 }
 
@@ -745,6 +782,77 @@ func TestACPProtectedMediaCountLimitAndWriteCancellationAndTempShutdown(t *testi
 	retireAllACP()
 	if temp.alive() {
 		t.Fatal("expected retireAllACP to shut down tracked temporary discovery client")
+	}
+}
+
+func TestACPStagesOversizedPromptAndRemovesItOnRelease(t *testing.T) {
+	useTempStagingDir(t)
+	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
+	blob := strings.Repeat("x", 30000)
+	plan, err := planACP(stagedRequest(t, len(blob)), agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inline, _ := plan.full[0]["text"].(string)
+	if len(plan.full) != 1 || len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
+		t.Fatalf("expected a short handoff prompt, got %d blocks / %d bytes", len(plan.full), len(inline))
+	}
+	path := stagedPathFromHandoff(t, inline)
+	if staged, err := os.ReadFile(path); err != nil || !strings.Contains(string(staged), blob) {
+		t.Fatalf("staged file %s missing the full prompt: %v", path, err)
+	}
+	plan.releaseMedia()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("staged prompt %s should be removed after the turn, stat err=%v", path, err)
+	}
+}
+
+func TestACPOversizedFollowUpStagesNewMessagesOnReusedSession(t *testing.T) {
+	useTempStagingDir(t)
+	t.Cleanup(dropAllConvs)
+	cfg := pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	priorMsgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+		{Role: "assistant", Content: json.RawMessage(`"hello"`)},
+	}
+	key := convKey(convScope(cfg, opts), nil, priorMsgs)
+	putConv(key, &acpConv{client: &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}}, sessionID: "sess-1"})
+
+	blob := strings.Repeat("y", 30000)
+	plan, err := planACP(rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"` + blob + `"}]}`),
+	}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.reuse == nil || plan.reuse.sessionID != "sess-1" || plan.hasFull {
+		t.Fatalf("an oversized follow-up should stay on the reused session, got reuse=%+v full=%v", plan.reuse, plan.hasFull)
+	}
+	inline, _ := plan.follow[0]["text"].(string)
+	if len(inline) >= cfg.MaxPromptBytes || strings.Contains(inline, blob) {
+		t.Fatalf("expected a short handoff prompt, got %d bytes", len(inline))
+	}
+	path := stagedPathFromHandoff(t, inline)
+	staged, err := os.ReadFile(path)
+	if err != nil || string(staged) != blob {
+		t.Fatalf("staged file should hold only the new message: %v", err)
+	}
+
+	// The reused session died, so runACP replays the full prompt, which stages it again.
+	full, err := plan.ensureFull()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("staged follow-up %s should be removed when the full replay restages, stat err=%v", path, err)
+	}
+	fullText, _ := full[0]["text"].(string)
+	fullPath := stagedPathFromHandoff(t, fullText)
+	plan.releaseMedia()
+	if _, err := os.Stat(fullPath); !os.IsNotExist(err) {
+		t.Fatalf("staged replay %s should be removed after the turn, stat err=%v", fullPath, err)
 	}
 }
 
