@@ -344,7 +344,6 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		}
 		resp, err := executeNonStream(req)
 		if err != nil {
-			deactivateTOSViolationForHome(authHome(req.AuthMetadata), err)
 			return nil, err
 		}
 		return okEnvelope(resp)

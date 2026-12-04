@@ -982,7 +982,6 @@ type chatStream struct {
 	keepaliveErr   error
 	keepaliveOnce  sync.Once
 	keepaliveWG    sync.WaitGroup
-	authHome       string
 }
 
 func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
@@ -1128,7 +1127,6 @@ func (s *chatStream) finish() {
 }
 
 func (s *chatStream) closeError(err error) {
-	deactivateTOSViolationForHome(s.authHome, err)
 	s.stopKeepalive()
 	s.mu.Lock()
 	if s.closed {

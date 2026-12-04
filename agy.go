@@ -1533,7 +1533,6 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	_ = model
 	session := run.session
 	out := newChatStream(req, session.clientID())
-	out.authHome = run.cfg.AccountHome
 	defer out.stopKeepalive()
 	updateConversationID := func(nativeID string) {
 		if nativeID = strings.TrimSpace(nativeID); nativeID != "" && nativeID != session.NativeID {
