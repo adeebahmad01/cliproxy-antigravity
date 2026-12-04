@@ -1247,6 +1247,16 @@ func agyTOSViolation(msg string) bool {
 		strings.Contains(lower, "terms of service violation")
 }
 
+// agyTOSViolationError builds the credential error for a Terms of Service
+// violation. With auto-disable off it falls back to a plain permission error,
+// so CLIProxyAPI cools the credential down instead of deactivating it.
+func agyTOSViolationError(msg string, autoDisable bool) error {
+	if autoDisable {
+		return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+	}
+	return pError("agy_permission_denied", nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+}
+
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
 // as its assistant message (a leading ⚠ banner) instead of failing the turn.
 func agyErrorBanner(msg string) bool {
@@ -1282,7 +1292,7 @@ func classifyAgyError(err error, stderr string) error {
 	if hasStructured {
 		switch {
 		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
-			return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+			return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
@@ -1301,7 +1311,7 @@ func classifyAgyError(err error, stderr string) error {
 
 	switch {
 	case agyTOSViolation(msg):
-		return pError(tosViolationCode, nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation"), http.StatusForbidden)
+		return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
 	case agyTransientUnavailable(msg):
 		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):

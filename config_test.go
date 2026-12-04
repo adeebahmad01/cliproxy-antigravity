@@ -128,6 +128,23 @@ enforce_limits: null
 	}
 }
 
+func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
+	cfg, err := parsePluginConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should default to true")
+	}
+	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should be false")
+	}
+}
+
 func TestExpandHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

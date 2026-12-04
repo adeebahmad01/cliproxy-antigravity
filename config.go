@@ -23,6 +23,7 @@ type pluginConfig struct {
 	LimitsTracking             bool
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
+	AutoDisableTOS             bool
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage" or "error") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
@@ -43,6 +44,7 @@ func defaultConfig() pluginConfig {
 		PrintTimeout:            "30m",
 		LimitsTracking:          true,
 		LimitsRefreshInterval:   "1m",
+		AutoDisableTOS:          true,
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
@@ -388,6 +390,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: enforce_limits must be true or false", lineNo+1)
 			}
 			cfg.EnforceLimits = parsed
+		case "auto_disable_tos":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo+1)
+			}
+			cfg.AutoDisableTOS = parsed
 		case "max_prompt_bytes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || (parsed != 0 && parsed < 16*1024) {

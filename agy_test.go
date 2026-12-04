@@ -602,6 +602,17 @@ func TestAgyErrorBanner(t *testing.T) {
 	}
 }
 
+func TestAgyTOSViolationErrorToggle(t *testing.T) {
+	pe := asPluginError(agyTOSViolationError("violation of Terms of Service", true))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("auto-disable on = %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	}
+	pe = asPluginError(agyTOSViolationError("violation of Terms of Service", false))
+	if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("auto-disable off = %s/%d, want agy_permission_denied/403", pe.Code, pe.HTTPStatus)
+	}
+}
+
 func TestClassifyAgyErrorTOSViolationIsCredentialError(t *testing.T) {
 	cases := []struct {
 		err    error
