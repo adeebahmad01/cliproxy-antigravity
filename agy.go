@@ -1610,12 +1610,11 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 
 	fullResponse := terminal.Response
-	if fullResponse == "" {
+	if strings.TrimSpace(fullResponse) == "" {
 		fullResponse = streamedText.String()
 	}
 
-	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
@@ -1626,7 +1625,14 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		}
 		return
 	}
-	if opts.HasTools && isToolCall {
+	// The final result may complete the held deltas, but must not replace them
+	// with a different tool call or turn an already streamed reply into one.
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if opts.HasTools && emittedLen == 0 && strings.HasPrefix(fullResponse, streamedText.String()) {
+		toolCalls, isToolCall = parseToolCalls(fullResponse, declaredTools(req.Payload))
+	}
+	if isToolCall {
 		// Emit tool_calls delta chunk
 		if err := emit(map[string]any{
 			"tool_calls": toolCalls,
@@ -1651,14 +1657,10 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 
-	// If it was buffered thinking it was a tool call but turned out not to be
-	if streamedText.Len() > emittedLen {
-		if err := emit(map[string]any{"content": streamedText.String()[emittedLen:]}, nil, nil); err != nil {
-			out.closeError(err)
-			return
-		}
-	} else if streamedText.Len() == 0 && terminal.Response != "" {
-		if err := emit(map[string]any{"content": terminal.Response}, nil, nil); err != nil {
+	// Flush the full result if held, or only its unsent suffix if it extends
+	// text already delivered. An inconsistent final cannot retract that text.
+	if pending, extends := strings.CutPrefix(fullResponse, streamedText.String()[:emittedLen]); extends && pending != "" {
+		if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}
@@ -1686,8 +1688,6 @@ const (
 	toolPrefixNone
 )
 
-var toolCallMarkers = []string{"<function_calls", "```tool_calls", "<invoke"}
-
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`").
 func toolCallPrefixState(text string) toolPrefixState {
@@ -1696,11 +1696,11 @@ func toolCallPrefixState(text string) toolPrefixState {
 		return toolPrefixPending
 	}
 	pending := false
-	for _, marker := range toolCallMarkers {
-		if strings.HasPrefix(trimmed, marker) {
+	for _, wrapper := range toolCallWrappers {
+		if strings.HasPrefix(trimmed, wrapper.open) {
 			return toolPrefixMatch
 		}
-		if strings.HasPrefix(marker, trimmed) {
+		if strings.HasPrefix(wrapper.open, trimmed) {
 			pending = true
 		}
 	}

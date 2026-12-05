@@ -224,17 +224,21 @@ func TestClassifyAgyErrorUnknownModel(t *testing.T) {
 
 func TestToolCallPrefixState(t *testing.T) {
 	tests := map[string]toolPrefixState{
-		"":                  toolPrefixPending,
-		"  ":                toolPrefixPending,
-		"`":                 toolPrefixPending,
-		"```tool":           toolPrefixPending,
-		"```tool_calls\n[":  toolPrefixMatch,
-		"\n<invoke":         toolPrefixMatch,
-		"<function_c":       toolPrefixPending,
-		"<function_calls>":  toolPrefixMatch,
-		"\n[{":              toolPrefixNone,
-		"Hello":             toolPrefixNone,
-		"```python\nprint)": toolPrefixNone,
+		"":                   toolPrefixPending,
+		"  ":                 toolPrefixPending,
+		"`":                  toolPrefixPending,
+		"```tool":            toolPrefixPending,
+		"```tool_calls":      toolPrefixPending,
+		"```tool_calls\r":    toolPrefixPending,
+		"```tool_calls\n<":   toolPrefixMatch,
+		"```tool_calls\r\n<": toolPrefixMatch,
+		"```tool_calls<":     toolPrefixNone,
+		"\n<invoke":          toolPrefixNone,
+		"<function_c":        toolPrefixPending,
+		"<function_calls>":   toolPrefixMatch,
+		"\n[{":               toolPrefixNone,
+		"Hello":              toolPrefixNone,
+		"```python\nprint)":  toolPrefixNone,
 	}
 	for text, want := range tests {
 		if got := toolCallPrefixState(text); got != want {

@@ -217,6 +217,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
 	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
 	b.WriteString("String and scalar parameters are written as is, without quoting or escaping; lists and objects use JSON.\n")
+	b.WriteString("Parameter opening and closing tags are reserved; do not include them in parameter values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
@@ -607,16 +608,38 @@ func resolveToolName(name string, declared []string) string {
 	return trimmed
 }
 
-// ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
+// Both streaming and final parsing use these exact opening markers.
+var toolCallWrappers = [...]struct{ open, close string }{
+	{"<function_calls>", "</function_calls>"},
+	{"```tool_calls\n", "\n```"},
+	{"```tool_calls\r\n", "\n```"},
+}
+
 var (
-	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)"[^>]*>((?:\s*<parameter name="[^"]+">.*?</parameter>)*)\s*</invoke>`)
-	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
+	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
+	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
 )
 
-// parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
-// commands and regexes need no JSON escaping.
+// parseToolCalls accepts only a complete leading wrapper, and validates the whole
+// block before returning any calls.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
 	names := toolNamesFromSpecs(tools)
+	if len(names) == 0 {
+		return nil, false
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
+			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
+				calls := parseInvokes(body, tools, names)
+				return calls, len(calls) > 0
+			}
+		}
+	}
+	return nil, false
+}
+
+func parseInvokes(body string, tools []json.RawMessage, names []string) []openAIToolCall {
 	types := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -628,42 +651,82 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 		_ = json.Unmarshal(raw, &tool)
 		types[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
-	// Calls must open the reply or follow the wrapper, and only back-to-back blocks count, so
-	// examples quoted in prose stay text. The ```tool_calls fence is the earlier wrapper.
-	body := strings.TrimSpace(response)
-	for _, wrapper := range []string{"<function_calls>", "```tool_calls"} {
-		if _, after, ok := strings.Cut(body, wrapper); ok && !strings.HasPrefix(body, "<invoke") {
-			body = after
-			break
-		}
-	}
 	var calls []openAIToolCall
-	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {
-		body = body[len(m[0]):]
+	for body = strings.TrimSpace(body); body != ""; body = strings.TrimSpace(body) {
+		m := invokePattern.FindStringSubmatch(body)
+		if m == nil {
+			return nil
+		}
+		body = strings.TrimSpace(body[len(m[0]):])
 		name := resolveToolName(m[1], names)
+		if !slices.Contains(names, name) {
+			return nil
+		}
 		args := map[string]any{}
-		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
-			args[param[1]] = param[2]
-			value := strings.TrimSpace(param[2])
-			if value == "" || value[0] == '"' || !json.Valid([]byte(value)) {
-				continue
+		for !strings.HasPrefix(body, "</invoke>") {
+			param := parameterPattern.FindStringSubmatch(body)
+			if param == nil {
+				return nil
 			}
-			schema := types[name][param[1]]
-			if !schemaAccepts(schema, '"') || (value[0] == '{' || value[0] == '[') && schemaAccepts(schema, value[0]) {
+			// Use the first terminator; never backtrack to a later tag to make
+			// a malformed parameter or call look valid.
+			valueText, rest, closed := strings.Cut(body[len(param[0]):], "</parameter>")
+			if _, duplicate := args[param[1]]; !closed || duplicate || strings.Contains(valueText, "<parameter ") {
+				return nil
+			}
+			body = strings.TrimSpace(rest)
+			args[param[1]] = valueText
+			value := strings.TrimSpace(valueText)
+			kinds := parameterSchemaKinds(types[name][param[1]])
+			var kind parameterKinds
+			if value != "" {
+				kind = parameterJSONKind(value[0])
+			}
+			valid := json.Valid([]byte(value))
+			// Containers (including nullable ones) need valid JSON unless
+			// a string or an unconstrained alternative is allowed.
+			if kinds&parameterContainer != 0 && kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
+				return nil
+			}
+			if valid && kind != parameterString && (kinds&parameterString == 0 || kinds&kind&parameterContainer != 0) {
 				args[param[1]] = json.RawMessage(value)
 			}
 		}
+		body = body[len("</invoke>"):]
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
-	return calls, len(calls) > 0
+	return calls
 }
 
-// schemaAccepts reports whether a parameter schema's top level (type, enum, const, anyOf, oneOf)
-// allows JSON values that start with first: '"' string, '{' object, '[' array.
-// ponytail: any string enum member keeps scalars as text, so enum ["42", 5] turns 5 into "5"; match the literal if that matters.
-func schemaAccepts(raw json.RawMessage, first byte) bool {
+type parameterKinds uint8
+
+const (
+	parameterString parameterKinds = 1 << iota
+	parameterObject
+	parameterArray
+	parameterOther // non-string scalar
+	parameterUnspecified
+	parameterContainer = parameterObject | parameterArray
+)
+
+func parameterJSONKind(first byte) parameterKinds {
+	switch first {
+	case '"':
+		return parameterString
+	case '{':
+		return parameterObject
+	case '[':
+		return parameterArray
+	default:
+		return parameterOther
+	}
+}
+
+// parameterSchemaKinds looks only at top-level shape hints for decoding. It
+// doesn't check required fields, literal matches, or nested values.
+func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 	var s struct {
 		Type         any
 		Enum         []json.RawMessage
@@ -671,18 +734,47 @@ func schemaAccepts(raw json.RawMessage, first byte) bool {
 		AnyOf, OneOf []json.RawMessage
 	}
 	if json.Unmarshal(raw, &s) != nil {
-		return false
+		return parameterUnspecified
 	}
-	name := map[byte]string{'"': "string", '{': "object", '[': "array"}[first]
-	if list, ok := s.Type.([]any); s.Type == name || ok && slices.Contains(list, any(name)) {
-		return true
-	}
-	for _, literal := range append(s.Enum, s.Const) {
-		if len(literal) > 0 && literal[0] == first {
-			return true
+	var kinds parameterKinds
+	addType := func(name any) {
+		switch name {
+		case "string":
+			kinds |= parameterString
+		case "object":
+			kinds |= parameterObject
+		case "array":
+			kinds |= parameterArray
+		default:
+			kinds |= parameterOther
 		}
 	}
-	return slices.ContainsFunc(append(s.AnyOf, s.OneOf...), func(branch json.RawMessage) bool { return schemaAccepts(branch, first) })
+	switch types := s.Type.(type) {
+	case []any:
+		for _, name := range types {
+			addType(name)
+		}
+	case nil:
+	default:
+		addType(types)
+	}
+	// An explicit type remains a constraint even when a subschema
+	// doesn't declare its own type.
+	if kinds != 0 {
+		return kinds
+	}
+	for _, literal := range append(s.Enum, s.Const) {
+		if len(literal) > 0 {
+			kinds |= parameterJSONKind(literal[0])
+		}
+	}
+	for _, branch := range append(s.AnyOf, s.OneOf...) {
+		kinds |= parameterSchemaKinds(branch)
+	}
+	if kinds == 0 {
+		return parameterUnspecified
+	}
+	return kinds
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
