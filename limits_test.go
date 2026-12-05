@@ -222,6 +222,105 @@ func TestClassifyAgyErrorUnknownModel(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorVerificationRequired(t *testing.T) {
+	cases := []string{
+		"Eligibility check failed: Your current account is not eligible to use Antigravity.",
+		"Please verify your account to continue.",
+	}
+	for _, msg := range cases {
+		pe := asPluginError(classifyAgyError(errors.New(msg), ""))
+		if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("classifyAgyError(%q) = %s/%d, want agy_permission_denied/403", msg, pe.Code, pe.HTTPStatus)
+		}
+	}
+}
+
+func TestIsVerificationRequiredText(t *testing.T) {
+	cases := map[string]bool{
+		"⚠ Verification Required":                                                   true,
+		"  ⚠ Verification Required \n":                                              true,
+		"Verification Required":                                                     true,
+		"Eligibility check failed: Your current account is not eligible.":           true,
+		"The API says verification required in step 2.":                             false,
+		"⚠ Verification Required is a banner shown to unverified accounts.":         false,
+		"Here is how to fix Eligibility check failed: check your account settings.": false,
+		"": false,
+	}
+	for input, want := range cases {
+		if got := isVerificationRequiredText(input); got != want {
+			t.Errorf("isVerificationRequiredText(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
+func TestIsACPWarningPrefix(t *testing.T) {
+	quotaMsg := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 106h26m38s."
+	cases := map[string]bool{
+		"":                                true,
+		"  ":                              true,
+		"⚠":                               true,
+		"⚠ Verif":                         true,
+		"⚠ Verification Required":         true,
+		"Verification":                    true,
+		"Eligibility check":               true,
+		"Eligibility check failed: " + strings.Repeat("a", 80): true,
+		"⚠ Ind":                           true,
+		"Individual quota":                true,
+		"⚠ Quota":                         true,
+		"Quota rea":                       true,
+		"⚠ Rate limit":                    true,
+		"Rate limit rea":                  true,
+		quotaMsg:                          true,
+		"Quota reached; resets in 5h":     true,
+		"Rate limit reached. Try again.":  true,
+		"⚠ Note: normal text":             false,
+		"⚠ Verification Required is shown": false,
+		"Hello world":                     false,
+		strings.Repeat(" ", 65):           false,
+		quotaMsg + strings.Repeat("x", 220): false,
+	}
+	for input, want := range cases {
+		if got := isACPWarningPrefix(input); got != want {
+			t.Errorf("isACPWarningPrefix(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
+func TestClassifyACPWarningResponse(t *testing.T) {
+	quotaMsg := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 106h26m38s."
+	pe := asPluginError(classifyACPWarningResponse(quotaMsg))
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("classifyACPWarningResponse(quota) = %#v, want retryable agy_rate_limit/429", pe)
+	}
+	if strings.Contains(pe.Message, "⚠") {
+		t.Fatalf("expected warning icon stripped from message, got %q", pe.Message)
+	}
+
+	for _, msg := range []string{
+		"Quota reached. Please try again later.",
+		"⚠ Rate limit reached for this model.",
+	} {
+		pe := asPluginError(classifyACPWarningResponse(msg))
+		if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests {
+			t.Fatalf("classifyACPWarningResponse(%q) = %s/%d, want agy_rate_limit/429", msg, pe.Code, pe.HTTPStatus)
+		}
+	}
+
+	peVerify := asPluginError(classifyACPWarningResponse("⚠ Verification Required"))
+	if peVerify.Code != "agy_permission_denied" || peVerify.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("classifyACPWarningResponse(verify) = %#v, want agy_permission_denied/403", peVerify)
+	}
+
+	for _, normal := range []string{
+		"⚠ Note: normal text",
+		"Quota reached? Here is how to handle it: " + strings.Repeat("x", 300),
+	} {
+		if err := classifyACPWarningResponse(normal); err != nil {
+			t.Fatalf("classifyACPWarningResponse(%q) = %v, want nil", normal, err)
+		}
+	}
+}
+
 func TestToolCallPrefixState(t *testing.T) {
 	tests := map[string]toolPrefixState{
 		"":                  toolPrefixPending,

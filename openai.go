@@ -557,6 +557,16 @@ func jsonValueEnd(s string, start int) int {
 	return -1
 }
 
+func findClosingFence(body string, start int) int {
+	if idx := strings.LastIndex(body[start:], "\n```"); idx >= 0 {
+		return start + idx
+	}
+	if idx := strings.LastIndex(body[start:], "```"); idx >= 0 {
+		return start + idx
+	}
+	return -1
+}
+
 // payloadAfterFence returns the JSON payload that starts inside the fence whose
 // body begins at start. A fence that closes before any JSON container means the
 // block has no payload ("```json null```" followed by prose), so the search stops
@@ -572,6 +582,10 @@ func payloadAfterFence(text string, start int) string {
 		if end := jsonValueEnd(body, brace); end > 0 {
 			return strings.TrimSpace(body[brace:end])
 		}
+		if closeFence := findClosingFence(body, brace); closeFence > brace {
+			return strings.TrimSpace(body[brace:closeFence])
+		}
+		return strings.TrimSpace(body[brace:])
 	}
 	return ""
 }
@@ -647,6 +661,285 @@ func hasNamedToolCandidate(candidates []toolCallCandidate) bool {
 		}
 	}
 	return false
+}
+
+func tryUnmarshalToolCalls(block string) ([]toolCallCandidate, bool) {
+	var arr []toolCallCandidate
+	if err := json.Unmarshal([]byte(block), &arr); err == nil && hasNamedToolCandidate(arr) {
+		return arr, true
+	}
+	var single toolCallCandidate
+	if err := json.Unmarshal([]byte(block), &single); err == nil && strings.TrimSpace(single.Name) != "" {
+		return []toolCallCandidate{single}, true
+	}
+	return nil, false
+}
+
+func skipJSONWhitespace(s string, idx int) int {
+	for idx < len(s) {
+		switch s[idx] {
+		case ' ', '\t', '\n', '\r':
+			idx++
+		default:
+			return idx
+		}
+	}
+	return idx
+}
+
+func isJSONValueStart(b byte) bool {
+	return b == '{' || b == '[' || b == '"' || b == 't' || b == 'f' || b == 'n' || b == '-' || (b >= '0' && b <= '9')
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isASCIILetterOrDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isValidJSONEscape(s string, backslashIdx int) bool {
+	if backslashIdx+1 >= len(s) {
+		return false
+	}
+	switch s[backslashIdx+1] {
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		return true
+	case 'u':
+		if backslashIdx+5 >= len(s) {
+			return false
+		}
+		for j := 2; j <= 5; j++ {
+			if !isHexDigit(s[backslashIdx+j]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidClosingQuote(s string, after int, wasKey bool, stack []byte) bool {
+	j := skipJSONWhitespace(s, after)
+	if j >= len(s) {
+		return len(stack) == 0
+	}
+	next := s[j]
+	if wasKey {
+		if next != ':' {
+			return false
+		}
+		k := skipJSONWhitespace(s, j+1)
+		return k < len(s) && isJSONValueStart(s[k])
+	}
+	switch next {
+	case '}':
+		return len(stack) == 0 || stack[len(stack)-1] == '{'
+	case ']':
+		return len(stack) == 0 || stack[len(stack)-1] == '['
+	case ',':
+		k := skipJSONWhitespace(s, j+1)
+		if k >= len(s) {
+			return false
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == '{' {
+			return s[k] == '"' || s[k] == '}'
+		}
+		return isJSONValueStart(s[k]) || s[k] == ']'
+	default:
+		return false
+	}
+}
+
+// repairJSONStrings escapes unescaped double quotes, raw control characters, and
+// invalid JSON escape sequences inside JSON string literals when models emit
+// shell/code snippets with unescaped quotes or non-JSON escapes.
+func repairJSONStrings(s string) string {
+	var out strings.Builder
+	out.Grow(len(s) + 16)
+	var stack []byte
+	expectKey := false
+	inString := false
+	wasKey := false
+	inSingleQuote := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch c {
+			case '\\':
+				if isValidJSONEscape(s, i) {
+					out.WriteByte(c)
+					i++
+					out.WriteByte(s[i])
+				} else if i+1 < len(s) && s[i+1] == '\'' {
+					out.WriteByte('\'')
+					i++
+				} else if i+3 < len(s) && s[i+1] == 'x' && isHexDigit(s[i+2]) && isHexDigit(s[i+3]) && !inSingleQuote {
+					out.WriteString(`\u00`)
+					out.WriteByte(s[i+2])
+					out.WriteByte(s[i+3])
+					i += 3
+				} else {
+					out.WriteString("\\\\")
+				}
+			case '\'':
+				out.WriteByte(c)
+				if inSingleQuote {
+					inSingleQuote = false
+				} else if i == 0 || !isASCIILetterOrDigit(s[i-1]) {
+					inSingleQuote = true
+				}
+			case '\n':
+				out.WriteString("\\n")
+			case '\r':
+				out.WriteString("\\r")
+			case 0x09:
+				out.WriteByte('\\')
+				out.WriteByte('t')
+			case '"':
+				if isValidClosingQuote(s, i+1, wasKey, stack) {
+					out.WriteByte('"')
+					inString = false
+					inSingleQuote = false
+				} else {
+					out.WriteString("\\\"")
+				}
+			default:
+				if c < 0x20 {
+					fmt.Fprintf(&out, "\\u%04x", c)
+				} else {
+					out.WriteByte(c)
+				}
+			}
+			continue
+		}
+
+		out.WriteByte(c)
+		switch c {
+		case '{':
+			stack = append(stack, '{')
+			expectKey = true
+		case '[':
+			stack = append(stack, '[')
+			expectKey = false
+		case '}':
+			if len(stack) > 0 && stack[len(stack)-1] == '{' {
+				stack = stack[:len(stack)-1]
+			}
+			expectKey = false
+		case ']':
+			if len(stack) > 0 && stack[len(stack)-1] == '[' {
+				stack = stack[:len(stack)-1]
+			}
+			expectKey = false
+		case ':':
+			expectKey = false
+		case ',':
+			expectKey = len(stack) > 0 && stack[len(stack)-1] == '{'
+		case '"':
+			inString = true
+			inSingleQuote = false
+			wasKey = expectKey
+			expectKey = false
+		}
+	}
+	return out.String()
+}
+
+// sanitizeInvalidJSONEscapes rewrites invalid RFC 8259 JSON escape sequences
+// so malformed tool-call payloads can still unmarshal:
+//   - valid JSON escapes (\", \\, \/, \b, \f, \n, \r, \t, \uHHHH) stay intact
+//   - \xHH becomes \u00HH
+//   - \' becomes '
+//   - any other \c (e.g. \., \d, \s, \w) becomes \\c so literal regex/shell escapes survive
+func sanitizeInvalidJSONEscapes(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			out.WriteString(`\\`)
+			i++
+			continue
+		}
+		c := s[i+1]
+		switch c {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			out.WriteByte('\\')
+			out.WriteByte(c)
+			i += 2
+		case 'u':
+			if i+5 < len(s) && isHexDigit(s[i+2]) && isHexDigit(s[i+3]) && isHexDigit(s[i+4]) && isHexDigit(s[i+5]) {
+				out.WriteString(s[i : i+6])
+				i += 6
+			} else {
+				out.WriteString(`\\u`)
+				i += 2
+			}
+		case 'x':
+			if i+3 < len(s) && isHexDigit(s[i+2]) && isHexDigit(s[i+3]) {
+				out.WriteString(`\u00`)
+				out.WriteByte(s[i+2])
+				out.WriteByte(s[i+3])
+				i += 4
+			} else {
+				out.WriteString(`\\x`)
+				i += 2
+			}
+		case '\'':
+			out.WriteByte('\'')
+			i += 2
+		default:
+			out.WriteString(`\\`)
+			out.WriteByte(c)
+			i += 2
+		}
+	}
+	return out.String()
+}
+
+// stripTrailingJSONCommas removes trailing commas immediately before '}' or ']'
+// outside JSON string literals.
+func stripTrailingJSONCommas(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	inString := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			out.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			out.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			next := skipJSONWhitespace(s, i+1)
+			if next < len(s) && (s[next] == '}' || s[next] == ']') {
+				continue
+			}
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
 }
 
 // toolNameAliases maps the human names models reach for onto the tool names
@@ -752,15 +1045,34 @@ func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) 
 		if block == "" {
 			continue
 		}
-		var arr []toolCallCandidate
-		if err := json.Unmarshal([]byte(block), &arr); err == nil && hasNamedToolCandidate(arr) {
-			candidates = arr
+		if parsed, ok := tryUnmarshalToolCalls(block); ok {
+			candidates = parsed
 			break
 		}
-		var single toolCallCandidate
-		if errSingle := json.Unmarshal([]byte(block), &single); errSingle == nil && strings.TrimSpace(single.Name) != "" {
-			candidates = []toolCallCandidate{single}
-			break
+	}
+	if len(candidates) == 0 {
+		for _, block := range blocks {
+			if block == "" {
+				continue
+			}
+			if stripped := stripTrailingJSONCommas(block); stripped != block {
+				if parsed, ok := tryUnmarshalToolCalls(stripped); ok {
+					candidates = parsed
+					break
+				}
+			}
+			if parsed, ok := tryUnmarshalToolCalls(stripTrailingJSONCommas(repairJSONStrings(block))); ok {
+				candidates = parsed
+				break
+			}
+			if strings.Contains(block, `\`) {
+				if fixed := stripTrailingJSONCommas(sanitizeInvalidJSONEscapes(block)); fixed != block {
+					if parsed, ok := tryUnmarshalToolCalls(fixed); ok {
+						candidates = parsed
+						break
+					}
+				}
+			}
 		}
 	}
 

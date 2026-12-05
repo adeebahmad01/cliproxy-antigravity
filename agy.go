@@ -1285,9 +1285,66 @@ func classifyAgyError(err error, stderr string) error {
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
 		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case strings.Contains(lower, "eligibility check failed") || strings.Contains(lower, "verify your account"):
+		return pError("agy_permission_denied", nonEmpty(msg, "Antigravity account verification required"), http.StatusForbidden)
 	default:
 		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}
+}
+
+// isVerificationRequiredText reports whether s is exactly one of Antigravity's
+// verification-required messages. Strict matching prevents false positives on
+// normal prose containing those words.
+func isVerificationRequiredText(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "⚠ Verification Required" ||
+		trimmed == "Verification Required" ||
+		strings.HasPrefix(trimmed, "Eligibility check failed:")
+}
+
+// classifyACPWarningResponse maps warning banners that `agy acp` emits as plain
+// assistant text (verification required, quota/rate limit reached) into typed
+// plugin errors so callers return the proper HTTP status instead of 200 OK.
+func classifyACPWarningResponse(s string) error {
+	trimmed := strings.TrimSpace(s)
+	if isVerificationRequiredText(trimmed) {
+		return pError("agy_permission_denied", "Antigravity account verification required: "+trimmed, http.StatusForbidden)
+	}
+	noWarn := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+	if len(trimmed) <= 300 && (strings.HasPrefix(noWarn, "Individual quota reached.") ||
+		strings.HasPrefix(noWarn, "Quota reached") ||
+		strings.HasPrefix(noWarn, "Rate limit reached")) {
+		markLimitsStale()
+		return pRetryableError("agy_rate_limit", noWarn, http.StatusTooManyRequests)
+	}
+	return nil
+}
+
+// isACPWarningPrefix reports whether streamed text could still turn into one
+// of Antigravity's ACP warning responses (verification required or quota/rate limit),
+// so streaming callers buffer until the prefix diverges instead of emitting partial error text.
+func isACPWarningPrefix(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "Eligibility check failed:") {
+		return true
+	}
+	noWarn := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+	if len(trimmed) <= 300 && (strings.HasPrefix(noWarn, "Individual quota reached.") ||
+		strings.HasPrefix(noWarn, "Quota reached") ||
+		strings.HasPrefix(noWarn, "Rate limit reached")) {
+		return true
+	}
+	if len(s) > 64 {
+		return false
+	}
+	if strings.HasPrefix("⚠ Verification Required", trimmed) ||
+		strings.HasPrefix("Verification Required", trimmed) ||
+		strings.HasPrefix("Eligibility check failed:", trimmed) {
+		return true
+	}
+	return strings.HasPrefix("Individual quota reached.", noWarn) ||
+		strings.HasPrefix("Quota reached", noWarn) ||
+		strings.HasPrefix("Rate limit reached", noWarn)
 }
 
 func errorString(err error) string {
@@ -1440,6 +1497,9 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	if err != nil {
 		return executorResponse{}, err
 	}
+	if textErr := detectAgyTextError(result.Response); textErr != nil {
+		return executorResponse{}, textErr
+	}
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
 
@@ -1534,6 +1594,8 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	isToolCallStream := false
 	// With client tools, hold text back until it is clear the reply is not a tool-call block.
 	toolDecisionPending := opts.HasTools
+	isQuotaErrorStream := false
+	quotaDecisionPending := true
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -1565,7 +1627,16 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 						toolDecisionPending = false
 					}
 				}
-				if isToolCallStream || toolDecisionPending {
+				if quotaDecisionPending {
+					switch quotaTextPrefixState(streamedText.String()) {
+					case toolPrefixMatch:
+						isQuotaErrorStream = true
+						quotaDecisionPending = false
+					case toolPrefixNone:
+						quotaDecisionPending = false
+					}
+				}
+				if isToolCallStream || toolDecisionPending || isQuotaErrorStream || quotaDecisionPending {
 					continue
 				}
 
@@ -1637,6 +1708,10 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	fullResponse := terminal.Response
 	if fullResponse == "" {
 		fullResponse = streamedText.String()
+	}
+	if textErr := detectAgyTextError(fullResponse); textErr != nil {
+		out.closeError(textErr)
+		return
 	}
 
 	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
@@ -1732,6 +1807,57 @@ func toolCallPrefixState(text string) toolPrefixState {
 	}
 	if pending {
 		return toolPrefixPending
+	}
+	return toolPrefixNone
+}
+
+var quotaTextPrefixes = []string{"⚠", "individual quota reached"}
+
+// detectAgyTextError catches verification-required and quota/rate-limit notices
+// emitted by agy as plain assistant text (e.g. in ACP or print mode) so they
+// trigger HTTP 403/429 handling instead of being delivered to end users.
+func detectAgyTextError(text string) error {
+	if err := classifyACPWarningResponse(text); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > 512 {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	isWarning := strings.HasPrefix(trimmed, "⚠") || strings.HasPrefix(lower, "individual quota reached")
+	if !isWarning {
+		return nil
+	}
+	if strings.Contains(lower, "individual quota reached") ||
+		strings.Contains(lower, "quota reached") ||
+		strings.Contains(lower, "weekly limit") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "resource_exhausted") {
+		return classifyAgyError(errors.New(trimmed), "")
+	}
+	return nil
+}
+
+func quotaTextPrefixState(text string) toolPrefixState {
+	if detectAgyTextError(text) != nil {
+		return toolPrefixMatch
+	}
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if trimmed == "" {
+		return toolPrefixPending
+	}
+	if isACPWarningPrefix(text) {
+		return toolPrefixPending
+	}
+	if len(trimmed) >= 256 || strings.Contains(trimmed, "\n") {
+		return toolPrefixNone
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range quotaTextPrefixes {
+		if strings.HasPrefix(lower, prefix) || strings.HasPrefix(prefix, lower) {
+			return toolPrefixPending
+		}
 	}
 	return toolPrefixNone
 }
