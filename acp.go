@@ -1229,6 +1229,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			usage := acpUsageToAgy(res.Usage)
 			result, err := acpTurnResult(sessionID, text.String(), usage)
+			// A leading ⚠ banner can be a license/TOS rejection even though the
+			// turn completed; disable the account and let the host retry another one.
+			err = handleTOSFailover(c.home, err)
 			noteAccountCooldownFromError(c.home, err)
 			return result, err, false
 		case <-ctx.Done():
