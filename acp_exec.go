@@ -218,7 +218,8 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	return result, plan.stagedBytes, nil
 }
 
-// executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates.
+// executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates;
+// agent_thought_chunk updates stream as reasoning_content.
 func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) {
 	streamID := req.StreamID
 	plan, err := planACP(req, opts, cfg)
@@ -235,8 +236,11 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
-	onDelta := func(delta string) error {
-		streamed.WriteString(delta)
+	onUpdate := func(u acpUpdate) error {
+		if u.Kind == "agent_thought_chunk" {
+			return out.emit(map[string]any{"reasoning_content": u.Text}, nil, nil)
+		}
+		streamed.WriteString(u.Text)
 		if toolDecisionPending {
 			switch toolCallPrefixState(streamed.String()) {
 			case toolPrefixMatch:
@@ -261,7 +265,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		cfg,
 		opts,
 		plan,
-		onDelta,
+		onUpdate,
 		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
 		func() bool { return !out.hasSent() },
 	)

@@ -3,6 +3,11 @@
 All notable changes to this project will be documented here.
 
 ## [Unreleased]
+
+### Added
+
+- `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking.
+
 ## [0.8.0] - 2026-12-05
 
 ### Changed
