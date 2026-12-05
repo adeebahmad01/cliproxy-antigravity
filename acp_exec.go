@@ -212,6 +212,9 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 		return agyResult{}, 0, err
 	}
 	if textErr := detectAgyTextError(result.Response); textErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
 		return agyResult{}, 0, textErr
 	}
 	declared := declaredToolNames(req.Payload)
@@ -297,6 +300,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
 	if textErr := detectAgyTextError(fullResponse); textErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
 		out.closeError(textErr)
 		return
 	}

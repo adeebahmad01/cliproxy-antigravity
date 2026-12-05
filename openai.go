@@ -745,7 +745,28 @@ func isValidClosingQuote(s string, after int, wasKey bool, stack []byte) bool {
 			return false
 		}
 		if len(stack) > 0 && stack[len(stack)-1] == '{' {
-			return s[k] == '"' || s[k] == '}'
+			// In an object, after a comma we expect either a closing brace or a new key (quoted string followed by ':').
+			// Verify that if the next token is a quoted string, it actually closes and is followed by ':'.
+			if s[k] == '"' {
+				// Scan ahead to find the closing quote of this potential key.
+				l := k + 1
+				for l < len(s) {
+					if s[l] == '\\' {
+						l += 2
+						continue
+					}
+					if s[l] == '"' {
+						break
+					}
+					l++
+				}
+				if l < len(s) && s[l] == '"' {
+					m := skipJSONWhitespace(s, l+1)
+					return m < len(s) && s[m] == ':'
+				}
+				return false
+			}
+			return s[k] == '}'
 		}
 		return isJSONValueStart(s[k]) || s[k] == ']'
 	default:
@@ -774,8 +795,13 @@ func repairJSONStrings(s string) string {
 					out.WriteByte(c)
 					i++
 					out.WriteByte(s[i])
+					// If the escape is \u0027 (apostrophe), update inSingleQuote.
+					if i+4 < len(s) && (s[i] == 'u' || s[i] == 'U') && s[i+1:i+5] == "0027" {
+						inSingleQuote = !inSingleQuote
+					}
 				} else if i+1 < len(s) && s[i+1] == '\'' {
 					out.WriteByte('\'')
+					inSingleQuote = !inSingleQuote
 					i++
 				} else if i+3 < len(s) && s[i+1] == 'x' && isHexDigit(s[i+2]) && isHexDigit(s[i+3]) && !inSingleQuote {
 					out.WriteString(`\u00`)

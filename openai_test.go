@@ -325,6 +325,46 @@ func TestExtractToolCallsWithInvalidEscapes(t *testing.T) {
 	}
 }
 
+func TestExtractToolCallsWithUnicodeApostrophe(t *testing.T) {
+	// Outer shell quotes use \u0027; inner \x27 must be preserved.
+	response := "```tool_calls\n[\n  {\n    \"name\": \"bash\",\n    \"arguments\": {\n      \"command\": \"python3 -c \\u0027s = \\\"awk \\x27/oif tun1/\\x27\\\"\\u0027\"\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call with unicode apostrophe, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	// The \u0027 should remain as literal apostrophes in the decoded command,
+	// and the inner \x27 should be preserved.
+	want := `python3 -c 's = "awk \x27/oif tun1/\x27"'`
+	if cmd != want {
+		t.Fatalf("command = %q, want %q", cmd, want)
+	}
+}
+
+func TestExtractToolCallsUnescapedQuoteFollowedByCommaQuote(t *testing.T) {
+	// An unescaped quote followed by , " inside a command string must not
+	// be misread as closing the JSON string and splitting the command.
+	response := "```tool_calls\n[\n  {\n    \"name\": \"bash\",\n    \"arguments\": {\n      \"command\": \"echo \\\"hello\\\", \\\"world\\\"\"\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	// The command should be preserved as a single string, not split.
+	want := `echo "hello", "world"`
+	if cmd != want {
+		t.Fatalf("command = %q, want %q", cmd, want)
+	}
+}
+
 func TestExtractToolCallsWithTrailingCommas(t *testing.T) {
 	response := "```tool_calls\n[\n  {\n    \"name\": \"patch\",\n    \"arguments\": {\n      \"path\": \"/root/.hermes/plugins/msg-rag/__init__.py\",\n      \"new_string\": \"keep \\\", }\\\" and \\\", ]\\\" and \\\"sms\\\"],\",\n      \"tags\": [\"a\", \"b\",],\n    },\n  },\n]\n```"
 	calls, ok := extractToolCalls(response, true)

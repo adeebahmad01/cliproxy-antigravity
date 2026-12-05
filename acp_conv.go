@@ -201,22 +201,24 @@ func (p *acpPlan) ensureChunks() ([][]acpPromptBlock, error) {
 		return p.chunks, nil
 	}
 
-	// Multi-chunk: enforce cfg.MaxPromptBytes on the FINAL chunk only.
+	// Multi-chunk: enforce cfg.MaxPromptBytes on every chunk.
 	if p.cfg.MaxPromptBytes > 0 {
-		finalChunk := chunks[len(chunks)-1]
-		finalSize := p.estimatePromptBytes(finalChunk)
-		if finalSize > p.cfg.MaxPromptBytes {
-			if p.cfg.MaxPromptAction == promptActionError {
-				p.releaseMedia()
-				return nil, promptTooLargeErrorWithContext(finalSize, p.cfg.MaxPromptBytes, len(p.chatReq.Messages), len(p.chatReq.Tools))
+		for idx, chunk := range chunks {
+			chunkSize := p.estimatePromptBytes(chunk)
+			if chunkSize <= p.cfg.MaxPromptBytes {
+				continue
 			}
-			if finalText, ok := finalChunk[0]["text"].(string); ok {
-				limited, err := p.applyPromptLimit(finalText, len(p.chatReq.Messages), true)
+			if p.cfg.MaxPromptAction == promptActionError {
+				p.release()
+				return nil, promptTooLargeErrorWithContext(chunkSize, p.cfg.MaxPromptBytes, len(p.chatReq.Messages), len(p.chatReq.Tools))
+			}
+			if chunkText, ok := chunk[0]["text"].(string); ok {
+				limited, err := p.applyPromptLimit(chunkText, len(p.chatReq.Messages), idx == len(chunks)-1)
 				if err != nil {
-					p.releaseMedia()
+					p.release()
 					return nil, err
 				}
-				finalChunk[0]["text"] = limited
+				chunk[0]["text"] = limited
 			}
 		}
 	}
@@ -236,6 +238,8 @@ func (p *acpPlan) estimatePromptBytes(blocks []acpPromptBlock) int {
 	}
 	return total
 }
+
+const acpToolReminder = "\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n"
 
 // buildChunks splits the full prompt into chunks for replay.
 // The tail (messages after the last assistant turn, or at least the final user turn) is kept together in the final chunk.
@@ -317,7 +321,7 @@ func (p *acpPlan) buildChunks(maxBytes int) ([][]acpPromptBlock, error) {
 			b.WriteString(fm.text)
 		}
 		if hasTools {
-			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+			b.WriteString(acpToolReminder)
 		}
 		allAttachments := make([]acpPromptBlock, 0)
 		for _, fm := range formatted {
@@ -346,6 +350,24 @@ func (p *acpPlan) buildChunks(maxBytes int) ([][]acpPromptBlock, error) {
 		}
 	}
 
+	// Determine which tail messages fit in the final chunk (including the tool reminder if present).
+	// Always keep at least the latest message in the final chunk; any earlier tail messages that
+	// overflow maxBytes are prepended into historicalChunks in order so no messages are dropped.
+	toolReminder := ""
+	if hasTools {
+		toolReminder = acpToolReminder
+	}
+	finalBytes := len(toolReminder)
+	firstKept := len(formatted)
+	for i := len(formatted) - 1; i >= tailStart; i-- {
+		msg := formatted[i]
+		if i < len(formatted)-1 && finalBytes+msg.byteSize > maxBytes {
+			break
+		}
+		firstKept = i
+		finalBytes += msg.byteSize
+	}
+
 	type chunkData struct {
 		text        string
 		attachments []acpPromptBlock
@@ -370,75 +392,53 @@ func (p *acpPlan) buildChunks(maxBytes int) ([][]acpPromptBlock, error) {
 	currentText = headerText
 	currentBytes = len(headerText)
 
-	// Process historical messages (0 to tailStart-1).
-	for i := 0; i < tailStart; i++ {
+	// Process historical messages and any overflow tail messages (0 .. firstKept-1) in order.
+	for i := 0; i < firstKept; i++ {
 		msg := formatted[i]
-		msgText := msg.text
-		msgBytes := msg.byteSize
+		parts := splitHistoricalMessage(msg.text, effectiveMaxBytes)
+		for partIdx, part := range parts {
+			partBytes := len(part)
 
-		// Truncate if single message too large.
-		if msgBytes > effectiveMaxBytes {
-			msgText, msgBytes = truncateHistoricalMessage(msgText, effectiveMaxBytes)
+			// Check if adding this chunk part would exceed the limit.
+			// Flush whenever current chunk has content and adding this part would exceed limit.
+			// This includes chunk 0 (which has headerText) so header+msg[0] never exceeds effectiveMaxBytes.
+			if currentBytes+partBytes > effectiveMaxBytes && currentBytes > 0 {
+				historicalChunks = append(historicalChunks, chunkData{
+					text:        currentText,
+					attachments: currentAttachments,
+				})
+				currentText = ""
+				currentAttachments = nil
+				currentBytes = 0
+				hasChunkContent = false
+			}
+
+			currentText += part
+			currentBytes += partBytes
+			if partIdx == 0 {
+				currentAttachments = append(currentAttachments, msg.attachments...)
+			}
+			hasChunkContent = true
 		}
-
-		// Check if adding this message would exceed the limit.
-		// Flush whenever current chunk has content and adding message would exceed limit.
-		// This includes chunk 0 (which has headerText) so header+msg[0] never exceeds effectiveMaxBytes.
-		willExceed := currentBytes+msgBytes > effectiveMaxBytes && currentBytes > 0
-
-		if willExceed {
-			// Flush current historical chunk.
-			historicalChunks = append(historicalChunks, chunkData{
-				text:        currentText,
-				attachments: currentAttachments,
-			})
-			currentText = ""
-			currentAttachments = nil
-			currentBytes = 0
-			hasChunkContent = false
-		}
-
-		currentText += msgText
-		currentBytes += msgBytes
-		currentAttachments = append(currentAttachments, msg.attachments...)
-		hasChunkContent = true
 	}
 
 	// Flush last historical chunk if it has any message content.
-	if hasChunkContent || (tailStart == 0 && len(headerText) > 0) {
+	if hasChunkContent || (firstKept == 0 && len(headerText) > 0) {
 		historicalChunks = append(historicalChunks, chunkData{
 			text:        currentText,
 			attachments: currentAttachments,
 		})
 	}
 
-	// Build final chunk with tail messages (tailStart to end).
-	// If tail messages exceed maxBytes, keep only the last message(s) that fit.
+	// Build final chunk with kept tail messages (firstKept to end).
 	var finalText strings.Builder
 	var finalAttachments []acpPromptBlock
-	finalBytes := 0
-
-	// Process tail messages in reverse to prioritize the latest ones.
-	var tailTexts []string
-	var tailAttachments [][]acpPromptBlock
-	for i := len(formatted) - 1; i >= tailStart; i-- {
-		msg := formatted[i]
-		if finalBytes+msg.byteSize > maxBytes && finalBytes > 0 {
-			break
-		}
-		tailTexts = append([]string{msg.text}, tailTexts...)
-		tailAttachments = append([][]acpPromptBlock{msg.attachments}, tailAttachments...)
-		finalBytes += msg.byteSize
+	for i := firstKept; i < len(formatted); i++ {
+		finalText.WriteString(formatted[i].text)
+		finalAttachments = append(finalAttachments, formatted[i].attachments...)
 	}
-	for _, t := range tailTexts {
-		finalText.WriteString(t)
-	}
-	for _, atts := range tailAttachments {
-		finalAttachments = append(finalAttachments, atts...)
-	}
-
-	if hasTools {
-		finalText.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+	if toolReminder != "" {
+		finalText.WriteString(toolReminder)
 	}
 
 	// Now assemble all chunks with proper part numbers.
@@ -460,23 +460,21 @@ func (p *acpPlan) buildChunks(maxBytes int) ([][]acpPromptBlock, error) {
 	finalChunk = append(finalChunk, finalAttachments...)
 	chunks = append(chunks, finalChunk)
 
-	// Track all media refs across chunks.
-	for _, chunk := range chunks {
-		for _, block := range chunk {
-			if block["type"] != "text" {
-				p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks([]acpPromptBlock{block})...)
-			}
-		}
+	// Track all media refs acquired while formatting messages so releaseMedia() never leaks any.
+	for _, fm := range formatted {
+		p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(fm.attachments)...)
 	}
 
 	return chunks, nil
 }
 
-// truncateHistoricalMessage truncates a single formatted message to fit within maxBytes,
-// keeping the message header ("--- message N role=... ---") and adding a truncation marker.
-// Returns the truncated text and its byte size.
-func truncateHistoricalMessage(msgText string, maxBytes int) (string, int) {
-	// Find the header end (after "--- message N role=... ---\n")
+// splitHistoricalMessage splits a single formatted message into UTF-8-safe chunks fitting within
+// maxBytes, preserving the message header ("--- message N role=... ---") on each chunk when space allows.
+func splitHistoricalMessage(msgText string, maxBytes int) []string {
+	if maxBytes <= 0 || len(msgText) <= maxBytes {
+		return []string{msgText}
+	}
+
 	headerEnd := strings.Index(msgText, " ---\n")
 	if headerEnd == -1 {
 		headerEnd = 0
@@ -484,37 +482,50 @@ func truncateHistoricalMessage(msgText string, maxBytes int) (string, int) {
 		headerEnd += len(" ---\n")
 	}
 
-	// Available space for body + truncation marker.
-	const truncMarker = "\n...[truncated historical message]...\n"
-	available := maxBytes - headerEnd - len(truncMarker)
-	if available < 1 {
-		// Not enough space even for header + marker; just return header + marker (may exceed maxBytes slightly).
-		keep := msgText[:headerEnd] + truncMarker
-		return keep, len(keep)
+	if headerEnd > 0 && headerEnd <= maxBytes/2 && maxBytes-headerEnd >= utf8.UTFMax {
+		header := msgText[:headerEnd]
+		body := msgText[headerEnd:]
+		bodyParts := splitUTF8(body, maxBytes-headerEnd)
+		if len(bodyParts) > 0 {
+			parts := make([]string, 0, len(bodyParts))
+			for _, bp := range bodyParts {
+				parts = append(parts, header+bp)
+			}
+			return parts
+		}
 	}
 
-	// Take as much of the body as fits, respecting UTF-8 rune boundaries.
-	body := msgText[headerEnd:]
-	if len(body) <= available {
-		return msgText, len(msgText)
-	}
+	return splitUTF8(msgText, maxBytes)
+}
 
-	// Truncate at rune boundary.
-	truncatedBody := body[:available]
-	// Ensure we don't cut a rune in half.
-	for len(truncatedBody) > 0 {
-		r, size := utf8.DecodeLastRuneInString(truncatedBody)
-		if r != utf8.RuneError || size > 1 {
+func splitUTF8(s string, maxBytes int) []string {
+	if s == "" {
+		return nil
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	var parts []string
+	for len(s) > 0 {
+		if len(s) <= maxBytes {
+			parts = append(parts, s)
 			break
 		}
-		if utf8.ValidString(truncatedBody) {
-			break
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
 		}
-		truncatedBody = truncatedBody[:len(truncatedBody)-1]
+		if cut == 0 {
+			_, size := utf8.DecodeRuneInString(s)
+			if size <= 0 {
+				size = 1
+			}
+			cut = size
+		}
+		parts = append(parts, s[:cut])
+		s = s[cut:]
 	}
-
-	keep := msgText[:headerEnd] + truncatedBody + truncMarker
-	return keep, len(keep)
+	return parts
 }
 
 // release runs when the turn has ended, so agy has already read any staged prompt file.

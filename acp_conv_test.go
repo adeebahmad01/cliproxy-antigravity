@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestACPChunks_SingleMessage(t *testing.T) {
@@ -79,16 +81,18 @@ func TestACPChunks_LargeHistorySplits(t *testing.T) {
 	acpMaxChunkBytesOverride = 1200
 	defer func() { acpMaxChunkBytesOverride = 0 }()
 
-	// Create many messages to exceed chunk size.
+	// Create many messages with distinct bodies to exceed chunk size.
 	var messages []chatMessage
 	for i := 0; i < 10; i++ {
+		userBody := fmt.Sprintf("user-%02d-%s", i, strings.Repeat("x", 42))
+		assistantBody := fmt.Sprintf("assistant-%02d-%s", i, strings.Repeat("y", 42))
 		messages = append(messages, chatMessage{
 			Role:    "user",
-			Content: json.RawMessage(`"` + strings.Repeat("x", 50) + `"`),
+			Content: json.RawMessage(`"` + userBody + `"`),
 		})
 		messages = append(messages, chatMessage{
 			Role:    "assistant",
-			Content: json.RawMessage(`"` + strings.Repeat("y", 50) + `"`),
+			Content: json.RawMessage(`"` + assistantBody + `"`),
 		})
 	}
 	// Final user message (the tail)
@@ -167,15 +171,15 @@ func TestACPChunks_LargeHistorySplits(t *testing.T) {
 			}
 		}
 	}
-	// Check all 10 user messages and 10 assistant replies are in historical chunks.
+	// Check all 10 user messages and 10 assistant replies are in historical chunks exactly once.
 	for i := 0; i < 10; i++ {
-		userMsg := strings.Repeat("x", 50)
-		assistantMsg := strings.Repeat("y", 50)
-		if !strings.Contains(historicalText, userMsg) {
-			t.Errorf("historical chunks missing user message %d", i)
+		userMsg := fmt.Sprintf("user-%02d-%s", i, strings.Repeat("x", 42))
+		assistantMsg := fmt.Sprintf("assistant-%02d-%s", i, strings.Repeat("y", 42))
+		if got := strings.Count(historicalText, userMsg); got != 1 {
+			t.Errorf("historical chunks missing or duplicated user message %d: count=%d", i, got)
 		}
-		if !strings.Contains(historicalText, assistantMsg) {
-			t.Errorf("historical chunks missing assistant message %d", i)
+		if got := strings.Count(historicalText, assistantMsg); got != 1 {
+			t.Errorf("historical chunks missing or duplicated assistant message %d: count=%d", i, got)
 		}
 	}
 
@@ -257,20 +261,19 @@ func TestACPChunks_LargeHistoryWithTools(t *testing.T) {
 	}
 }
 
-func TestACPChunks_OversizedSingleMessageTruncated(t *testing.T) {
-	// A single huge historical message should be truncated, not dropped.
-	// Use smaller maxBytes to force chunking and truncation.
+func TestACPChunks_OversizedSingleMessageSplit(t *testing.T) {
+	// A single huge historical message should be split across chunks without losing its suffix.
 	acpMaxChunkBytesOverride = 800
 	defer func() { acpMaxChunkBytesOverride = 0 }()
 
-	// effectiveMaxBytes = 800 - 85 = 715. Need formatted message > 715.
-	// Formatted: "--- message 1 role=user ---\n" + content + "\n" ≈ 35 + content.
-	// So content needs to be > 680 bytes. Use 2000 to be safe.
-	hugeContent := strings.Repeat("x", 2000)
+	// Include multi-byte UTF-8 runes and a distinct prefix/suffix to verify zero data loss and UTF-8 safety.
+	hugePrefix := "PREFIX_START_"
+	hugeSuffix := "_SUFFIX_PRESERVED_END"
+	hugeContent := hugePrefix + strings.Repeat("öç", 600) + hugeSuffix
 	messages := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"` + hugeContent + `"`)},
-		{Role: "assistant", Content: json.RawMessage(`"ok"` )},
-		{Role: "user", Content: json.RawMessage(`"LATEST USER MESSAGE"` )},
+		{Role: "assistant", Content: json.RawMessage(`"ok"`)},
+		{Role: "user", Content: json.RawMessage(`"LATEST USER MESSAGE"`)},
 	}
 
 	req := chatCompletionRequest{
@@ -287,43 +290,49 @@ func TestACPChunks_OversizedSingleMessageTruncated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ensureChunks failed: %v", err)
 	}
-	if len(chunks) < 2 {
-		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	if len(chunks) < 3 {
+		t.Fatalf("expected oversized message to split across multiple historical chunks, got %d total chunks", len(chunks))
 	}
 
-	// Verify the huge message was truncated in historical chunks.
-	foundTruncated := false
+	// Verify historical chunks are valid UTF-8, within limits, and preserve both prefix and suffix.
+	historicalText := ""
 	for i := 0; i < len(chunks)-1; i++ {
 		chunkText := ""
 		for _, b := range chunks[i] {
-			if t, ok := b["text"].(string); ok {
-				chunkText += t
+			if txt, ok := b["text"].(string); ok {
+				chunkText += txt
 			}
 		}
+		if !utf8.ValidString(chunkText) {
+			t.Errorf("chunk %d is not valid UTF-8", i)
+		}
 		if strings.Contains(chunkText, "[truncated historical message]") {
-			foundTruncated = true
+			t.Errorf("chunk %d should not contain truncation marker", i)
 		}
-		// Verify chunk size is within limit.
-		if len(chunkText) > acpMaxChunkBytesOverride+200 {
-			t.Errorf("chunk %d exceeds maxBytes: %d", i, len(chunkText))
+		if len(chunkText) > acpMaxChunkBytesOverride {
+			t.Errorf("chunk %d exceeds maxBytes: %d > %d", i, len(chunkText), acpMaxChunkBytesOverride)
 		}
+		historicalText += chunkText
 	}
-	if !foundTruncated {
-		t.Errorf("huge historical message should have been truncated")
+	if !strings.Contains(historicalText, hugePrefix) {
+		t.Errorf("historical chunks missing prefix")
+	}
+	if !strings.Contains(historicalText, hugeSuffix) {
+		t.Errorf("historical chunks lost suffix")
 	}
 
 	// Verify latest user message is in final chunk.
 	finalChunkText := ""
 	for _, b := range chunks[len(chunks)-1] {
-		if t, ok := b["text"].(string); ok {
-			finalChunkText += t
+		if txt, ok := b["text"].(string); ok {
+			finalChunkText += txt
 		}
 	}
 	if !strings.Contains(finalChunkText, "LATEST USER MESSAGE") {
 		t.Errorf("final chunk missing latest user message")
 	}
 	// The huge message should NOT be in final chunk (it's historical).
-	if strings.Contains(finalChunkText, hugeContent[:50]) {
+	if strings.Contains(finalChunkText, hugePrefix) || strings.Contains(finalChunkText, hugeSuffix) {
 		t.Errorf("final chunk should not contain historical huge message")
 	}
 }
@@ -738,5 +747,186 @@ func TestACPChunks_HeaderExceedsMaxBytes(t *testing.T) {
 	// Should produce at least 1 chunk without panic.
 	if len(chunks) == 0 {
 		t.Errorf("expected at least 1 chunk")
+	}
+}
+
+func TestACPChunks_MaxPromptBytesErrorOnIntermediateChunk(t *testing.T) {
+	// Intermediate chunk exceeding MaxPromptBytes (e.g. oversized headerText with tools)
+	// must honor MaxPromptAction: error and release media refs.
+	acpMaxChunkBytesOverride = 300
+	defer func() { acpMaxChunkBytesOverride = 0 }()
+
+	var tools []json.RawMessage
+	for i := 0; i < 20; i++ {
+		tools = append(tools, json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":"tool_%d","description":"Tool %d","parameters":{"type":"object","properties":{}}}}`, i, i)))
+	}
+
+	audioBlock := []map[string]any{
+		{
+			"type": "input_audio",
+			"input_audio": map[string]any{
+				"data":   "AQIDBA==",
+				"format": "mp3",
+			},
+		},
+	}
+	audioJSON, _ := json.Marshal(audioBlock)
+
+	messages := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"Hello"`)},
+		{Role: "assistant", Content: json.RawMessage(`"Hi"`)},
+		{Role: "user", Content: audioJSON},
+	}
+
+	plan := &acpPlan{
+		chatReq: chatCompletionRequest{Messages: messages, Tools: tools},
+		opts:    agyOptions{},
+		cfg: pluginConfig{
+			Workdir:         t.TempDir(),
+			MaxPromptBytes:  500, // Intermediate chunk 0 (headerText with tools) exceeds 500; final chunk is smaller.
+			MaxPromptAction: promptActionError,
+		},
+	}
+
+	_, err := plan.ensureChunks()
+	if err == nil {
+		t.Fatalf("expected error for oversized intermediate chunk, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeding max_prompt_bytes") {
+		t.Errorf("expected max_prompt_bytes error, got: %v", err)
+	}
+	if len(plan.mediaRefs) != 0 {
+		t.Errorf("mediaRefs should be cleared on intermediate chunk MaxPromptBytes error, got %d", len(plan.mediaRefs))
+	}
+}
+
+func TestACPChunks_PlanReleaseReleasesMediaRefs(t *testing.T) {
+	acpMaxChunkBytesOverride = 1200
+	defer func() { acpMaxChunkBytesOverride = 0 }()
+
+	audioBlock := []map[string]any{
+		{
+			"type": "input_audio",
+			"input_audio": map[string]any{
+				"data":   "AQIDBA==",
+				"format": "mp3",
+			},
+		},
+	}
+	audioJSON, _ := json.Marshal(audioBlock)
+
+	var messages []chatMessage
+	for i := 0; i < 5; i++ {
+		messages = append(messages, chatMessage{
+			Role:    "user",
+			Content: json.RawMessage(`"` + strings.Repeat("x", 50) + `"`),
+		})
+		messages = append(messages, chatMessage{
+			Role:    "assistant",
+			Content: json.RawMessage(`"` + strings.Repeat("y", 50) + `"`),
+		})
+	}
+	messages = append(messages, chatMessage{
+		Role:    "user",
+		Content: audioJSON,
+	})
+
+	plan := &acpPlan{
+		chatReq: chatCompletionRequest{Messages: messages},
+		opts:    agyOptions{},
+		cfg:     pluginConfig{Workdir: t.TempDir()},
+	}
+
+	if _, err := plan.ensureChunks(); err != nil {
+		t.Fatalf("ensureChunks failed: %v", err)
+	}
+	if len(plan.mediaRefs) == 0 {
+		t.Fatalf("expected mediaRefs to be populated")
+	}
+	tracked := append([]string(nil), plan.mediaRefs...)
+	mediaCacheMu.Lock()
+	for _, p := range tracked {
+		if activeMediaRef[p] < 1 {
+			mediaCacheMu.Unlock()
+			t.Fatalf("expected activeMediaRef[%q] >= 1 before release", p)
+		}
+	}
+	mediaCacheMu.Unlock()
+
+	plan.release()
+	if len(plan.mediaRefs) != 0 {
+		t.Errorf("expected plan.mediaRefs cleared after plan.release(), got %d", len(plan.mediaRefs))
+	}
+	mediaCacheMu.Lock()
+	for _, p := range tracked {
+		if activeMediaRef[p] != 0 {
+			mediaCacheMu.Unlock()
+			t.Fatalf("expected activeMediaRef[%q] == 0 after plan.release(), got %d", p, activeMediaRef[p])
+		}
+	}
+	mediaCacheMu.Unlock()
+}
+
+func TestACPChunks_TailOverflowMovedToHistoricalChunks(t *testing.T) {
+	// When tail messages exceed maxBytes, earlier tail messages should move to historicalChunks
+	// in order rather than being silently dropped.
+	acpMaxChunkBytesOverride = 600
+	defer func() { acpMaxChunkBytesOverride = 0 }()
+
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"test_tool","description":"Test tool","parameters":{"type":"object","properties":{}}}}`),
+	}
+
+	messages := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"HIST_USER"`)},
+		{Role: "assistant", Content: json.RawMessage(`"HIST_ASSISTANT"`)},
+		{Role: "user", Content: json.RawMessage(`"TAIL_1_` + strings.Repeat("a", 180) + `"`)},
+		{Role: "user", Content: json.RawMessage(`"TAIL_2_` + strings.Repeat("b", 180) + `"`)},
+		{Role: "user", Content: json.RawMessage(`"TAIL_3_LATEST_` + strings.Repeat("c", 180) + `"`)},
+	}
+
+	plan := &acpPlan{
+		chatReq: chatCompletionRequest{Messages: messages, Tools: tools},
+		opts:    agyOptions{},
+		cfg:     pluginConfig{Workdir: "/tmp"},
+	}
+
+	chunks, err := plan.ensureChunks()
+	if err != nil {
+		t.Fatalf("ensureChunks failed: %v", err)
+	}
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	}
+
+	var allHistorical strings.Builder
+	for i := 0; i < len(chunks)-1; i++ {
+		for _, b := range chunks[i] {
+			if txt, ok := b["text"].(string); ok {
+				allHistorical.WriteString(txt)
+			}
+		}
+	}
+	finalChunkText := ""
+	for _, b := range chunks[len(chunks)-1] {
+		if txt, ok := b["text"].(string); ok {
+			finalChunkText += txt
+		}
+	}
+
+	combined := allHistorical.String() + finalChunkText
+	for _, needle := range []string{"HIST_USER", "HIST_ASSISTANT", "TAIL_1_", "TAIL_2_", "TAIL_3_LATEST_"} {
+		if strings.Count(combined, needle) != 1 {
+			t.Errorf("expected %q exactly once across chunks, got %d", needle, strings.Count(combined, needle))
+		}
+	}
+	if !strings.Contains(allHistorical.String(), "TAIL_1_") {
+		t.Errorf("expected overflowed TAIL_1_ to be moved into historical chunks")
+	}
+	if !strings.Contains(finalChunkText, "TAIL_3_LATEST_") {
+		t.Errorf("expected TAIL_3_LATEST_ in final chunk")
+	}
+	if len(finalChunkText) > acpMaxChunkBytesOverride {
+		t.Errorf("final chunk exceeded maxBytes (%d > %d) when accounting for tool reminder", len(finalChunkText), acpMaxChunkBytesOverride)
 	}
 }

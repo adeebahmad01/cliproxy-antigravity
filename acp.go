@@ -1003,6 +1003,11 @@ func runACPChunks(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		// Accumulate usage across all chunks.
 		var totalUsage agyUsage
 
+		// Start keepalive before intermediate replay chunks so multi-chunk replays do not time out.
+		if onPromptStart != nil {
+			onPromptStart()
+		}
+
 		// Run intermediate chunks (0 .. N-2).
 		for i := 0; i < len(chunks)-1; i++ {
 			result, err, retryable := runACPTurn(ctx, c, sessionID, sink, chunks[i], noopDelta)
@@ -1024,9 +1029,6 @@ func runACPChunks(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *
 				return nil
 			}
 			return onDelta(text)
-		}
-		if onPromptStart != nil {
-			onPromptStart()
 		}
 		result, err, retryable := runACPTurn(ctx, c, sessionID, sink, chunks[len(chunks)-1], wrapped)
 		if err != nil {

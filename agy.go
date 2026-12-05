@@ -1302,6 +1302,25 @@ func isVerificationRequiredText(s string) bool {
 		strings.HasPrefix(trimmed, "Eligibility check failed:")
 }
 
+// isQuotaBannerText reports whether noWarn (text with leading "⚠" stripped)
+// matches a quota/rate-limit banner. When hasWarnIcon is true, we accept the
+// shorter "Quota reached" / "Rate limit reached" forms; without the icon we
+// require punctuation (".", ":", ";") to avoid matching explanatory prose.
+func isQuotaBannerText(hasWarnIcon bool, noWarn string) bool {
+	if hasWarnIcon {
+		return strings.HasPrefix(noWarn, "Individual quota reached.") ||
+			strings.HasPrefix(noWarn, "Quota reached") ||
+			strings.HasPrefix(noWarn, "Rate limit reached")
+	}
+	return strings.HasPrefix(noWarn, "Individual quota reached.") ||
+		strings.HasPrefix(noWarn, "Quota reached.") ||
+		strings.HasPrefix(noWarn, "Quota reached:") ||
+		strings.HasPrefix(noWarn, "Quota reached;") ||
+		strings.HasPrefix(noWarn, "Rate limit reached.") ||
+		strings.HasPrefix(noWarn, "Rate limit reached:") ||
+		strings.HasPrefix(noWarn, "Rate limit reached;")
+}
+
 // classifyACPWarningResponse maps warning banners that `agy acp` emits as plain
 // assistant text (verification required, quota/rate limit reached) into typed
 // plugin errors so callers return the proper HTTP status instead of 200 OK.
@@ -1310,12 +1329,20 @@ func classifyACPWarningResponse(s string) error {
 	if isVerificationRequiredText(trimmed) {
 		return pError("agy_permission_denied", "Antigravity account verification required: "+trimmed, http.StatusForbidden)
 	}
+	hasWarnIcon := strings.HasPrefix(trimmed, "⚠")
 	noWarn := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
-	if len(trimmed) <= 300 && (strings.HasPrefix(noWarn, "Individual quota reached.") ||
-		strings.HasPrefix(noWarn, "Quota reached") ||
-		strings.HasPrefix(noWarn, "Rate limit reached")) {
+	if len(trimmed) <= 300 && isQuotaBannerText(hasWarnIcon, noWarn) {
 		markLimitsStale()
-		return pRetryableError("agy_rate_limit", noWarn, http.StatusTooManyRequests)
+		// Parse "Resets in 93h49m8s." if present.
+		var retryAfter int
+		if idx := strings.Index(noWarn, "Resets in "); idx >= 0 {
+			rest := strings.TrimSpace(noWarn[idx+len("Resets in "):])
+			rest = strings.TrimSuffix(rest, ".")
+			if d, err := time.ParseDuration(rest); err == nil && d > 0 {
+				retryAfter = int(d.Seconds())
+			}
+		}
+		return &pluginError{Code: "agy_rate_limit", Message: noWarn, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
 	}
 	return nil
 }
@@ -1328,10 +1355,9 @@ func isACPWarningPrefix(s string) bool {
 	if strings.HasPrefix(trimmed, "Eligibility check failed:") {
 		return true
 	}
+	hasWarnIcon := strings.HasPrefix(trimmed, "⚠")
 	noWarn := strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
-	if len(trimmed) <= 300 && (strings.HasPrefix(noWarn, "Individual quota reached.") ||
-		strings.HasPrefix(noWarn, "Quota reached") ||
-		strings.HasPrefix(noWarn, "Rate limit reached")) {
+	if len(trimmed) <= 300 && isQuotaBannerText(hasWarnIcon, noWarn) {
 		return true
 	}
 	if len(s) > 64 {
@@ -1343,8 +1369,11 @@ func isACPWarningPrefix(s string) bool {
 		return true
 	}
 	return strings.HasPrefix("Individual quota reached.", noWarn) ||
-		strings.HasPrefix("Quota reached", noWarn) ||
-		strings.HasPrefix("Rate limit reached", noWarn)
+		strings.HasPrefix("Quota reached.", noWarn) ||
+		strings.HasPrefix("Quota reached:", noWarn) ||
+		strings.HasPrefix("Quota reached;", noWarn) ||
+		strings.HasPrefix("Rate limit reached.", noWarn) ||
+		strings.HasPrefix("Rate limit reached:", noWarn)
 }
 
 func errorString(err error) string {
@@ -1811,7 +1840,19 @@ func toolCallPrefixState(text string) toolPrefixState {
 	return toolPrefixNone
 }
 
-var quotaTextPrefixes = []string{"⚠", "individual quota reached"}
+var quotaTextPrefixes = []string{
+	"⚠ verification required",
+	"⚠ individual quota reached",
+	"⚠ quota reached",
+	"⚠ rate limit reached",
+	"verification required",
+	"eligibility check failed:",
+	"individual quota reached.",
+	"quota reached.",
+	"quota reached:",
+	"rate limit reached.",
+	"rate limit reached:",
+}
 
 // detectAgyTextError catches verification-required and quota/rate-limit notices
 // emitted by agy as plain assistant text (e.g. in ACP or print mode) so they
@@ -1825,15 +1866,25 @@ func detectAgyTextError(text string) error {
 		return nil
 	}
 	lower := strings.ToLower(trimmed)
-	isWarning := strings.HasPrefix(trimmed, "⚠") || strings.HasPrefix(lower, "individual quota reached")
-	if !isWarning {
+	hasWarn := strings.HasPrefix(trimmed, "⚠")
+	isBanner := hasWarn ||
+		strings.HasPrefix(lower, "individual quota reached.") ||
+		strings.HasPrefix(lower, "quota reached.") ||
+		strings.HasPrefix(lower, "quota reached:") ||
+		strings.HasPrefix(lower, "quota reached;") ||
+		strings.HasPrefix(lower, "rate limit reached.") ||
+		strings.HasPrefix(lower, "rate limit reached:") ||
+		strings.HasPrefix(lower, "rate limit reached;") ||
+		strings.HasPrefix(lower, "eligibility check failed:")
+	if !isBanner {
 		return nil
 	}
 	if strings.Contains(lower, "individual quota reached") ||
 		strings.Contains(lower, "quota reached") ||
 		strings.Contains(lower, "weekly limit") ||
 		strings.Contains(lower, "rate limit") ||
-		strings.Contains(lower, "resource_exhausted") {
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "eligibility check failed") {
 		return classifyAgyError(errors.New(trimmed), "")
 	}
 	return nil

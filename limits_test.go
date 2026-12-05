@@ -296,6 +296,16 @@ func TestClassifyACPWarningResponse(t *testing.T) {
 		t.Fatalf("expected warning icon stripped from message, got %q", pe.Message)
 	}
 
+	// Test with Resets in 93h49m8s (337748 seconds)
+	quotaMsgWithReset := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h49m8s."
+	pe = asPluginError(classifyACPWarningResponse(quotaMsgWithReset))
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("classifyACPWarningResponse(quota with reset) = %#v, want retryable agy_rate_limit/429", pe)
+	}
+	if pe.RetryAfterSeconds != 337748 {
+		t.Fatalf("expected RetryAfterSeconds=337748, got %d", pe.RetryAfterSeconds)
+	}
+
 	for _, msg := range []string{
 		"Quota reached. Please try again later.",
 		"⚠ Rate limit reached for this model.",
@@ -314,6 +324,8 @@ func TestClassifyACPWarningResponse(t *testing.T) {
 	for _, normal := range []string{
 		"⚠ Note: normal text",
 		"Quota reached? Here is how to handle it: " + strings.Repeat("x", 300),
+		"Quota reached is an error message that indicates you have exceeded your limit.",
+		"Rate limit reached is a common issue when making too many requests.",
 	} {
 		if err := classifyACPWarningResponse(normal); err != nil {
 			t.Fatalf("classifyACPWarningResponse(%q) = %v, want nil", normal, err)
@@ -337,6 +349,37 @@ func TestToolCallPrefixState(t *testing.T) {
 		if got := toolCallPrefixState(text); got != want {
 			t.Errorf("toolCallPrefixState(%q) = %v, want %v", text, got, want)
 		}
+	}
+}
+
+func TestQuotaTextPrefixState(t *testing.T) {
+	// "⚠ Note: check your config" should return toolPrefixNone (not a quota banner)
+	if got := quotaTextPrefixState("⚠ Note: check your config"); got != toolPrefixNone {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixNone", "⚠ Note: check your config", got)
+	}
+	// Partial prefixes should return toolPrefixPending
+	if got := quotaTextPrefixState("⚠ Individual"); got != toolPrefixPending {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixPending", "⚠ Individual", got)
+	}
+	if got := quotaTextPrefixState("⚠ Quo"); got != toolPrefixPending {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixPending", "⚠ Quo", got)
+	}
+	if got := quotaTextPrefixState("⚠ Rate"); got != toolPrefixPending {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixPending", "⚠ Rate", got)
+	}
+	// Complete warning prefixes match detectAgyTextError and return toolPrefixMatch
+	if got := quotaTextPrefixState("⚠ Individual quota reached"); got != toolPrefixMatch {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixMatch", "⚠ Individual quota reached", got)
+	}
+	if got := quotaTextPrefixState("⚠ Quota reached"); got != toolPrefixMatch {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixMatch", "⚠ Quota reached", got)
+	}
+	if got := quotaTextPrefixState("⚠ Rate limit reached"); got != toolPrefixMatch {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixMatch", "⚠ Rate limit reached", got)
+	}
+	// Full banner messages should return toolPrefixMatch
+	if got := quotaTextPrefixState("⚠ Individual quota reached. Resets in 1h."); got != toolPrefixMatch {
+		t.Errorf("quotaTextPrefixState(%q) = %v, want toolPrefixMatch", "⚠ Individual quota reached. Resets in 1h.", got)
 	}
 }
 
