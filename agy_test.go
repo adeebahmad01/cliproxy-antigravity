@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAgyModelLines(t *testing.T) {
@@ -568,6 +569,248 @@ func TestClassifyAgyErrorUnsupportedEffortIsRequestScoped(t *testing.T) {
 		pe := asPluginError(classifyAgyError(errors.New(msg), ""))
 		if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
 			t.Fatalf("classifyAgyError(%q) = %s/%d, want %s/400", msg, pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+		}
+	}
+}
+
+func TestClassifyAgyErrorUpstreamUnavailableIsRetryable(t *testing.T) {
+	msgs := []string{
+		"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)",
+		"UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server",
+	}
+	for _, msg := range msgs {
+		pe := asPluginError(classifyAgyError(errors.New(msg), ""))
+		if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+			t.Fatalf("classifyAgyError(%q) = %s/%d retryable=%v, want agy_upstream_unavailable/503 retryable", msg, pe.Code, pe.HTTPStatus, pe.Retryable)
+		}
+	}
+}
+
+func TestClassifyAgyErrorStructuredUnavailableHonorsRetryable(t *testing.T) {
+	cases := []struct {
+		name          string
+		stderr        string
+		wantRetryable bool
+		wantAfter     int
+	}{
+		{
+			name:          "retryable payload keeps cooldown",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"retryable":true,"short_error":"upstream unavailable"}`,
+			wantRetryable: true,
+			wantAfter:     120,
+		},
+		{
+			name:          "non-retryable payload skips cooldown",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"retryable":false,"short_error":"backend maintenance in progress"}`,
+			wantRetryable: false,
+			wantAfter:     0,
+		},
+		{
+			name:          "recognized capacity stays retryable when flag is absent",
+			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"short_error":"No capacity available for model gemini-4-hydrogen-high on the server"}`,
+			wantRetryable: true,
+			wantAfter:     120,
+		},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(errors.New("agent failed"), tc.stderr))
+		if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || pe.Retryable != tc.wantRetryable || pe.RetryAfterSeconds != tc.wantAfter {
+			t.Fatalf("%s: got %s/%d retryable=%v after=%d, want agy_upstream_unavailable/503 retryable=%v after=%d", tc.name, pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds, tc.wantRetryable, tc.wantAfter)
+		}
+	}
+}
+
+func TestClassifyAgyErrorSpecificClassesBeatCapacityWording(t *testing.T) {
+	cases := []struct {
+		name     string
+		msg      string
+		wantCode string
+		wantHTTP int
+	}{
+		{
+			name:     "quota wins over capacity",
+			msg:      "RESOURCE_EXHAUSTED: no capacity available for model gemini-4-hydrogen",
+			wantCode: "agy_rate_limit",
+			wantHTTP: http.StatusTooManyRequests,
+		},
+		{
+			name:     "auth wins over capacity",
+			msg:      "permission denied: no capacity available until you sign in again",
+			wantCode: "agy_authentication_error",
+			wantHTTP: http.StatusUnauthorized,
+		},
+		{
+			name:     "model not found wins over capacity",
+			msg:      "model gemini-nope not found: no capacity available on another server",
+			wantCode: errorCodeModelNotFound,
+			wantHTTP: http.StatusNotFound,
+		},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(errors.New(tc.msg), ""))
+		if pe.Code != tc.wantCode || pe.HTTPStatus != tc.wantHTTP {
+			t.Fatalf("%s: got %s/%d, want %s/%d", tc.name, pe.Code, pe.HTTPStatus, tc.wantCode, tc.wantHTTP)
+		}
+	}
+}
+
+func TestClassifyAgyErrorLicenseBannerSharesAutoDisable(t *testing.T) {
+	banner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	orig := currentConfig()
+	defer setConfig(orig)
+
+	autoDisable := orig
+	autoDisable.AutoDisableTOS = true
+	setConfig(autoDisable)
+	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	coolDown := orig
+	coolDown.AutoDisableTOS = false
+	setConfig(coolDown)
+	pe = asPluginError(classifyAgyError(errors.New(banner), ""))
+	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
+		t.Fatalf("auto-disable off: got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
+	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"You do not have a valid license of this product."}`
+	setConfig(autoDisable)
+	pe = asPluginError(classifyAgyError(errors.New("agent failed"), structured))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("structured auto-disable on: got %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	}
+}
+
+func TestClassifyAgyErrorEligibilitySharesAutoDisable(t *testing.T) {
+	msg := "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue."
+	orig := currentConfig()
+	defer setConfig(orig)
+
+	autoDisable := orig
+	autoDisable.AutoDisableTOS = true
+	setConfig(autoDisable)
+	pe := asPluginError(classifyAgyError(errors.New(msg), ""))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	coolDown := orig
+	coolDown.AutoDisableTOS = false
+	setConfig(coolDown)
+	pe = asPluginError(classifyAgyError(errors.New(msg), ""))
+	if pe.Code != "agy_account_not_eligible" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable off: got %s/%d retryable=%v, want agy_account_not_eligible/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"Eligibility check failed: account is not eligible for Antigravity."}`
+	setConfig(autoDisable)
+	pe = asPluginError(classifyAgyError(errors.New("agent failed"), structured))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("structured auto-disable on: got %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	}
+}
+
+func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
+	resetAt := time.Date(2026, 12, 8, 14, 15, 22, 0, time.UTC)
+	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)"
+	structured := `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"` + short + `"}`
+	pe := asPluginError(classifyAgyError(errors.New("agent failed"), structured))
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	want := int(time.Until(resetAt).Seconds())
+	if diff := pe.RetryAfterSeconds - want; diff < -5 || diff > 5 {
+		t.Fatalf("retry after = %d, want ~%d", pe.RetryAfterSeconds, want)
+	}
+}
+
+func TestAgyQuotaResetAbsolute(t *testing.T) {
+	resetAt := time.Now().Add(93*time.Hour + 25*time.Minute).UTC().Truncate(time.Second)
+	msg := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"
+	got := agyQuotaReset(msg)
+	want := time.Until(resetAt)
+	if got < want-2*time.Second || got > want+2*time.Second {
+		t.Fatalf("agyQuotaReset(absolute) = %v, want ~%v", got, want)
+	}
+}
+
+func TestClassifyAgyErrorQuotaBannerIsRateLimit(t *testing.T) {
+	banner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
+	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
+	wantAfter := int((98*time.Hour + 43*time.Minute + 51*time.Second).Seconds())
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != wantAfter {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=%d", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds, wantAfter)
+	}
+}
+
+func TestAgyQuotaReset(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+	}{
+		{"Resets in 98h43m51s.", 98*time.Hour + 43*time.Minute + 51*time.Second},
+		{"resets in 30m", 30 * time.Minute},
+		{"Resets in 98h 43m 51s", 98*time.Hour + 43*time.Minute + 51*time.Second},
+		{"No reset information", 0},
+		{"Resets soon", 0},
+	}
+	for _, tc := range cases {
+		if got := agyQuotaReset(tc.msg); got != tc.want {
+			t.Fatalf("agyQuotaReset(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
+func TestAgyErrorBanner(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)", true},
+		{"⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", true},
+		{"⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal.", true},
+		{"⚠ A violation of Terms of Service can lead to account suspension; please review the policy.", false},
+		{"⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again.", true},
+		{"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s.", true},
+		{"⚠ Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)", true},
+		{"⚠ Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", true},
+		{"⚠ Individual quota reached is a dashboard metric you can monitor.", false},
+		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
+		{"OK (v1)", false},
+		{"Here is the result: ⚠ warning, check the logs", false},
+	}
+	for _, tc := range cases {
+		if got := agyErrorBanner(tc.msg); got != tc.want {
+			t.Fatalf("agyErrorBanner(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
+func TestAgyTOSViolationErrorToggle(t *testing.T) {
+	pe := asPluginError(agyTOSViolationError("violation of Terms of Service", true))
+	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("auto-disable on = %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	}
+	pe = asPluginError(agyTOSViolationError("violation of Terms of Service", false))
+	if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("auto-disable off = %s/%d, want agy_permission_denied/403", pe.Code, pe.HTTPStatus)
+	}
+}
+
+func TestClassifyAgyErrorTOSViolationIsCredentialError(t *testing.T) {
+	cases := []struct {
+		err    error
+		stderr string
+	}{
+		{errors.New("This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."), ""},
+		{errors.New("agent failed"), `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"reason":"TOS_VIOLATION","short_error":"This service has been disabled in this account for violation of Terms of Service."}`},
+	}
+	for _, tc := range cases {
+		pe := asPluginError(classifyAgyError(tc.err, tc.stderr))
+		if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("classifyAgyError(%v, %q) = %s/%d retryable=%v, want tos_violation/403 non-retryable", tc.err, tc.stderr, pe.Code, pe.HTTPStatus, pe.Retryable)
 		}
 	}
 }

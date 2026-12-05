@@ -218,6 +218,18 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	return result, nil
 }
 
+// streamHeldForLeadingBanner reports whether the un-emitted stream prefix is
+// still undecided: whitespace only, or whitespace followed by a leading ⚠
+// banner. Holding the leading whitespace prevents a later banner chunk from
+// being emitted as ordinary mid-stream content.
+func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
+	if emittedLen != 0 {
+		return false
+	}
+	trimmed := strings.TrimLeft(streamed, " \t\r\n")
+	return trimmed == "" || strings.HasPrefix(trimmed, "⚠")
+}
+
 // executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates.
 func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) {
 	streamID := req.StreamID
@@ -250,6 +262,12 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			return nil
 		}
 		pending := streamed.String()[emittedLen:]
+		if streamHeldForLeadingBanner(streamed.String(), emittedLen) {
+			// Hold leading whitespace and a leading ⚠ banner: upstream failures
+			// are surfaced as an assistant message by agy and must not be
+			// emitted as success.
+			return nil
+		}
 		emittedLen = streamed.Len()
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
