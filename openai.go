@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,11 +53,6 @@ type openAIToolCall struct {
 type openAIFunctionCallDesc struct {
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
-}
-
-type toolCallCandidate struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
 }
 
 func decodeChatRequest(raw []byte) (chatCompletionRequest, error) {
@@ -191,8 +189,25 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
 			b.WriteString("Prior assistant tool calls:\n")
-			b.WriteString(compactJSON(string(msg.ToolCalls)))
-			b.WriteByte('\n')
+			// Replayed in the format the model is asked to answer in.
+			var calls []openAIToolCall
+			if json.Unmarshal(msg.ToolCalls, &calls) != nil {
+				b.WriteString(compactJSON(string(msg.ToolCalls)) + "\n")
+				continue
+			}
+			b.WriteString("<function_calls>\n")
+			for _, call := range calls {
+				var args map[string]json.RawMessage
+				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+				b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
+				for _, key := range slices.Sorted(maps.Keys(args)) {
+					text := string(args[key])
+					_ = json.Unmarshal(args[key], &text)
+					b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
+				}
+				b.WriteString("</invoke>\n")
+			}
+			b.WriteString("</function_calls>\n")
 		}
 	}
 
@@ -212,9 +227,10 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 		b.WriteString(strings.Join(names, ", "))
 		b.WriteString("\n")
 	}
-	b.WriteString("\nIf a client tool call is needed, reply ONLY with a JSON block in this exact markdown code fence:\n")
-	b.WriteString("```tool_calls\n[\n  {\n    \"name\": \"tool_name\",\n    \"arguments\": { ... }\n  }\n]\n```\n")
-	b.WriteString("If no tool call is needed, provide your regular assistant response without the ```tool_calls code block.\n")
+	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
+	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
+	b.WriteString("String and scalar parameters are written as is, without quoting or escaping; lists and objects use JSON.\n")
+	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -326,7 +342,7 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
-		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
+		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
 	} else {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
@@ -480,17 +496,15 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 	return strings.Join(parts, "\n"), nil
 }
 
-// declaredToolNames lists the tool names the client advertised. Bare JSON tool
-// calls are only recovered when the request actually declared tools, so ordinary
-// prose that happens to start with "[" is never mistaken for a tool call.
-func declaredToolNames(payload []byte) []string {
+// declaredTools lists the tool specs the client advertised.
+func declaredTools(payload []byte) []json.RawMessage {
 	var req struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(payload, &req); err != nil {
 		return nil
 	}
-	return toolNamesFromSpecs(req.Tools)
+	return req.Tools
 }
 
 // toolNamesFromSpecs extracts the advertised function names from tools[].
@@ -507,101 +521,6 @@ func toolNamesFromSpecs(tools []json.RawMessage) []string {
 		}
 	}
 	return names
-}
-
-// jsonValueEnd returns the index just past the JSON object or array that starts
-// at start, honouring strings and escapes. Tool arguments often embed markdown
-// fences or braces, so the first "```" after the opening fence is not a safe
-// terminator.
-func jsonValueEnd(s string, start int) int {
-	if start < 0 || start >= len(s) {
-		return -1
-	}
-	var open, close byte
-	switch s[start] {
-	case '{':
-		open, close = '{', '}'
-	case '[':
-		open, close = '[', ']'
-	default:
-		return -1
-	}
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(s); i++ {
-		c := s[i]
-		if inString {
-			switch {
-			case escaped:
-				escaped = false
-			case c == '\\':
-				escaped = true
-			case c == '"':
-				inString = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inString = true
-		case open:
-			depth++
-		case close:
-			depth--
-			if depth == 0 {
-				return i + 1
-			}
-		}
-	}
-	return -1
-}
-
-// payloadAfterFence returns the JSON payload that starts inside the fence whose
-// body begins at start. A fence that closes before any JSON container means the
-// block has no payload ("```json null```" followed by prose), so the search stops
-// there instead of picking up whatever follows.
-func payloadAfterFence(text string, start int) string {
-	body := text[start:]
-	brace := strings.IndexAny(body, "[{")
-	fence := strings.Index(body, "```")
-	if fence >= 0 && (brace < 0 || fence < brace) {
-		return ""
-	}
-	if brace >= 0 {
-		if end := jsonValueEnd(body, brace); end > 0 {
-			return strings.TrimSpace(body[brace:end])
-		}
-	}
-	return ""
-}
-
-// fencedToolCallPayloads returns fenced candidates in priority order: a leading
-// ```json fence first, then a ```tool_calls block. A ```tool_calls marker inside
-// a string argument of the leading payload would otherwise become the start
-// point, while a leading example block followed by a genuine tool_calls fence
-// still gets its call recovered by the second candidate.
-func fencedToolCallPayloads(text string) []string {
-	var out []string
-	add := func(payload string) {
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			return
-		}
-		for _, existing := range out {
-			if existing == payload {
-				return
-			}
-		}
-		out = append(out, payload)
-	}
-	if strings.HasPrefix(text, "```json") {
-		add(payloadAfterFence(text, len("```json")))
-	}
-	if idx := strings.Index(text, "```tool_calls"); idx >= 0 {
-		add(payloadAfterFence(text, idx+len("```tool_calls")))
-	}
-	return out
 }
 
 // compactJSON removes insignificant whitespace from valid JSON so multi-line
@@ -638,15 +557,6 @@ func normalizeArguments(raw json.RawMessage) string {
 		return compactJSON(trimmed)
 	}
 	return trimmed
-}
-
-func hasNamedToolCandidate(candidates []toolCallCandidate) bool {
-	for _, c := range candidates {
-		if strings.TrimSpace(c.Name) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // toolNameAliases maps the human names models reach for onto the tool names
@@ -719,76 +629,82 @@ func resolveToolName(name string, declared []string) string {
 	return trimmed
 }
 
-func normalizeToolCalls(calls []openAIToolCall, declared []string) []openAIToolCall {
-	if len(declared) == 0 {
-		return calls
+// ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
+var (
+	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)"[^>]*>((?:\s*<parameter name="[^"]+">.*?</parameter>)*)\s*</invoke>`)
+	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
+)
+
+// parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
+// commands and regexes need no JSON escaping.
+func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
+	names := toolNamesFromSpecs(tools)
+	types := map[string]map[string]json.RawMessage{}
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name       string
+				Parameters struct{ Properties map[string]json.RawMessage }
+			}
+		}
+		_ = json.Unmarshal(raw, &tool)
+		types[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
-	for i := range calls {
-		calls[i].Function.Name = resolveToolName(calls[i].Function.Name, declared)
+	// Calls must open the reply or follow the wrapper, and only back-to-back blocks count, so
+	// examples quoted in prose stay text. The ```tool_calls fence is the earlier wrapper.
+	body := strings.TrimSpace(response)
+	for _, wrapper := range []string{"<function_calls>", "```tool_calls"} {
+		if _, after, ok := strings.Cut(body, wrapper); ok && !strings.HasPrefix(body, "<invoke") {
+			body = after
+			break
+		}
 	}
-	return calls
+	var calls []openAIToolCall
+	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {
+		body = body[len(m[0]):]
+		name := resolveToolName(m[1], names)
+		args := map[string]any{}
+		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
+			args[param[1]] = param[2]
+			value := strings.TrimSpace(param[2])
+			if value == "" || value[0] == '"' || !json.Valid([]byte(value)) {
+				continue
+			}
+			schema := types[name][param[1]]
+			if !schemaAccepts(schema, '"') || (value[0] == '{' || value[0] == '[') && schemaAccepts(schema, value[0]) {
+				args[param[1]] = json.RawMessage(value)
+			}
+		}
+		raw, _ := json.Marshal(args)
+		i := len(calls)
+		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
+	}
+	return calls, len(calls) > 0
 }
 
-func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
-	trimmed := strings.TrimSpace(response)
-
-	// Candidates are tried in order. A bare payload leads when tools were declared
-	// and the response opens with a JSON container: its arguments may contain a
-	// fence marker ("echo ```json"), which would otherwise be mistaken for the
-	// payload terminator. The fenced form stays as fallback so a fenced block after
-	// prose is still recovered.
-	var blocks []string
-	if allowBare && (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{")) {
-		if end := jsonValueEnd(trimmed, 0); end > 0 {
-			blocks = append(blocks, strings.TrimSpace(trimmed[:end]))
-		} else {
-			blocks = append(blocks, trimmed)
+// schemaAccepts reports whether a parameter schema's top level (type, enum, const, anyOf, oneOf)
+// allows JSON values that start with first: '"' string, '{' object, '[' array.
+// ponytail: any string enum member keeps scalars as text, so enum ["42", 5] turns 5 into "5"; match the literal if that matters.
+func schemaAccepts(raw json.RawMessage, first byte) bool {
+	var s struct {
+		Type         any
+		Enum         []json.RawMessage
+		Const        json.RawMessage
+		AnyOf, OneOf []json.RawMessage
+	}
+	if json.Unmarshal(raw, &s) != nil {
+		return false
+	}
+	name := map[byte]string{'"': "string", '{': "object", '[': "array"}[first]
+	if list, ok := s.Type.([]any); s.Type == name || ok && slices.Contains(list, any(name)) {
+		return true
+	}
+	for _, literal := range append(s.Enum, s.Const) {
+		if len(literal) > 0 && literal[0] == first {
+			return true
 		}
 	}
-	blocks = append(blocks, fencedToolCallPayloads(trimmed)...)
-
-	var candidates []toolCallCandidate
-	for _, block := range blocks {
-		if block == "" {
-			continue
-		}
-		var arr []toolCallCandidate
-		if err := json.Unmarshal([]byte(block), &arr); err == nil && hasNamedToolCandidate(arr) {
-			candidates = arr
-			break
-		}
-		var single toolCallCandidate
-		if errSingle := json.Unmarshal([]byte(block), &single); errSingle == nil && strings.TrimSpace(single.Name) != "" {
-			candidates = []toolCallCandidate{single}
-			break
-		}
-	}
-
-	if len(candidates) == 0 {
-		return nil, false
-	}
-
-	var calls []openAIToolCall
-	for i, c := range candidates {
-		if strings.TrimSpace(c.Name) == "" {
-			continue
-		}
-		args := normalizeArguments(c.Arguments)
-		calls = append(calls, openAIToolCall{
-			Index: i,
-			ID:    fmt.Sprintf("call_%s_%d", newCallID(), i),
-			Type:  "function",
-			Function: openAIFunctionCallDesc{
-				Name:      c.Name,
-				Arguments: args,
-			},
-		})
-	}
-
-	if len(calls) == 0 {
-		return nil, false
-	}
-	return calls, true
+	return slices.ContainsFunc(append(s.AnyOf, s.OneOf...), func(branch json.RawMessage) bool { return schemaAccepts(branch, first) })
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
@@ -875,10 +791,9 @@ func estimateTokens(text string) int {
 	return (n + 3) / 4
 }
 
-func makeChatCompletion(requestedModel string, declared []string, result agyResult) ([]byte, error) {
+func makeChatCompletion(requestedModel string, tools []json.RawMessage, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}

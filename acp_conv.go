@@ -302,7 +302,7 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		}
 	}
 	if hasTools {
-		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.]\n")
 	}
 	return b.String(), nil
 }

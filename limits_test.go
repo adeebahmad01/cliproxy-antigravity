@@ -229,8 +229,10 @@ func TestToolCallPrefixState(t *testing.T) {
 		"`":                 toolPrefixPending,
 		"```tool":           toolPrefixPending,
 		"```tool_calls\n[":  toolPrefixMatch,
-		"```json":           toolPrefixMatch,
-		"\n[{":              toolPrefixMatch,
+		"\n<invoke":         toolPrefixMatch,
+		"<function_c":       toolPrefixPending,
+		"<function_calls>":  toolPrefixMatch,
+		"\n[{":              toolPrefixNone,
 		"Hello":             toolPrefixNone,
 		"```python\nprint)": toolPrefixNone,
 	}
