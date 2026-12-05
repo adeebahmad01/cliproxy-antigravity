@@ -133,7 +133,7 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 
 func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	useTempModelCache(t)
-	_, pidLog, modelLog, promptLog := setupFakeACP(t)
+	cfg, pidLog, modelLog, promptLog := setupFakeACP(t)
 	acctHome := t.TempDir()
 	signInAccount(t, acctHome, "acp@example.com")
 	authMeta := map[string]any{"type": providerID, "home": acctHome}
@@ -192,6 +192,14 @@ func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	modelsRaw, _ := os.ReadFile(modelLog)
 	if !strings.Contains(string(modelsRaw), "gemini-4-hydrogen-xhigh") {
 		t.Fatalf("expected xhigh model variant selected, got %q", string(modelsRaw))
+	}
+	levels := map[string][]string{}
+	cfg.AccountHome = acctHome
+	for _, m := range discoverModels(cfg) {
+		levels[m.ID] = m.Thinking.Levels
+	}
+	if fmt.Sprint(levels["agy/gemini-4-hydrogen"]) != "[xhigh max]" || len(levels["agy/gemini-4-hydrogen-xhigh"]) != 0 {
+		t.Fatalf("effort levels should come from the model's agy variants, got %v", levels)
 	}
 	promptsRaw, _ := os.ReadFile(promptLog)
 	promptLines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")

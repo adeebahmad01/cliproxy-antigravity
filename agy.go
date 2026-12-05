@@ -524,6 +524,25 @@ func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
 	return models, nativeByID, discoveryComplete
 }
 
+// setEffortLevels lists on each base model the efforts agy offers as <base>-<effort> variants.
+// Every model gets a non-nil level list, or CLIProxyAPI fills in GPT's levels.
+func setEffortLevels(models []modelInfo) {
+	variants := map[string]bool{}
+	for _, m := range models {
+		if base, effort, _ := splitEffortSuffix(m.ID); effort != "" {
+			variants[base+"-"+effort] = true
+		}
+	}
+	for i := range models {
+		models[i].Thinking.Levels = []string{}
+		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+			if variants[models[i].ID+"-"+effort] {
+				models[i].Thinking.Levels = append(models[i].Thinking.Levels, effort)
+			}
+		}
+	}
+}
+
 // mergeDiscoveredNativeMap records direct and base-slug mappings deterministically.
 func mergeDiscoveredNativeMap(nativeByID, mapping map[string]string) {
 	// Pass 1: record direct mappings. Pass 2: normalize derived base slugs so
@@ -570,6 +589,7 @@ func cloneModels(in []modelInfo) []modelInfo {
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
 	}
+	setEffortLevels(out)
 	return out
 }
 
