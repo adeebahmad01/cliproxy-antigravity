@@ -1151,3 +1151,116 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 		t.Fatalf("expected stream to close with %v, got %v", emitErr, closedErr)
 	}
 }
+
+// Media attachments are staged for print mode and then read by agy itself, so
+// the prompt must permit reading exactly the attachment paths it names instead
+// of carrying the no-read bridge policy.
+func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe this"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	prompt, err := testChatPrompt(t, payload, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("media prompt does not mention the staged attachment")
+	}
+}
+
+// Media turns inside a resumed conversation must keep attachment-scoped read
+// permission: agy already holds the previous turn's no-read instruction.
+func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	media := `{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}`
+
+	single := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err := testChatPrompt(t, single, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed single-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed single-message media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("resumed single-message media prompt does not mention the staged attachment")
+	}
+
+	multi := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err = testChatPrompt(t, multi, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed multi-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed multi-message media prompt still carries the no-read policy")
+	}
+
+	text := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hello"}]}`)
+	prompt, err = testChatPrompt(t, text, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed text prompt should not carry a bridge read policy")
+	}
+}
+
+// Print-mode media refs must stay held until agy exits, while auxiliary prompt
+// builds (token counting) must not pin the staged files.
+func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	req, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("tracked prompt does not mention the staged attachment")
+	}
+	if len(refs) != 1 {
+		t.Fatalf("staged refs = %d, want 1", len(refs))
+	}
+
+	mediaCacheMu.Lock()
+	held := activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 1 {
+		t.Fatalf("held refs = %d, want 1", held)
+	}
+
+	releaseMediaRefs(refs)
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("held refs after release = %d, want 0", held)
+	}
+
+	if _, err := buildChatPrompt(req, "", workdir); err != nil {
+		t.Fatal(err)
+	}
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("auxiliary build left %d refs held, want 0", held)
+	}
+}

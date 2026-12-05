@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Audio, video, and file attachments (`input_audio`, `video_url`, `input_video`, `file`, `input_file`): media requests are routed to `print` mode, the attachment is staged under the workdir, and `agy` reads the `@path` mention natively. The prompt policy only permits reading those staged paths, so no external decoder or transcription dependency is needed.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed

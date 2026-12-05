@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`)
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits. Requests carrying audio, video, or file attachments are automatically executed in `print` mode, where `agy` reads the staged file natively.
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`)
@@ -42,6 +42,7 @@ Google Antigravity
 - Multi-turn conversation resumption through `agy --conversation <id>`
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
+- Audio, video, and file attachments (`input_audio`, `video_url`, `file`) staged for `agy` to read natively, with no external decoder or transcription dependency
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy /usage`
@@ -188,6 +189,22 @@ Clients can pass images using OpenAI-format `image_url` blocks (including base64
 
 The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cache/images/` for `agy` to inspect.
 
+### Audio, Video, and File Attachments
+
+ACP only advertises image prompts, so requests carrying `input_audio`, `video_url`, `input_video`, `file`, or `input_file` blocks are executed in `print` mode instead. The plugin stages each attachment under `<workdir>/.cliproxy_media/` and references it with an `@path` mention; `agy` reads it with its own file tool, so no ffmpeg, whisper, or other external dependency is required.
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "What does the video say?"},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA..."}}
+  ]
+}
+```
+
+`video_url` and `file.file_data` accept base64/data URLs, while `input_audio.data` expects raw base64; `video_url.url` and `file.file_url` also accept remote `http(s)` URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The prompt policy only permits reading the staged attachment paths for that request.
+
 ### Client-Side Tool Calling
 
 When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[]`, the plugin activates structured tool-calling mode. If the model invokes a tool, the response returns standard OpenAI `tool_calls`:
@@ -299,7 +316,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` in `mode: print` and `conversation_id` turns, or `error` in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). |
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file for `agy` to read in `mode: print`) or `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying). Ignored when `max_prompt_bytes` is `0`. |
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
-| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home, reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache, and supports `input_audio`, `video_url`, and `file` attachments). Requests carrying a `conversation_id` stay on `print` mode. |
+| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home and reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache). Requests carrying a `conversation_id` stay on `print` mode, and requests with `input_audio`, `video_url`, or `file` attachments are routed to `print` mode where `agy` reads the staged file natively. |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `accounts_dir` | empty | Directory holding one agy home per account. Accounts added from the panel go here (`~/.agy-accounts` when empty). See [Multiple accounts](#multiple-accounts). |
 

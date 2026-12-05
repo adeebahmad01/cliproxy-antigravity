@@ -90,21 +90,47 @@ func addHandoffContext(req *chatCompletionRequest) error {
 const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
+	bridgeReadPolicyMedia  = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
+	// The staged+media variant is only used when an oversized prompt that also
+	// carries attachments is handed off through a staged request file.
+	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. Answer from them, and never leave the reply empty.\n\n"
 )
 
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
-	return buildChatPromptWithAttachments(req, convID, workdir, false, nil)
+	// Auxiliary builds (token counting, previews) must not pin staged media.
+	var mediaRefs []string
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
+	releaseMediaRefs(mediaRefs)
+	return prompt, err
 }
 
 // buildChatPromptFor renders the forwarded prompt. When staged is true the
 // preamble permits reading the single request file that the handoff names.
 func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, staged bool) (string, error) {
-	return buildChatPromptWithAttachments(req, convID, workdir, staged, nil)
+	var mediaRefs []string
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, staged, nil, &mediaRefs)
+	releaseMediaRefs(mediaRefs)
+	return prompt, err
+}
+
+// buildChatPromptTracked renders the print prompt and returns the staged media
+// paths whose cache references stay held. The caller must release them once agy
+// exits, including error and cancellation paths.
+func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string) (string, []string, error) {
+	var mediaRefs []string
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
+	return prompt, mediaRefs, err
+}
+
+func buildChatPromptForTracked(req chatCompletionRequest, convID, workdir string, staged bool) (string, []string, error) {
+	var mediaRefs []string
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, staged, nil, &mediaRefs)
+	return prompt, mediaRefs, err
 }
 
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock) (string, error) {
+func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -123,9 +149,18 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	// For a single user message in a resumed conversation without tools, pass the content directly.
 	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContent(messages[0].Content, workdir, attachments)
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
+		}
+		// A resumed media turn still needs read permission for the attachment it
+		// names; otherwise the previous turn's no-read policy keeps applying.
+		if requestHasMedia(req) {
+			if staged {
+				content = bridgeReadPolicyStagedMedia + content
+			} else {
+				content = bridgeReadPolicyMedia + content
+			}
 		}
 		return content, nil
 	}
@@ -134,10 +169,21 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
+		switch {
+		case staged && requestHasMedia(req):
+			b.WriteString(bridgeReadPolicyStagedMedia)
+		case staged:
 			b.WriteString(bridgeReadPolicyStaged)
-		} else {
+		case requestHasMedia(req):
+			b.WriteString(bridgeReadPolicyMedia)
+		default:
 			b.WriteString(bridgeReadPolicy)
+		}
+	} else if requestHasMedia(req) {
+		if staged {
+			b.WriteString(bridgeReadPolicyStagedMedia)
+		} else {
+			b.WriteString(bridgeReadPolicyMedia)
 		}
 	}
 
@@ -152,7 +198,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContent(msg.Content, workdir, attachments)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -374,10 +420,10 @@ func stageImage(dataURLOrPath string, workdir string) (string, error) {
 }
 
 func messageContentText(raw json.RawMessage, workdir string) (string, error) {
-	return messageContent(raw, workdir, nil)
+	return messageContent(raw, workdir, nil, nil)
 }
 
-func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock) (string, error) {
+func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -436,6 +482,12 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
 			if attachments == nil {
+				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
+				if err != nil {
+					kind, _ := block["type"].(string)
+					return "", fmt.Errorf("staging %s attachment: %w", kind, err)
+				}
+				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue
 			}
 			requestKeep := map[string]bool{}

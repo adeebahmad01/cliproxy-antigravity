@@ -105,6 +105,34 @@ func ensurePrivateMediaDir(workdir string) (string, error) {
 }
 
 func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]bool) (acpPromptBlock, string, error) {
+	path, mimeType, err := stageACPMedia(block, workdir, requestKeep)
+	if err != nil {
+		return nil, "", err
+	}
+	link := acpPromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
+	return link, mediaLabel(mimeType), nil
+}
+
+// acpPrintMediaMention stages a media attachment and returns an @path mention
+// for agy's print mode. agy -p attaches @mentions natively (including audio
+// and video), so no local decoder or transcription engine is needed.
+func acpPrintMediaMention(block map[string]any, workdir string, mediaRefs *[]string) (string, string, error) {
+	path, mimeType, err := stageACPMedia(block, workdir, nil)
+	if err != nil {
+		return "", "", err
+	}
+	// agy reads the file after the prompt is built, so keep the cache ref until
+	// the caller releases it after execution. Releasing here would let the cache
+	// evict a large attachment before agy's read_file reaches it.
+	if mediaRefs != nil {
+		*mediaRefs = append(*mediaRefs, path)
+	} else {
+		releaseMediaRefs([]string{path})
+	}
+	return "@" + path, mediaLabel(mimeType), nil
+}
+
+func stageACPMedia(block map[string]any, workdir string, requestKeep map[string]bool) (string, string, error) {
 	kind, _ := block["type"].(string)
 	var data []byte
 	var mimeType, name string
@@ -115,7 +143,7 @@ func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]
 		encoded, _ := audio["data"].(string)
 		format, _ := audio["format"].(string)
 		if data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err != nil {
-			return nil, "", fmt.Errorf("invalid base64 audio: %w", err)
+			return "", "", fmt.Errorf("invalid base64 audio: %w", err)
 		}
 		mimeType = sniffMediaType(data, "audio/"+format)
 		if strings.EqualFold(format, "pcm16") && mimeType == "audio/pcm16" {
@@ -130,7 +158,7 @@ func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]
 			ref, _ = block["video_url"].(string)
 		}
 		if data, mimeType, err = decodeMediaRef(ref, "video/mp4"); err != nil {
-			return nil, "", err
+			return "", "", err
 		}
 	case "file", "input_file":
 		ref := nestedString(block, "file", "file_data")
@@ -142,26 +170,25 @@ func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]
 		}
 		name = nestedString(block, "file", "filename")
 		if data, mimeType, err = decodeMediaRef(ref, mimeFromName(name)); err != nil {
-			return nil, "", err
+			return "", "", err
 		}
 	default:
-		return nil, "", fmt.Errorf("unsupported media block %q", kind)
+		return "", "", fmt.Errorf("unsupported media block %q", kind)
 	}
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("empty %s attachment", kind)
+		return "", "", fmt.Errorf("empty %s attachment", kind)
 	}
 	if len(data) > acpMediaMaxBytes {
-		return nil, "", fmt.Errorf("attachment larger than %d bytes", acpMediaMaxBytes)
+		return "", "", fmt.Errorf("attachment larger than %d bytes", acpMediaMaxBytes)
 	}
 	path, err := stageMedia(data, mimeType, name, workdir, requestKeep)
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	if requestKeep != nil {
 		requestKeep[path] = true
 	}
-	link := acpPromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
-	return link, mediaLabel(mimeType), nil
+	return path, mimeType, nil
 }
 
 func nestedString(block map[string]any, outer, inner string) string {

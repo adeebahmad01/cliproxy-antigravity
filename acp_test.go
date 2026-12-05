@@ -212,9 +212,38 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	if useACP(cfg, agyOptions{ConversationID: "agy.v1.abc"}) {
 		t.Fatal("requests with conversation_id must stay on print mode")
 	}
+	if useACP(cfg, agyOptions{HasMedia: true}) {
+		t.Fatal("media requests must stay on print mode")
+	}
 	cfg.Mode = modePrint
 	if useACP(cfg, agyOptions{}) {
 		t.Fatal("mode=print must not use ACP")
+	}
+}
+
+func TestRequestHasMedia(t *testing.T) {
+	makeReq := func(block string) chatCompletionRequest {
+		return chatCompletionRequest{Messages: []chatMessage{{
+			Role:    "user",
+			Content: json.RawMessage(`[{"type":"text","text":"hi"},` + block + `]`),
+		}}}
+	}
+	if requestHasMedia(makeReq(`{"type":"text","text":"plain"}`)) {
+		t.Fatal("plain text must not be treated as media")
+	}
+	if requestHasMedia(makeReq(`{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}`)) {
+		t.Fatal("images are handled by ACP and must not force print mode")
+	}
+	for _, block := range []string{
+		`{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}`,
+		`{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}`,
+		`{"type":"input_video","input_video":{"data":"AA=="}}`,
+		`{"type":"file","file":{"filename":"a.pdf","file_data":"AA=="}}`,
+		`{"type":"input_file","file_id":"f1"}`,
+	} {
+		if !requestHasMedia(makeReq(block)) {
+			t.Fatalf("expected media for %s", block)
+		}
 	}
 }
 
