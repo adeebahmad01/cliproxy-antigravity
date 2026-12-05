@@ -29,7 +29,7 @@ func TestFetchAgyLimitsDirectAndLegacy(t *testing.T) {
 			script := `#!/bin/sh
 set -eu
 [ "$HOME" = "$TEST_AGY_HOME" ]
-[ "$PWD" = "$TEST_AGY_WORKDIR" ]
+[ . -ef "$TEST_AGY_WORKDIR" ]
 case "$*" in
   'usage --json')
     [ "$#" -eq 2 ]

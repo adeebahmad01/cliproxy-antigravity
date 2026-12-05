@@ -44,7 +44,7 @@ Google Antigravity
 - Multimodal image support via automatic workspace staging
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
-- Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy /usage`
+- Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
 - Antigravity token usage mapped to OpenAI-compatible usage fields
 - No Antigravity OAuth/token extraction
@@ -64,6 +64,8 @@ Requests are served through an enabled `agy` auth file in CLIProxyAPI's `auth-di
   - **Linux**: `linux_amd64.zip`, `linux_arm64.zip` (`.so`)
   - **macOS / Darwin**: `darwin_arm64.zip`, `darwin_amd64.zip` (`.dylib`)
   - **Windows**: `windows_amd64.zip` (`.dll`)
+
+For Docker deployments, `agy` must be runnable **inside** the CLIProxyAPI container. You can install it in the image or mount a compatible executable and set `binary_path` to its container path. Persist the account home in a volume so recreating the container does not lose the login. Docker does not change Antigravity’s account or quota restrictions.
 
 See [SECURITY.md](SECURITY.md) for full details on process lifecycle management, process group isolation, and execution sandboxing.
 
@@ -124,7 +126,7 @@ plugins:
       dangerously_skip_permissions: false
       sandbox: false
       reasoning_effort: "high" # optional default: low | medium | high | xhigh | max
-      limits_tracking: true # track Antigravity usage limits via agy /usage
+      limits_tracking: true # track Antigravity usage limits via agy usage --json
       limits_refresh_interval: "1m"
       enforce_limits: false # reject requests with 429 when the model's quota group is exhausted
 ```
@@ -293,7 +295,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `dangerously_skip_permissions` | `false` | Adds `--dangerously-skip-permissions`. This auto-approves all Antigravity tool permission requests. |
 | `sandbox` | `false` | Adds Antigravity's `--sandbox` flag. |
 | `reasoning_effort` | empty | Default reasoning effort passed to `--effort` (`low`, `medium`, `high`, `xhigh`, `max`). |
-| `limits_tracking` | `true` | Track Antigravity usage limits by running `agy /usage` (no tokens consumed). |
+| `limits_tracking` | `true` | Track Antigravity usage limits by running `agy usage --json` (no tokens consumed). |
 | `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). Limits are also refreshed after any quota error. |
 | `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting `agy`. Off by default because paid plans may continue on AI credits after a limit is reached. |
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` or `error`, in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). `mode: acp` stages the full prompt, or only the new messages when it continues a reused session; it reports the staged size on non-streaming responses only, and it cancels a permission prompt for that read like any other unless `dangerously_skip_permissions` is set. |
@@ -305,7 +307,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 
 ### Usage limits
 
-Antigravity groups models (for example *Gemini Models* and *Claude and GPT models*) and gives every group a weekly limit and a 5-hour limit. With `limits_tracking` enabled the plugin reads them from `agy /usage` and surfaces them in three places:
+Antigravity groups models (for example *Gemini Models* and *Claude and GPT models*) and gives every group a weekly limit and a 5-hour limit. With `limits_tracking` enabled the plugin reads them from `agy usage --json` (or `/usage` in print mode on older CLI builds) and surfaces them in three places:
 
 - **Management API** — `GET /v0/management/agy/limits` (requires the CLIProxyAPI management key; add `?refresh=1` to bypass the cache):
 
