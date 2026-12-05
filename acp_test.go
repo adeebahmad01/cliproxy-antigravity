@@ -794,3 +794,128 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
 	}
 }
+
+func TestACPStagesOversizedFullPrompt(t *testing.T) {
+	useTempStagingDir(t)
+	setConfig(pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage})
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	blob := strings.Repeat("x", 30000)
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + ` END-OF-REQUEST"}]}`),
+	}
+
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatalf("oversized ACP prompt should be staged, got %v", err)
+	}
+	handoff, _ := plan.full[0]["text"].(string)
+	if len(plan.full) != 1 || len(handoff) > 4096 || strings.Contains(handoff, blob) {
+		t.Fatalf("expected one short handoff block, got %d blocks and %d bytes", len(plan.full), len(handoff))
+	}
+	staged, err := os.ReadFile(stagedPathFromHandoff(t, handoff))
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	// agy cuts inline input from the tail, so the end of the request is what staging must preserve.
+	if !strings.HasPrefix(string(staged), bridgePreamble(true)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+		t.Fatalf("staged file must carry the staged read policy and the whole request, got %d bytes", len(staged))
+	}
+	if plan.stagedBytes != len(staged) {
+		t.Fatalf("stagedBytes = %d, file size = %d", plan.stagedBytes, len(staged))
+	}
+	plan.release()
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty after release: %v", entries)
+	}
+
+	cfg.MaxPromptBytes = 0
+	inline, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := inline.full[0]["text"].(string); !strings.Contains(text, blob) || inline.stagedBytes != 0 {
+		t.Fatalf("max_prompt_bytes=0 must keep the ACP prompt inline, staged=%d", inline.stagedBytes)
+	}
+}
+
+func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
+	useTempStagingDir(t)
+	setConfig(pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage})
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	priorMsgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"earlier question"`)},
+		{Role: "assistant", Content: json.RawMessage(`"earlier answer"`)},
+	}
+	client := &acpClient{
+		dead: make(chan struct{}),
+		in:   nopWriteCloser{},
+		cmd:  &exec.Cmd{},
+	}
+	putConv(convKey(convScope(cfg, opts), nil, priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
+
+	blob := strings.Repeat("y", 30000)
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"` + blob + `"}]}`),
+	}
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatalf("oversized ACP follow-up should be staged, got %v", err)
+	}
+	if plan.reuse == nil || plan.reuse.sessionID != "sess-1" {
+		t.Fatalf("oversized follow-up must keep the reused session, got %+v", plan.reuse)
+	}
+	handoff, _ := plan.follow[0]["text"].(string)
+	staged, err := os.ReadFile(stagedPathFromHandoff(t, handoff))
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	if len(handoff) > 4096 || !strings.Contains(string(staged), blob) || strings.Contains(string(staged), "earlier question") {
+		t.Fatalf("follow-up file must hold only the new messages, got handoff=%d staged=%d bytes", len(handoff), len(staged))
+	}
+	plan.release()
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty after release: %v", entries)
+	}
+}
+
+func TestACPStagedPromptReachesAgyAsHandoffAndIsRemoved(t *testing.T) {
+	useTempModelCache(t)
+	useTempStagingDir(t)
+	cfg, _, _, promptLog := setupFakeACP(t)
+	cfg.MaxPromptBytes = 20000
+	setConfig(cfg)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+
+	blob := strings.Repeat("z", 30000)
+	resp, err := executeNonStream(rpcExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: map[string]any{"type": providerID, "home": acctHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[{"role":"user","content":"` + blob + `"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("staged ACP turn failed: %v", err)
+	}
+	if resp.Headers.Get(promptStagedHeader) == "" || resp.Metadata["agy_prompt_staged_bytes"] == nil {
+		t.Fatalf("staged ACP turn must report its size, headers=%v metadata=%v", resp.Headers, resp.Metadata)
+	}
+	prompts, _ := os.ReadFile(promptLog)
+	if !strings.Contains(string(prompts), "READ THIS FIRST") || strings.Contains(string(prompts), blob) {
+		t.Fatalf("agy must receive the short handoff instead of the oversized prompt, got %d bytes", len(prompts))
+	}
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staged file not removed after the turn: %v", entries)
+	}
+}

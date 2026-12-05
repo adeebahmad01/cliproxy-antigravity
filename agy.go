@@ -1375,7 +1375,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
 			return executorResponse{}, err
 		}
-		result, err := executeNonStreamACP(req, cfg, opts)
+		result, stagedBytes, err := executeNonStreamACP(req, cfg, opts)
 		if err != nil {
 			return executorResponse{}, err
 		}
@@ -1383,18 +1383,23 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		result.ConversationID = ""
 		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
 		if err != nil {
+			var pe *pluginError
+			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+				return executorResponse{}, emptyResponseErrorForStaged(stagedBytes)
+			}
 			return executorResponse{}, err
 		}
 		headers := http.Header{"Content-Type": []string{"application/json"}}
 		mergeHeaders(headers, limitHeaders(cfg, opts.NativeModel))
-		return executorResponse{
-			Payload: payload,
-			Headers: headers,
-			Metadata: map[string]any{
-				"agy_status": result.Status,
-				"agy_mode":   modeACP,
-			},
-		}, nil
+		metadata := map[string]any{
+			"agy_status": result.Status,
+			"agy_mode":   modeACP,
+		}
+		if stagedBytes > 0 {
+			headers.Set(promptStagedHeader, fmt.Sprintf("%d", stagedBytes))
+			metadata["agy_prompt_staged_bytes"] = stagedBytes
+		}
+		return executorResponse{Payload: payload, Headers: headers, Metadata: metadata}, nil
 	}
 
 	run, err := prepareAgyExecution(req)

@@ -860,6 +860,42 @@ func TestWritePromptFileIsolatesEachTurn(t *testing.T) {
 	}
 }
 
+// The sweep removes abandoned directories but never one a running turn still reads.
+func TestWritePromptFileSweepSkipsActiveTurns(t *testing.T) {
+	useTempStagingDir(t)
+	active, err := writePromptFile("long turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned := filepath.Join(promptStagingDir(), "turn-abandoned")
+	if err := os.Mkdir(abandoned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{filepath.Dir(active), abandoned} {
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := writePromptFile("another request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("sweep removed the staged prompt of a running turn: %v", err)
+	}
+	if _, err := os.Stat(abandoned); !os.IsNotExist(err) {
+		t.Fatalf("abandoned staging directory was not swept: %v", err)
+	}
+
+	removeStagedPrompt(active)
+	removeStagedPrompt(next)
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty: %v", entries)
+	}
+}
+
 func TestIsPathUnder(t *testing.T) {
 	base := filepath.Join(string(filepath.Separator), "home", "user")
 	cases := map[string]bool{

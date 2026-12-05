@@ -4,6 +4,11 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `mode: acp` now honors `max_prompt_action: stage` (the default): a prompt over `max_prompt_bytes` is written to a private file that `agy` reads in full, instead of being sent inline where `agy` drops its tail and with it the newest user message. A reused session stays reused, and only its new messages are staged. Non-streaming responses report the staged size like `mode: print` (#52).
+- The cleanup of abandoned staged prompts no longer removes the file of a turn that is still running, which could happen to turns longer than one hour (`print_timeout` above `1h`) in both modes.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed
