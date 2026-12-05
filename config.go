@@ -23,6 +23,8 @@ type pluginConfig struct {
 	LimitsTracking             bool
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
+	AutoDisableTOS             bool
+	ModelAPIMaxRetries         int
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage" or "error") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
@@ -31,7 +33,11 @@ type pluginConfig struct {
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
 	Mode                    string
-	ConvDebugFile           string
+	// ACPMaxWorkers, when > 0, caps resident `agy acp` processes. Idle workers
+	// are evicted least-recently-used first; busy workers are never killed. 0
+	// keeps one resident per account (the historical behavior).
+	ACPMaxWorkers int
+	ConvDebugFile string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string
@@ -43,6 +49,8 @@ func defaultConfig() pluginConfig {
 		PrintTimeout:            "30m",
 		LimitsTracking:          true,
 		LimitsRefreshInterval:   "1m",
+		AutoDisableTOS:          true,
+		ModelAPIMaxRetries:      0,
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
@@ -63,7 +71,8 @@ const (
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
-		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries
 }
 
 var configState = struct {
@@ -85,6 +94,8 @@ func setConfig(cfg pluginConfig) {
 	}
 	invalidateModels()
 	invalidateLimits()
+	// A lowered acp_max_workers applies without waiting for the next turn.
+	trimACPAfterWork()
 }
 
 func currentConfig() pluginConfig {
@@ -111,17 +122,20 @@ func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, e
 	return cfg, nil
 }
 
-// applyAccountEnv points agy at the account's home, where it keeps its login and sessions.
+// applyAccountEnv configures the agy child process environment: the account
+// home (where agy keeps its login and sessions) and the model API retry budget.
+// Setting the retry budget from the plugin avoids relying on server-wide env
+// configuration and lets exhausted capacity fail over to another account quickly.
 func applyAccountEnv(cmd *exec.Cmd, cfg pluginConfig) {
-	if cfg.AccountHome == "" {
-		return
-	}
 	// Later duplicates win, so these override the inherited values.
-	env := append(os.Environ(), "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
-	if runtime.GOOS == "linux" {
-		// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
-		// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
-		env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+	env := append(os.Environ(), "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(cfg.ModelAPIMaxRetries))
+	if cfg.AccountHome != "" {
+		env = append(env, "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
+		if runtime.GOOS == "linux" {
+			// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
+			// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
+			env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+		}
 	}
 	cmd.Env = env
 }
@@ -388,6 +402,18 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: enforce_limits must be true or false", lineNo+1)
 			}
 			cfg.EnforceLimits = parsed
+		case "auto_disable_tos":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo+1)
+			}
+			cfg.AutoDisableTOS = parsed
+		case "model_api_max_retries":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: model_api_max_retries must be a non-negative integer", lineNo+1)
+			}
+			cfg.ModelAPIMaxRetries = parsed
 		case "max_prompt_bytes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || (parsed != 0 && parsed < 16*1024) {
@@ -418,6 +444,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: mode must be acp or print", lineNo+1)
 			}
 			cfg.Mode = mode
+		case "acp_max_workers":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_max_workers must be a non-negative integer (0 = unlimited)", lineNo+1)
+			}
+			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
 		case "accounts_dir":

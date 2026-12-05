@@ -112,6 +112,12 @@ func pRetryableError(code, message string, status int) error {
 	return &pluginError{Code: code, Message: message, HTTPStatus: status, Retryable: true}
 }
 
+// pRetryableErrorAfter marks a transient upstream failure retryable and
+// carries an advisory cooldown for hosts that honor retry_after_seconds.
+func pRetryableErrorAfter(code, message string, status, retryAfterSeconds int) error {
+	return &pluginError{Code: code, Message: message, HTTPStatus: status, Retryable: true, RetryAfterSeconds: retryAfterSeconds}
+}
+
 type lifecycleRequest struct {
 	ConfigYAML    []byte `json:"config_yaml"`
 	SchemaVersion uint32 `json:"schema_version"`
@@ -354,6 +360,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := accountCoolingError(cfg); err != nil {
+			return nil, err
+		}
 		opts, acp := resolveExecutionOptionsForRequest(req, cfg)
 		if acp {
 			if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
@@ -566,10 +575,13 @@ func pluginRegistration() registration {
 				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
 				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
 				{Name: "enforce_limits", Type: "boolean", Default: defaults.EnforceLimits, Description: "Reject requests with HTTP 429 when the quota group of the model is exhausted, without launching agy (default: false)."},
+				{Name: "auto_disable_tos", Type: "boolean", Default: defaults.AutoDisableTOS, Description: "Return tos_violation/403 when Antigravity reports a Terms of Service violation, an invalid license, or an account that fails its eligibility check, so CLIProxyAPI disables that account (default: true). When false, the credential is only cooled down before retrying."},
+				{Name: "model_api_max_retries", Type: "integer", Default: defaults.ModelAPIMaxRetries, Description: "Value passed to agy as AGY_CLI_MODEL_API_MAX_RETRIES (default: 0). Zero fails over to another account immediately when the upstream reports no capacity instead of retrying inside agy for minutes."},
 				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full in mode: print) or error (reject with HTTP 413 request_scoped so the client can compact). Ignored when max_prompt_bytes is 0."},
 				{Name: "stream_keepalive_interval", Type: "string", Default: defaults.StreamKeepaliveInterval, Description: "Emit no-op streaming keepalive deltas at this interval (default: 15s, minimum 15s, 0s disables) after agy initializes a turn, keeping proxies from dropping silent staged turns."},
 				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{modePrint, modeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
+				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},

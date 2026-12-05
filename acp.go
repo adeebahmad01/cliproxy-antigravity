@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,13 +119,14 @@ func (m acpModelSet) has(id string) bool {
 }
 
 type acpClient struct {
-	key     string
-	home    string
-	busy    atomic.Int64
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	writeCh chan acpWriteReq
-	next    atomic.Int64
+	key      string
+	home     string
+	busy     atomic.Int64
+	lastUsed atomic.Int64 // unix nanos of the last acquire, for LRU eviction
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	writeCh  chan acpWriteReq
+	next     atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan acpReply
@@ -255,18 +257,25 @@ func resolveSessionWorkdir(workdir string) string {
 // acquireACP returns the live resident client for cfg's account, starting one when needed.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	key := acpPoolKey(cfg)
+	// Read the cap before taking acpPool: setConfig holds configState while it
+	// detaches pool generations, so the reverse order would deadlock.
+	maxWorkers := currentConfig().ACPMaxWorkers
 	acpPool.Lock()
 	if acpPool.retired {
 		acpPool.Unlock()
 		return nil, pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 	}
 	if c := acpPool.clients[key]; c != nil && c.alive() {
+		c.lastUsed.Store(time.Now().UnixNano())
 		acpPool.Unlock()
 		return c, nil
 	}
 	if pending := acpPool.starting[key]; pending != nil {
 		acpPool.Unlock()
 		<-pending.done
+		if pending.client != nil {
+			pending.client.lastUsed.Store(time.Now().UnixNano())
+		}
 		return pending.client, pending.err
 	}
 	gen := acpPool.generation
@@ -276,6 +285,7 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 
 	client, err := startACP(cfg, key, false)
 
+	var evicted []*acpClient
 	acpPool.Lock()
 	delete(acpPool.temps, client)
 	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
@@ -290,12 +300,118 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 		}
 	}
 	if err == nil && stillValid {
+		client.lastUsed.Store(time.Now().UnixNano())
 		acpPool.clients[key] = client
+		evicted = evictIdleACPLocked(key, maxWorkers)
 	}
 	pending.client, pending.err = client, err
 	acpPool.Unlock()
+	for _, c := range evicted {
+		c := c
+		safeGo("evictACP", func() {
+			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+		})
+	}
 	close(pending.done)
 	return pending.client, pending.err
+}
+
+// evictIdleACPLocked removes idle residents beyond max workers, oldest first.
+// Busy workers and the resident that is about to serve the current request are
+// never candidates, so the cap is soft: a burst across more accounts than max
+// still runs, and the surplus is reclaimed as soon as the turns finish.
+// The caller must hold acpPool and shut the returned clients down after unlock.
+func evictIdleACPLocked(keep string, max int) []*acpClient {
+	if max <= 0 {
+		return nil
+	}
+	var evicted []*acpClient
+	for key, c := range acpPool.clients {
+		if !c.alive() {
+			delete(acpPool.clients, key)
+			evicted = append(evicted, c)
+		}
+	}
+	overflow := len(acpPool.clients) - max
+	if overflow <= 0 {
+		return evicted
+	}
+	candidates := make([]*acpClient, 0, len(acpPool.clients))
+	for key, c := range acpPool.clients {
+		if key == keep || c.busy.Load() > 0 || !c.alive() {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastUsed.Load() < candidates[j].lastUsed.Load()
+	})
+	if overflow > len(candidates) {
+		overflow = len(candidates)
+	}
+	for _, c := range candidates[:overflow] {
+		delete(acpPool.clients, c.key)
+		evicted = append(evicted, c)
+	}
+	return evicted
+}
+
+// trimACPIdle evicts idle workers beyond max, oldest first. It is safe to call
+// while the pool is empty or within cap.
+func trimACPIdle(max int) {
+	if max <= 0 {
+		return
+	}
+	acpPool.Lock()
+	var evicted []*acpClient
+	if len(acpPool.clients) > max {
+		evicted = evictIdleACPLocked("", max)
+	}
+	acpPool.Unlock()
+	for _, c := range evicted {
+		c := c
+		safeGo("trimACP", func() {
+			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+		})
+	}
+}
+
+// trimACPAfterWork applies the cap once a turn (or model discovery) releases
+// its worker. Reading the config first avoids touching the pool at all when the
+// cap is disabled.
+func trimACPAfterWork() {
+	if currentConfig().ACPMaxWorkers <= 0 {
+		return
+	}
+	safeGo("trimACPAfterWork", func() {
+		trimACPIdle(currentConfig().ACPMaxWorkers)
+	})
+}
+
+// retireACPAccount closes the resident of one account once its turns finish.
+// It backs the account cooldown: an account that cannot serve quota cannot use
+// its worker either, so the memory is returned immediately instead of waiting
+// for LRU eviction.
+func retireACPAccount(home, reason string) {
+	key := accountCooldownKeyForHome(home)
+	var retired []*acpClient
+	acpPool.Lock()
+	for poolKey, c := range acpPool.clients {
+		if accountCooldownKeyForHome(c.home) == key {
+			delete(acpPool.clients, poolKey)
+			retired = append(retired, c)
+		}
+	}
+	acpPool.Unlock()
+	for _, c := range retired {
+		c := c
+		safeGo("retireACPAccount", func() {
+			for c.busy.Load() > 0 {
+				time.Sleep(time.Second)
+			}
+			c.shutdown(errors.New(reason))
+		})
+	}
 }
 
 // retireACPExcept closes the residents of homes outside keep once their turns finish.
@@ -723,6 +839,13 @@ func (c *acpClient) unregister(sessionID string) {
 }
 
 func (c *acpClient) wrapErr(err error) error {
+	classified := c.classifyErr(err)
+	classified = handleTOSFailover(c.home, classified)
+	noteAccountCooldownFromError(c.home, classified)
+	return classified
+}
+
+func (c *acpClient) classifyErr(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -961,7 +1084,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
 		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		if !c.alive() {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
@@ -971,7 +1094,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 			return agyResult{}, nil, err, false
 		}
 		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 		if err != nil {
 			return agyResult{}, nil, c.wrapErr(err), !c.alive()
@@ -1000,6 +1123,21 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	}
 	c.unregister(sessionID)
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+}
+
+// acpTurnResult converts a completed ACP turn into a plugin result. A leading
+// ⚠ error banner is an upstream failure even when the failed turn reports
+// usage, so it must never leak to the client as assistant content.
+func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
+	if agyErrorBanner(text) {
+		return agyResult{}, classifyAgyError(errors.New(strings.TrimSpace(text)), "")
+	}
+	return agyResult{
+		ConversationID: sessionID,
+		Status:         "SUCCESS",
+		Response:       text,
+		Usage:          usage,
+	}, nil
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply through onDelta.
@@ -1062,12 +1200,10 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			if res.StopReason == "refusal" {
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
-			return agyResult{
-				ConversationID: sessionID,
-				Status:         "SUCCESS",
-				Response:       text.String(),
-				Usage:          acpUsageToAgy(res.Usage),
-			}, nil, false
+			usage := acpUsageToAgy(res.Usage)
+			result, err := acpTurnResult(sessionID, text.String(), usage)
+			noteAccountCooldownFromError(c.home, err)
+			return result, err, false
 		case <-ctx.Done():
 			cancelTurn()
 			waitPrompt(done)

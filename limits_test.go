@@ -114,6 +114,30 @@ func TestCheckModelLimitsEnforcement(t *testing.T) {
 	}
 }
 
+func TestCheckModelLimitsCoolsWholeAccount(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+	stubLimits(t, fixtureLimits(t), nil)
+
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	cfg.AccountHome = t.TempDir()
+	if _, _, err := currentLimits(cfg); err != nil {
+		t.Fatalf("currentLimits: %v", err)
+	}
+	err := checkModelLimits(cfg, "claude-sonnet-4-6")
+	if err == nil {
+		t.Fatal("expected enforced limit rejection")
+	}
+	remaining, reason := accountCooldowns.remaining(cfg.AccountHome)
+	if remaining <= 0 {
+		t.Fatal("quota gate must cool the whole account, not just the model")
+	}
+	if reason != "agy_quota_exhausted" {
+		t.Fatalf("cooldown reason = %q", reason)
+	}
+}
+
 func TestLimitHeaders(t *testing.T) {
 	stubLimits(t, fixtureLimits(t), nil)
 	cfg := defaultConfig()

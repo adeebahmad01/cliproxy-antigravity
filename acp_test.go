@@ -794,3 +794,58 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
 	}
 }
+
+func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	banner := "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)"
+	if _, err := acpTurnResult("conv-1", banner, usage); err == nil {
+		t.Fatal("expected an error banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("got %s/%d, want agy_upstream_unavailable/503", pe.Code, pe.HTTPStatus)
+	}
+
+	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	if _, err := acpTurnResult("conv-1", licenseBanner, usage); err == nil {
+		t.Fatal("expected license banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
+	if _, err := acpTurnResult("conv-1", quotaBanner, agyUsage{}); err == nil {
+		t.Fatal("expected quota banner turn to fail even with zero usage")
+	} else if pe := asPluginError(err); pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != 355431 {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=355431", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
+	answer := "⚠ Heads up: the build finished successfully, see the log for details."
+	res, err := acpTurnResult("conv-1", answer, usage)
+	if err != nil {
+		t.Fatalf("ordinary ⚠ answer should succeed, got %v", err)
+	}
+	if res.Response != answer || res.Usage.TotalTokens != 15 || res.ConversationID != "conv-1" || res.Status != "SUCCESS" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+}
+
+func TestStreamHeldForLeadingBanner(t *testing.T) {
+	cases := []struct {
+		streamed string
+		emitted  int
+		want     bool
+	}{
+		{"", 0, true},
+		{" ", 0, true},
+		{"\n\t ", 0, true},
+		{" hello", 0, false},
+		{"⚠ No capacity available", 0, true},
+		{" \n⚠ No capacity available", 0, true},
+		{"hello", 5, false},
+		{"⚠ later", 5, false},
+	}
+	for _, tc := range cases {
+		if got := streamHeldForLeadingBanner(tc.streamed, tc.emitted); got != tc.want {
+			t.Fatalf("streamHeldForLeadingBanner(%q, %d) = %v, want %v", tc.streamed, tc.emitted, got, tc.want)
+		}
+	}
+}

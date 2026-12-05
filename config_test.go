@@ -128,6 +128,36 @@ enforce_limits: null
 	}
 }
 
+func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
+	cfg, err := parsePluginConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should default to true")
+	}
+	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should be false")
+	}
+	if cfg.ModelAPIMaxRetries != 0 {
+		t.Fatalf("model_api_max_retries should default to 0, got %d", cfg.ModelAPIMaxRetries)
+	}
+	cfg, err = parsePluginConfig([]byte("model_api_max_retries: 3\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelAPIMaxRetries != 3 {
+		t.Fatalf("model_api_max_retries = %d, want 3", cfg.ModelAPIMaxRetries)
+	}
+	if _, err = parsePluginConfig([]byte("model_api_max_retries: -1\n")); err == nil {
+		t.Fatal("negative model_api_max_retries should be rejected")
+	}
+}
+
 func TestExpandHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -248,5 +278,48 @@ stream_keepalive_interval: 15s
 		if _, err := parsePluginConfig([]byte(bad)); err == nil {
 			t.Fatalf("expected error for config %q", bad)
 		}
+	}
+}
+
+func TestACPSettingsChangedIncludesRetryBudget(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ModelAPIMaxRetries = base.ModelAPIMaxRetries + 1
+	if !acpSettingsChanged(base, changed) {
+		t.Fatal("expected ModelAPIMaxRetries change to retire resident agy processes")
+	}
+	if acpSettingsChanged(base, base) {
+		t.Fatal("identical config must not be reported as changed")
+	}
+}
+
+func TestParsePluginConfigACPMaxWorkers(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("acp_max_workers: 5\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPMaxWorkers != 5 {
+		t.Fatalf("ACPMaxWorkers = %d, want 5", cfg.ACPMaxWorkers)
+	}
+	unlimited, err := parsePluginConfig([]byte("acp_max_workers: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlimited.ACPMaxWorkers != 0 {
+		t.Fatalf("ACPMaxWorkers = %d, want 0", unlimited.ACPMaxWorkers)
+	}
+	for _, bad := range []string{"acp_max_workers: -1\n", "acp_max_workers: many\n"} {
+		if _, err := parsePluginConfig([]byte(bad)); err == nil {
+			t.Fatalf("expected error for config %q", bad)
+		}
+	}
+}
+
+func TestACPMaxWorkersDoesNotRetireResidents(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ACPMaxWorkers = 5
+	if acpSettingsChanged(base, changed) {
+		t.Fatal("changing acp_max_workers must apply lazily, not retire workers")
 	}
 }
