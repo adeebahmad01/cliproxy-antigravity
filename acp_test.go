@@ -927,3 +927,28 @@ func TestACPStagedPromptReachesAgyAsHandoffAndIsRemoved(t *testing.T) {
 		t.Fatalf("staged file not removed after the turn: %v", entries)
 	}
 }
+
+func TestDetectAgyTextErrorAndQuotaPrefixState(t *testing.T) {
+	quotaMsg := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h49m8s."
+	err := detectAgyTextError(quotaMsg)
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.Code != "agy_rate_limit" {
+		t.Fatalf("expected retryable 429 agy_rate_limit, got %#v (%v)", pe, err)
+	}
+	if got := quotaTextPrefixState(quotaMsg); got != toolPrefixMatch {
+		t.Fatalf("quotaTextPrefixState(full) = %v, want toolPrefixMatch", got)
+	}
+	for _, partial := range []string{"", "⚠", "⚠ Individual", "Individual quota"} {
+		if got := quotaTextPrefixState(partial); got != toolPrefixPending {
+			t.Fatalf("quotaTextPrefixState(%q) = %v, want toolPrefixPending", partial, got)
+		}
+	}
+	for _, normal := range []string{"Merhaba", "⚠ Dikkat: normal uyarı.", "Here is why Individual quota reached happens in logs: ..."} {
+		if err := detectAgyTextError(normal); err != nil {
+			t.Fatalf("unexpected error for normal text %q: %v", normal, err)
+		}
+	}
+	if got := quotaTextPrefixState("Merhaba"); got != toolPrefixNone {
+		t.Fatalf("quotaTextPrefixState(Merhaba) = %v, want toolPrefixNone", got)
+	}
+}

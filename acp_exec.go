@@ -211,6 +211,12 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	if err != nil {
 		return agyResult{}, 0, err
 	}
+	if textErr := detectAgyTextError(result.Response); textErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
+		return agyResult{}, 0, textErr
+	}
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
 	toolCalls = normalizeToolCalls(toolCalls, declared)
@@ -235,6 +241,8 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
+	isQuotaErrorStream := false
+	quotaDecisionPending := true
 	onDelta := func(delta string) error {
 		streamed.WriteString(delta)
 		if toolDecisionPending {
@@ -246,7 +254,16 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 				toolDecisionPending = false
 			}
 		}
-		if isToolCallStream || toolDecisionPending {
+		if quotaDecisionPending {
+			switch quotaTextPrefixState(streamed.String()) {
+			case toolPrefixMatch:
+				isQuotaErrorStream = true
+				quotaDecisionPending = false
+			case toolPrefixNone:
+				quotaDecisionPending = false
+			}
+		}
+		if isToolCallStream || toolDecisionPending || isQuotaErrorStream || quotaDecisionPending {
 			return nil
 		}
 		pending := streamed.String()[emittedLen:]
@@ -282,6 +299,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	}
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
+	if textErr := detectAgyTextError(fullResponse); textErr != nil {
+		if conv != nil {
+			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		}
+		out.closeError(textErr)
+		return
+	}
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
 	toolCalls = normalizeToolCalls(toolCalls, declared)

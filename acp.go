@@ -925,25 +925,131 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		}
 		return onDelta(text)
 	}
-	var blocks []acpPromptBlock
-	var reuse *acpConv
+	// Session reuse (follow-up turn): single prompt, existing session.
 	if plan.reuse != nil {
-		blocks, reuse = plan.follow, plan.reuse
-	} else {
-		var err error
-		if blocks, err = plan.ensureFull(); err != nil {
-			return agyResult{}, nil, err
+		result, conv, err, retryable := runACPOnce(ctx, cfg, opts, plan.follow, wrapped, onPromptStart, plan.reuse)
+		if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || sessionGone(err)) {
+			// Reused session gone: replay full history in chunks.
+			chunks, fullErr := plan.ensureChunks()
+			if fullErr != nil {
+				return agyResult{}, nil, fullErr
+			}
+			// If ensureChunks returns single chunk, use runACPOnce directly.
+			if len(chunks) == 1 {
+				result, conv, err, _ = runACPOnce(ctx, cfg, opts, chunks[0], wrapped, onPromptStart, nil)
+				return result, conv, err
+			}
+			return runACPChunks(ctx, cfg, opts, plan, chunks, wrapped, onPromptStart, canRetry)
 		}
+		return result, conv, err
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
-	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
-	// fresh session whose resident died; both only before any chunk reached the client.
-	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
-		full, fullErr := plan.ensureFull()
-		if fullErr != nil {
-			return agyResult{}, nil, fullErr
+
+	// Fresh session: check if we need chunked replay.
+	chunks, err := plan.ensureChunks()
+	if err != nil {
+		return agyResult{}, nil, err
+	}
+
+	if len(chunks) == 1 {
+		// Single chunk: use existing fast path.
+		result, conv, err, retryable := runACPOnce(ctx, cfg, opts, chunks[0], wrapped, onPromptStart, nil)
+		if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && retryable {
+			// Resident died: retry with same single chunk.
+			result, conv, err, _ = runACPOnce(ctx, cfg, opts, chunks[0], wrapped, onPromptStart, nil)
 		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		return result, conv, err
+	}
+
+	// Multiple chunks: run chunked replay.
+	return runACPChunks(ctx, cfg, opts, plan, chunks, wrapped, onPromptStart, canRetry)
+}
+
+// runACPChunks runs a multi-chunk full-history replay on a single fresh session.
+// Intermediate chunks use a no-op delta callback; only the final chunk streams to the client.
+// Retries once if the resident dies before any output reaches the client.
+func runACPChunks(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, chunks [][]acpPromptBlock, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
+	_ = plan
+	chunkEmitted := false
+	attempt := func() (agyResult, *acpConv, error, bool) {
+		c, err := acquireACP(cfg)
+		if err != nil {
+			return agyResult{}, nil, err, false
+		}
+		c.busy.Add(1)
+		defer c.busy.Add(-1)
+
+		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
+		if err != nil {
+			return agyResult{}, nil, c.wrapErr(err), !c.alive()
+		}
+		sessionID := info.SessionID
+		if model := acpModelChoice(opts, info.modelSet()); model != "" {
+			if _, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model}); err != nil {
+				c.closeSession(sessionID)
+				var rpcErr *acpRPCError
+				if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) {
+					return agyResult{}, nil, pError(errorCodeModelNotFound, "Antigravity model not available: "+model+" ("+rpcErr.Message+")", http.StatusNotFound), false
+				}
+				return agyResult{}, nil, c.wrapErr(err), !c.alive()
+			}
+		}
+
+		sink := c.register(sessionID)
+		defer c.unregister(sessionID)
+
+		// No-op delta for intermediate chunks (swallow "OK" replies).
+		noopDelta := func(string) error { return nil }
+
+		// Accumulate usage across all chunks.
+		var totalUsage agyUsage
+
+		// Start keepalive before intermediate replay chunks so multi-chunk replays do not time out.
+		if onPromptStart != nil {
+			onPromptStart()
+		}
+
+		// Run intermediate chunks (0 .. N-2).
+		for i := 0; i < len(chunks)-1; i++ {
+			result, err, retryable := runACPTurn(ctx, c, sessionID, sink, chunks[i], noopDelta)
+			if err != nil {
+				c.closeSession(sessionID)
+				return agyResult{}, nil, err, retryable
+			}
+			// Accumulate usage from intermediate chunk (though typically empty for "OK" replies).
+			totalUsage.InputTokens += result.Usage.InputTokens
+			totalUsage.OutputTokens += result.Usage.OutputTokens
+			totalUsage.ThinkingTokens += result.Usage.ThinkingTokens
+			totalUsage.CacheReadTokens += result.Usage.CacheReadTokens
+		}
+
+		// Run final chunk with real callbacks.
+		wrapped := func(text string) error {
+			chunkEmitted = true
+			if onDelta == nil {
+				return nil
+			}
+			return onDelta(text)
+		}
+		result, err, retryable := runACPTurn(ctx, c, sessionID, sink, chunks[len(chunks)-1], wrapped)
+		if err != nil {
+			c.closeSession(sessionID)
+			return result, nil, err, retryable
+		}
+
+		// Add final chunk usage.
+		totalUsage.InputTokens += result.Usage.InputTokens
+		totalUsage.OutputTokens += result.Usage.OutputTokens
+		totalUsage.ThinkingTokens += result.Usage.ThinkingTokens
+		totalUsage.CacheReadTokens += result.Usage.CacheReadTokens
+		result.Usage = totalUsage
+
+		return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+	}
+
+	// First attempt.
+	result, conv, err, retryable := attempt()
+	if err != nil && !chunkEmitted && result.Response == "" && (canRetry == nil || canRetry()) && ctx.Err() == nil && retryable {
+		result, conv, err, _ = attempt()
 	}
 	return result, conv, err
 }
@@ -1061,6 +1167,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			if res.StopReason == "refusal" {
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+			}
+			if acpErr := classifyACPWarningResponse(text.String()); acpErr != nil {
+				return agyResult{}, acpErr, false
 			}
 			return agyResult{
 				ConversationID: sessionID,

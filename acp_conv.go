@@ -13,15 +13,20 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Session reuse: Antigravity only hits its prompt cache inside one session, so a finished turn stays
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
 const (
-	acpConvIdleTTL = 30 * time.Minute
-	acpConvMax     = 256
+	acpConvIdleTTL   = 30 * time.Minute
+	acpConvMax       = 256
+	acpMaxChunkBytes = 100000 // 100 KB per chunk for full-history replay
 )
+
+// acpMaxChunkBytesOverride allows unit tests to override the chunk size limit.
+var acpMaxChunkBytesOverride int
 
 type acpConv struct {
 	client    *acpClient
@@ -108,6 +113,8 @@ func dropAllConvs() {
 type acpPlan struct {
 	full      []acpPromptBlock
 	hasFull   bool
+	chunks    [][]acpPromptBlock
+	hasChunks bool
 	follow    []acpPromptBlock
 	reuse     *acpConv
 	scope     string
@@ -142,6 +149,383 @@ func (p *acpPlan) releaseMedia() {
 		releaseMediaRefs(p.mediaRefs)
 		p.mediaRefs = nil
 	}
+}
+
+// maxChunkBytes returns the effective chunk size limit, respecting test override.
+func (p *acpPlan) maxChunkBytes() int {
+	if acpMaxChunkBytesOverride > 0 {
+		return acpMaxChunkBytesOverride
+	}
+	return acpMaxChunkBytes
+}
+
+// ensureChunks builds and returns the prompt chunks for full-history replay.
+// If the full prompt fits within maxChunkBytes (or there's only 1 message), returns a single chunk
+// and applies max_prompt_bytes (413 or staging) when configured.
+// Otherwise splits into multiple chunks: historical messages in leading chunks, tail messages in final chunk.
+// Media refs are acquired during buildChunks and tracked in p.mediaRefs for cleanup.
+func (p *acpPlan) ensureChunks() ([][]acpPromptBlock, error) {
+	if p.hasChunks {
+		return p.chunks, nil
+	}
+
+	if len(p.chatReq.Messages) == 0 {
+		return nil, nil
+	}
+
+	maxBytes := p.maxChunkBytes()
+
+	// Build chunks directly without calling buildACPBlocks (which would enforce MaxPromptBytes
+	// and fetch media before we have a chance to chunk).
+	chunks, err := p.buildChunks(maxBytes)
+	if err != nil {
+		// On error, release any media refs acquired during partial buildChunks.
+		p.releaseMedia()
+		return nil, err
+	}
+
+	// Fast path: single chunk (either because only 1 message, or everything fit).
+	if len(chunks) == 1 {
+		if singleText, ok := chunks[0][0]["text"].(string); ok {
+			limited, err := p.applyPromptLimit(singleText, len(p.chatReq.Messages), false)
+			if err != nil {
+				p.releaseMedia()
+				return nil, err
+			}
+			chunks[0][0]["text"] = limited
+		}
+		p.chunks = chunks
+		p.hasChunks = true
+		p.full = chunks[0]
+		p.hasFull = true
+		return p.chunks, nil
+	}
+
+	// Multi-chunk: enforce cfg.MaxPromptBytes on every chunk.
+	if p.cfg.MaxPromptBytes > 0 {
+		for idx, chunk := range chunks {
+			chunkSize := p.estimatePromptBytes(chunk)
+			if chunkSize <= p.cfg.MaxPromptBytes {
+				continue
+			}
+			if p.cfg.MaxPromptAction == promptActionError {
+				p.release()
+				return nil, promptTooLargeErrorWithContext(chunkSize, p.cfg.MaxPromptBytes, len(p.chatReq.Messages), len(p.chatReq.Tools))
+			}
+			if chunkText, ok := chunk[0]["text"].(string); ok {
+				limited, err := p.applyPromptLimit(chunkText, len(p.chatReq.Messages), idx == len(chunks)-1)
+				if err != nil {
+					p.release()
+					return nil, err
+				}
+				chunk[0]["text"] = limited
+			}
+		}
+	}
+
+	p.chunks = chunks
+	p.hasChunks = true
+	return p.chunks, nil
+}
+
+// estimatePromptBytes estimates the byte size of the text content in prompt blocks.
+func (p *acpPlan) estimatePromptBytes(blocks []acpPromptBlock) int {
+	var total int
+	for _, b := range blocks {
+		if t, ok := b["text"].(string); ok {
+			total += len(t)
+		}
+	}
+	return total
+}
+
+const acpToolReminder = "\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n"
+
+// buildChunks splits the full prompt into chunks for replay.
+// The tail (messages after the last assistant turn, or at least the final user turn) is kept together in the final chunk.
+// Historical messages are split into leading chunks, each <= maxBytes.
+// Non-final chunks end with a "DO NOT ANSWER YET" marker.
+// The final chunk includes the tail and a tool reminder if tools are present.
+func (p *acpPlan) buildChunks(maxBytes int) ([][]acpPromptBlock, error) {
+	// Guard against empty messages.
+	if len(p.chatReq.Messages) == 0 {
+		return nil, nil
+	}
+
+	// Format each message individually with its attachments.
+	type formattedMsg struct {
+		text        string
+		attachments []acpPromptBlock
+		byteSize    int
+	}
+	hasTools := len(p.chatReq.Tools) > 0
+	workdir := p.cfg.Workdir
+
+	// Build the bridge header + tool instruction (goes in chunk 0).
+	var header strings.Builder
+	header.WriteString(bridgePreamble(false))
+	if hasTools {
+		writeToolInstruction(&header, p.chatReq.Tools)
+	}
+	headerText := header.String()
+
+	var formatted []formattedMsg
+	totalFormattedBytes := 0
+	for i, msg := range p.chatReq.Messages {
+		var attachments []acpPromptBlock
+		content, err := messageContent(msg.Content, workdir, &attachments)
+		if err != nil {
+			for _, fm := range formatted {
+				releaseMediaRefs(mediaPathsFromBlocks(fm.attachments))
+			}
+			return nil, pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
+		}
+		var b strings.Builder
+		b.WriteString("--- message ")
+		b.WriteString(fmt.Sprintf("%d", i+1))
+		b.WriteString(" role=")
+		role := strings.TrimSpace(strings.ToLower(msg.Role))
+		if role == "" {
+			role = "user"
+		}
+		b.WriteString(role)
+		if msg.Name != "" {
+			b.WriteString(" name=" + msg.Name)
+		}
+		if msg.ToolCallID != "" {
+			b.WriteString(" tool_call_id=" + msg.ToolCallID)
+		}
+		b.WriteString(" ---\n")
+		if content != "" {
+			b.WriteString(strings.TrimRight(content, "\n") + "\n")
+		}
+		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+			b.WriteString("Prior assistant tool calls:\n")
+			b.WriteString(compactJSON(string(msg.ToolCalls)))
+			b.WriteByte('\n')
+		}
+		msgText := b.String()
+		formatted = append(formatted, formattedMsg{
+			text:        msgText,
+			attachments: attachments,
+			byteSize:    len(msgText),
+		})
+		totalFormattedBytes += len(msgText)
+	}
+
+	// Fast path: single message OR everything fits in one chunk (header + all messages).
+	if len(p.chatReq.Messages) <= 1 || len(headerText)+totalFormattedBytes <= maxBytes {
+		var b strings.Builder
+		b.WriteString(headerText)
+		for _, fm := range formatted {
+			b.WriteString(fm.text)
+		}
+		if hasTools {
+			b.WriteString(acpToolReminder)
+		}
+		allAttachments := make([]acpPromptBlock, 0)
+		for _, fm := range formatted {
+			allAttachments = append(allAttachments, fm.attachments...)
+		}
+		p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(allAttachments)...)
+		chunk := []acpPromptBlock{{"type": "text", "text": b.String()}}
+		chunk = append(chunk, allAttachments...)
+		return [][]acpPromptBlock{chunk}, nil
+	}
+
+	// Find the tail start index: after the last assistant message.
+	lastAssistant := lastAssistantIndex(p.chatReq.Messages)
+	var tailStart int
+	if lastAssistant < 0 {
+		// No assistant messages: only the LAST user message is the "tail".
+		// Earlier user messages become historical replay.
+		tailStart = len(p.chatReq.Messages) - 1
+		if tailStart < 0 {
+			tailStart = 0
+		}
+	} else {
+		tailStart = lastAssistant + 1
+		if tailStart >= len(p.chatReq.Messages) {
+			tailStart = len(p.chatReq.Messages) - 1
+		}
+	}
+
+	// Determine which tail messages fit in the final chunk (including the tool reminder if present).
+	// Always keep at least the latest message in the final chunk; any earlier tail messages that
+	// overflow maxBytes are prepended into historicalChunks in order so no messages are dropped.
+	toolReminder := ""
+	if hasTools {
+		toolReminder = acpToolReminder
+	}
+	finalBytes := len(toolReminder)
+	firstKept := len(formatted)
+	for i := len(formatted) - 1; i >= tailStart; i-- {
+		msg := formatted[i]
+		if i < len(formatted)-1 && finalBytes+msg.byteSize > maxBytes {
+			break
+		}
+		firstKept = i
+		finalBytes += msg.byteSize
+	}
+
+	type chunkData struct {
+		text        string
+		attachments []acpPromptBlock
+	}
+
+	var historicalChunks []chunkData
+	var currentText string
+	var currentAttachments []acpPromptBlock
+	currentBytes := 0
+
+	// Footer budget for replay marker: "\n[HISTORY REPLAY PART X/Y - DO NOT ANSWER YET. Reply with OK only.]\n"
+	const footerBudget = 85
+	effectiveMaxBytes := maxBytes - footerBudget
+	if effectiveMaxBytes < 1 {
+		effectiveMaxBytes = maxBytes // fallback if maxBytes is absurdly small
+	}
+
+	// Track whether current chunk has any message content (beyond header for chunk 0).
+	hasChunkContent := false
+
+	// Chunk 0 starts with header.
+	currentText = headerText
+	currentBytes = len(headerText)
+
+	// Process historical messages and any overflow tail messages (0 .. firstKept-1) in order.
+	for i := 0; i < firstKept; i++ {
+		msg := formatted[i]
+		parts := splitHistoricalMessage(msg.text, effectiveMaxBytes)
+		for partIdx, part := range parts {
+			partBytes := len(part)
+
+			// Check if adding this chunk part would exceed the limit.
+			// Flush whenever current chunk has content and adding this part would exceed limit.
+			// This includes chunk 0 (which has headerText) so header+msg[0] never exceeds effectiveMaxBytes.
+			if currentBytes+partBytes > effectiveMaxBytes && currentBytes > 0 {
+				historicalChunks = append(historicalChunks, chunkData{
+					text:        currentText,
+					attachments: currentAttachments,
+				})
+				currentText = ""
+				currentAttachments = nil
+				currentBytes = 0
+				hasChunkContent = false
+			}
+
+			currentText += part
+			currentBytes += partBytes
+			if partIdx == 0 {
+				currentAttachments = append(currentAttachments, msg.attachments...)
+			}
+			hasChunkContent = true
+		}
+	}
+
+	// Flush last historical chunk if it has any message content.
+	if hasChunkContent || (firstKept == 0 && len(headerText) > 0) {
+		historicalChunks = append(historicalChunks, chunkData{
+			text:        currentText,
+			attachments: currentAttachments,
+		})
+	}
+
+	// Build final chunk with kept tail messages (firstKept to end).
+	var finalText strings.Builder
+	var finalAttachments []acpPromptBlock
+	for i := firstKept; i < len(formatted); i++ {
+		finalText.WriteString(formatted[i].text)
+		finalAttachments = append(finalAttachments, formatted[i].attachments...)
+	}
+	if toolReminder != "" {
+		finalText.WriteString(toolReminder)
+	}
+
+	// Now assemble all chunks with proper part numbers.
+	totalParts := len(historicalChunks) + 1
+	var chunks [][]acpPromptBlock
+
+	for idx, hc := range historicalChunks {
+		chunkText := hc.text
+		if idx < totalParts-1 {
+			chunkText += fmt.Sprintf("\n[HISTORY REPLAY PART %d/%d - DO NOT ANSWER YET. Reply with OK only.]\n", idx+1, totalParts)
+		}
+		chunk := []acpPromptBlock{{"type": "text", "text": chunkText}}
+		chunk = append(chunk, hc.attachments...)
+		chunks = append(chunks, chunk)
+	}
+
+	// Final chunk.
+	finalChunk := []acpPromptBlock{{"type": "text", "text": finalText.String()}}
+	finalChunk = append(finalChunk, finalAttachments...)
+	chunks = append(chunks, finalChunk)
+
+	// Track all media refs acquired while formatting messages so releaseMedia() never leaks any.
+	for _, fm := range formatted {
+		p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(fm.attachments)...)
+	}
+
+	return chunks, nil
+}
+
+// splitHistoricalMessage splits a single formatted message into UTF-8-safe chunks fitting within
+// maxBytes, preserving the message header ("--- message N role=... ---") on each chunk when space allows.
+func splitHistoricalMessage(msgText string, maxBytes int) []string {
+	if maxBytes <= 0 || len(msgText) <= maxBytes {
+		return []string{msgText}
+	}
+
+	headerEnd := strings.Index(msgText, " ---\n")
+	if headerEnd == -1 {
+		headerEnd = 0
+	} else {
+		headerEnd += len(" ---\n")
+	}
+
+	if headerEnd > 0 && headerEnd <= maxBytes/2 && maxBytes-headerEnd >= utf8.UTFMax {
+		header := msgText[:headerEnd]
+		body := msgText[headerEnd:]
+		bodyParts := splitUTF8(body, maxBytes-headerEnd)
+		if len(bodyParts) > 0 {
+			parts := make([]string, 0, len(bodyParts))
+			for _, bp := range bodyParts {
+				parts = append(parts, header+bp)
+			}
+			return parts
+		}
+	}
+
+	return splitUTF8(msgText, maxBytes)
+}
+
+func splitUTF8(s string, maxBytes int) []string {
+	if s == "" {
+		return nil
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	var parts []string
+	for len(s) > 0 {
+		if len(s) <= maxBytes {
+			parts = append(parts, s)
+			break
+		}
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			_, size := utf8.DecodeRuneInString(s)
+			if size <= 0 {
+				size = 1
+			}
+			cut = size
+		}
+		parts = append(parts, s[:cut])
+		s = s[cut:]
+	}
+	return parts
 }
 
 // release runs when the turn has ended, so agy has already read any staged prompt file.
@@ -204,7 +588,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	last := lastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if _, err := plan.ensureFull(); err != nil {
+		if _, err := plan.ensureChunks(); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -230,7 +614,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		restoreConv(key, conv)
 		return nil, err
 	}
-	if _, err := plan.ensureFull(); err != nil {
+	if _, err := plan.ensureChunks(); err != nil {
 		return nil, err
 	}
 	return plan, nil
