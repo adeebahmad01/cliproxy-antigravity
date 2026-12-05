@@ -496,7 +496,7 @@ type accountsReport struct {
 	Accounts    []accountReport `json:"accounts"`
 }
 
-func listAccounts(cfg pluginConfig, authDir string, refresh bool) accountsReport {
+func listAccounts(cfg pluginConfig, authDir string, refresh, eager bool) accountsReport {
 	report := accountsReport{Tracking: cfg.LimitsTracking, Accounts: []accountReport{}}
 	report.AccountsDir, _ = accountsDirFor(cfg)
 	entries, _ := os.ReadDir(authDir)
@@ -538,15 +538,32 @@ func listAccounts(cfg pluginConfig, authDir string, refresh bool) accountsReport
 		return report
 	}
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
 	for i := range report.Accounts {
 		acc := &report.Accounts[i]
 		if acc.Error != "" || !acc.SignedIn || acc.Disabled {
 			continue
 		}
+		accCfg, cfgErr := withAccount(cfg, map[string]any{"home": acc.Home})
+		if cfgErr != nil {
+			acc.Error = cfgErr.Error()
+			continue
+		}
+		if !eager {
+			// Never spawn a probe while listing: reuse cached limits only.
+			if limits, fetchedAt := peekLimits(accCfg); limits != nil {
+				acc.Groups = limits.Groups
+				if !fetchedAt.IsZero() {
+					acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+				}
+			}
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			accCfg, _ := withAccount(cfg, map[string]any{"home": acc.Home})
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			if refresh {
 				markAccountLimitsStale(accCfg)
 			}
