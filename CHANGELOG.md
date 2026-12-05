@@ -15,6 +15,14 @@ All notable changes to this project will be documented here.
 - The cleanup of abandoned staged prompts no longer removes the file of a turn that is still running, which could happen to turns longer than one hour (`print_timeout` above `1h`) in both modes.
 - Model metadata now reports the effort levels advertised by each model’s agy variants (#54).
 
+### Fixed
+
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema.
+
+### Removed
+
+- The JSON tool-call parser (bare and fenced JSON payloads). Since the bridge builds the prompt, the model only sees the `<invoke>` format, including when earlier calls are replayed.
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed

@@ -211,9 +211,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	if err != nil {
 		return agyResult{}, 0, err
 	}
-	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := parseToolCalls(result.Response, declaredTools(req.Payload))
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
 	return result, plan.stagedBytes, nil
 }
@@ -282,9 +280,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	}
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
-	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
 	isToolCall = isToolCall && opts.HasTools
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
