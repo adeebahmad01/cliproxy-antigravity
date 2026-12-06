@@ -185,37 +185,37 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 	}
 }
 
-func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) ([]acpPromptBlock, []string, error) {
+func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+	prompt, err := buildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments)
 	if err != nil {
 		return nil, nil, err
 	}
-	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(prompt) > cfg.MaxPromptBytes {
+	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false); err != nil {
 		releaseMediaRefs(mediaPathsFromBlocks(attachments))
-		log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		return nil, nil, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+		return nil, nil, err
 	}
 	blocks := []acpPromptBlock{{"type": "text", "text": prompt}}
 	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), nil
 }
 
-func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {
+// executeNonStreamACP also returns the staged prompt size, which is zero for an inline prompt.
+func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, int, error) {
 	plan, err := planACP(req, opts, cfg)
 	if err != nil {
-		return agyResult{}, err
+		return agyResult{}, 0, err
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
-		return agyResult{}, err
+		return agyResult{}, 0, err
 	}
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
 	toolCalls = normalizeToolCalls(toolCalls, declared)
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
-	return result, nil
+	return result, plan.stagedBytes, nil
 }
 
 // streamHeldForLeadingBanner reports whether the un-emitted stream prefix is
@@ -238,7 +238,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		closePluginStream(streamID, err)
 		return
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()
@@ -306,7 +306,11 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCall = isToolCall && opts.HasTools
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		out.closeError(emptyResponseError())
+		if plan.stagedBytes > 0 {
+			out.closeError(emptyResponseErrorForStaged(plan.stagedBytes))
+		} else {
+			out.closeError(emptyResponseError())
+		}
 		return
 	}
 	if isToolCall {

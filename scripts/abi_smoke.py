@@ -46,6 +46,10 @@ if [ "$1" = "models" ]; then
   printf 'mock-model-xhigh\\tMock Model (XHigh)\\n'
   exit 0
 fi
+if [ "$#" -eq 2 ] && [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\\n' '{"status":"SUCCESS","response":"","command":{"name":"usage","data":{"groups":[{"name":"Mock Models","description":"Models within this group: Mock Model","buckets":[{"id":"mock-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+  exit 0
+fi
 format="text"
 slash=1
 conversation=""
