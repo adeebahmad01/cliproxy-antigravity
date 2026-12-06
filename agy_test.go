@@ -778,6 +778,8 @@ func TestAgyErrorBanner(t *testing.T) {
 		{"⚠ Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", true},
 		{"⚠ Individual quota reached is a dashboard metric you can monitor.", false},
 		{"⚠ Heads up: the build finished successfully, see the log for details.", false},
+		{"⚠ There is no capacity available in your Kubernetes cluster. Add a node.", false},
+		{"⚠ UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server", true},
 		{"OK (v1)", false},
 		{"Here is the result: ⚠ warning, check the logs", false},
 	}
@@ -805,6 +807,7 @@ func TestClassifyAgyErrorTOSViolationIsCredentialError(t *testing.T) {
 		stderr string
 	}{
 		{errors.New("This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."), ""},
+		{errors.New("This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."), ""},
 		{errors.New("agent failed"), `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"reason":"TOS_VIOLATION","short_error":"This service has been disabled in this account for violation of Terms of Service."}`},
 	}
 	for _, tc := range cases {

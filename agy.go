@@ -1224,6 +1224,23 @@ func agyTransientUnavailable(msg string) bool {
 		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
 }
 
+// agyCapacityBanner matches the upstream no-capacity banner by its leading
+// wording. agyTransientUnavailable stays deliberately broad for stderr
+// diagnostics, but an assistant answer that merely mentions capacity (say, a
+// Kubernetes cluster with no free nodes) must not be discarded as a 503.
+func agyCapacityBanner(body string) bool {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	if strings.HasPrefix(lower, "no capacity available for model ") {
+		return true
+	}
+	if strings.HasPrefix(lower, "our servers are experiencing high traffic") &&
+		strings.Contains(lower, "try again") {
+		return true
+	}
+	return strings.HasPrefix(lower, "unavailable (code 503)") &&
+		strings.Contains(lower, "no capacity available")
+}
+
 // agyQuotaReset extracts the reset delay from a quota banner. It understands
 // the relative form ("Resets in 98h43m51s.") and the absolute form agy uses
 // for the weekly model limit ("resets at 2026-12-08T14:15:22Z (in 93h25m0s)").
@@ -1298,6 +1315,8 @@ func agyTOSViolation(msg string) bool {
 	return isAgyTOSReason(msg) ||
 		strings.Contains(lower, "tos_violation") ||
 		strings.Contains(lower, "violation of terms of service") ||
+		strings.Contains(lower, "violation of the terms of service") ||
+		strings.Contains(lower, "violating the terms of service") ||
 		strings.Contains(lower, "terms of service violation")
 }
 
@@ -1365,7 +1384,7 @@ func agyErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(lower, "individual quota reached") &&
 		(strings.Contains(lower, "upgrade your subscription") || strings.Contains(lower, "resets in"))) ||
 		(strings.Contains(lower, "weekly limit") && strings.Contains(lower, "exhausted"))
-	return agyTransientUnavailable(body) || quotaBanner || agyAccountNotEligible(body) ||
+	return agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
 		strings.HasPrefix(lower, "this service has been disabled in this account") ||
 		strings.HasPrefix(lower, "you do not have a valid license of this product")
 }

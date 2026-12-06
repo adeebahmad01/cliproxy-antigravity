@@ -826,6 +826,41 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 	if res.Response != answer || res.Usage.TotalTokens != 15 || res.ConversationID != "conv-1" || res.Status != "SUCCESS" {
 		t.Fatalf("unexpected result: %#v", res)
 	}
+
+	kubernetesAnswer := "⚠ There is no capacity available in your Kubernetes cluster. Add a node."
+	res, err = acpTurnResult("conv-2", kubernetesAnswer, usage)
+	if err != nil {
+		t.Fatalf("ordinary answer mentioning capacity should succeed, got %v", err)
+	}
+	if res.Response != kubernetesAnswer {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+}
+
+// The accepted TOS wording "for violating the Terms of Service" must classify
+// as a credential error and honor AutoDisableTOS.
+func TestACPTurnResultTOSWordingHonorsAutoDisable(t *testing.T) {
+	banner := "⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	orig := currentConfig()
+	defer setConfig(orig)
+	for _, autoDisable := range []bool{true, false} {
+		cfg := orig
+		cfg.AutoDisableTOS = autoDisable
+		setConfig(cfg)
+		_, err := acpTurnResult("conv-1", banner, usage)
+		if err == nil {
+			t.Fatalf("auto-disable=%v: expected TOS banner to fail", autoDisable)
+		}
+		pe := asPluginError(err)
+		wantCode := "agy_permission_denied"
+		if autoDisable {
+			wantCode = tosViolationCode
+		}
+		if pe.Code != wantCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("auto-disable=%v: got %s/%d retryable=%v, want %s/403 non-retryable", autoDisable, pe.Code, pe.HTTPStatus, pe.Retryable, wantCode)
+		}
+	}
 }
 
 func TestStreamHeldForLeadingBanner(t *testing.T) {
@@ -838,8 +873,11 @@ func TestStreamHeldForLeadingBanner(t *testing.T) {
 		{" ", 0, true},
 		{"\n\t ", 0, true},
 		{" hello", 0, false},
+		{"\u00a0", 0, true},
+		{"\u2003 hello", 0, false},
 		{"⚠ No capacity available", 0, true},
 		{" \n⚠ No capacity available", 0, true},
+		{"\u00a0⚠ No capacity available", 0, true},
 		{"hello", 5, false},
 		{"⚠ later", 5, false},
 	}
