@@ -524,6 +524,25 @@ func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
 	return models, nativeByID, discoveryComplete
 }
 
+// setEffortLevels lists on each base model the efforts agy offers as <base>-<effort> variants.
+// Every model gets a non-nil level list, or CLIProxyAPI fills in GPT's levels.
+func setEffortLevels(models []modelInfo) {
+	variants := map[string]bool{}
+	for _, m := range models {
+		if base, effort, _ := splitEffortSuffix(m.ID); effort != "" {
+			variants[base+"-"+effort] = true
+		}
+	}
+	for i := range models {
+		models[i].Thinking.Levels = []string{}
+		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+			if variants[models[i].ID+"-"+effort] {
+				models[i].Thinking.Levels = append(models[i].Thinking.Levels, effort)
+			}
+		}
+	}
+}
+
 // mergeDiscoveredNativeMap records direct and base-slug mappings deterministically.
 func mergeDiscoveredNativeMap(nativeByID, mapping map[string]string) {
 	// Pass 1: record direct mappings. Pass 2: normalize derived base slugs so
@@ -570,6 +589,7 @@ func cloneModels(in []modelInfo) []modelInfo {
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
 	}
+	setEffortLevels(out)
 	return out
 }
 
@@ -1598,7 +1618,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
 			return executorResponse{}, err
 		}
-		result, err := executeNonStreamACP(req, cfg, opts)
+		result, stagedBytes, err := executeNonStreamACP(req, cfg, opts)
 		if err != nil {
 			return executorResponse{}, err
 		}
@@ -1606,18 +1626,23 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		result.ConversationID = ""
 		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
 		if err != nil {
+			var pe *pluginError
+			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+				return executorResponse{}, emptyResponseErrorForStaged(stagedBytes)
+			}
 			return executorResponse{}, err
 		}
 		headers := http.Header{"Content-Type": []string{"application/json"}}
 		mergeHeaders(headers, limitHeaders(cfg, opts.NativeModel))
-		return executorResponse{
-			Payload: payload,
-			Headers: headers,
-			Metadata: map[string]any{
-				"agy_status": result.Status,
-				"agy_mode":   modeACP,
-			},
-		}, nil
+		metadata := map[string]any{
+			"agy_status": result.Status,
+			"agy_mode":   modeACP,
+		}
+		if stagedBytes > 0 {
+			headers.Set(promptStagedHeader, fmt.Sprintf("%d", stagedBytes))
+			metadata["agy_prompt_staged_bytes"] = stagedBytes
+		}
+		return executorResponse{Payload: payload, Headers: headers, Metadata: metadata}, nil
 	}
 
 	run, err := prepareAgyExecution(req)
