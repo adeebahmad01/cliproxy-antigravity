@@ -3,16 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 )
-
-type hostAuthSaveRequest struct {
-	Name string          `json:"name"`
-	JSON json.RawMessage `json:"json"`
-}
 
 // disableAgyAuthForHome marks every enabled agy auth file that points at home
 // as disabled. It is used when an account reports a terminal license/TOS
@@ -78,19 +72,6 @@ func disableAuthFile(path string, raw []byte) error {
 	}
 	encoded = append(encoded, '\n')
 
-	// Save through the host when possible: it updates the credential manager at
-	// the same time, so a later host-side persist cannot restore the stale
-	// enabled flag. Fall back to a direct atomic write on older hosts.
-	payload := hostAuthSaveRequest{Name: filepath.Base(path), JSON: encoded}
-	if _, err := callHost("host.auth.save", payload); err == nil {
-		return nil
-	} else {
-		log.Printf("cliproxy-antigravity: host auth save failed for %s (%v); writing file directly", filepath.Base(path), err)
-	}
-	return writeAuthFileAtomically(path, encoded)
-}
-
-func writeAuthFileAtomically(path string, encoded []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-")
 	if err != nil {
