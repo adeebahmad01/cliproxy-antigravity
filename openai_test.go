@@ -293,6 +293,105 @@ func TestExtractToolCallsUnfencedWithTrailingProse(t *testing.T) {
 	}
 }
 
+func TestExtractToolCallsWithUnescapedQuotes(t *testing.T) {
+	response := "```tool_calls\n[\n  {\n    \"name\": \"terminal\",\n    \"arguments\": {\n      \"command\": \"ssh host 'for t in a; do if nc -z \"$h\" \"$p\" 2>/dev/null; then echo \"OK $t\"; else echo \"FAIL $t\"; fi; done'\",\n      \"timeout\": 25\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call with unescaped quotes, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	if !strings.Contains(cmd, `"$h" "$p"`) || !strings.Contains(cmd, `"OK $t"`) {
+		t.Fatalf("unexpected command: %q", cmd)
+	}
+}
+
+func TestExtractToolCallsWithInvalidEscapes(t *testing.T) {
+	response := "```tool_calls\n[\n  {\n    \"name\": \"terminal\",\n    \"arguments\": {\n      \"command\": \"python3 -c 's = \\\"awk \\x27/oif tun1/\\x27\\\"'\"\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call with invalid escapes, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	if !strings.Contains(cmd, `\x27/oif tun1/\x27`) {
+		t.Fatalf("unexpected command: %q", cmd)
+	}
+}
+
+func TestExtractToolCallsWithUnicodeApostrophe(t *testing.T) {
+	// Outer shell quotes use \u0027; inner \x27 must be preserved.
+	response := "```tool_calls\n[\n  {\n    \"name\": \"bash\",\n    \"arguments\": {\n      \"command\": \"python3 -c \\u0027s = \\\"awk \\x27/oif tun1/\\x27\\\"\\u0027\"\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call with unicode apostrophe, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	// The \u0027 should remain as literal apostrophes in the decoded command,
+	// and the inner \x27 should be preserved.
+	want := `python3 -c 's = "awk \x27/oif tun1/\x27"'`
+	if cmd != want {
+		t.Fatalf("command = %q, want %q", cmd, want)
+	}
+}
+
+func TestExtractToolCallsUnescapedQuoteFollowedByCommaQuote(t *testing.T) {
+	// An unescaped quote followed by , " inside a command string must not
+	// be misread as closing the JSON string and splitting the command.
+	response := "```tool_calls\n[\n  {\n    \"name\": \"bash\",\n    \"arguments\": {\n      \"command\": \"echo \\\"hello\\\", \\\"world\\\"\"\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call, got ok=%v len=%d", ok, len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	cmd, _ := args["command"].(string)
+	// The command should be preserved as a single string, not split.
+	want := `echo "hello", "world"`
+	if cmd != want {
+		t.Fatalf("command = %q, want %q", cmd, want)
+	}
+}
+
+func TestExtractToolCallsWithTrailingCommas(t *testing.T) {
+	response := "```tool_calls\n[\n  {\n    \"name\": \"patch\",\n    \"arguments\": {\n      \"path\": \"/root/.hermes/plugins/msg-rag/__init__.py\",\n      \"new_string\": \"keep \\\", }\\\" and \\\", ]\\\" and \\\"sms\\\"],\",\n      \"tags\": [\"a\", \"b\",],\n    },\n  },\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one recovered tool call with trailing commas, got ok=%v len=%d", ok, len(calls))
+	}
+	if calls[0].Function.Name != "patch" {
+		t.Fatalf("call name = %q, want patch", calls[0].Function.Name)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments are not valid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	wantNewString := `keep ", }" and ", ]" and "sms"],`
+	if got, _ := args["new_string"].(string); got != wantNewString {
+		t.Fatalf("new_string = %q, want %q", got, wantNewString)
+	}
+	tags, _ := args["tags"].([]any)
+	if len(tags) != 2 || tags[0] != "a" || tags[1] != "b" {
+		t.Fatalf("tags = %#v, want [a b]", args["tags"])
+	}
+
+	if got := stripTrailingJSONCommas(`{"text": "a, } b, ] c", "arr": [1, 2, ], }`); got != `{"text": "a, } b, ] c", "arr": [1, 2 ] }` {
+		t.Fatalf("stripTrailingJSONCommas = %q", got)
+	}
+}
+
 func TestNormalizeArgumentsKeepsPlainObject(t *testing.T) {
 	if got := normalizeArguments(json.RawMessage(`{"command":"ls"}`)); got != `{"command":"ls"}` {
 		t.Fatalf("got %q", got)
@@ -455,6 +554,116 @@ func TestLeadingJSONExampleThenRealToolCallsFence(t *testing.T) {
 	calls, ok := extractToolCalls(response, false)
 	if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
 		t.Fatalf("genuine fence after a leading example block was lost: ok=%v calls=%v", ok, calls)
+	}
+}
+
+func TestExtractToolCallsHexEscapeFallback(t *testing.T) {
+	response := "```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"python3 -c \\x27print(1)\\x27\"}}]\n```"
+	calls, ok := extractToolCalls(response, false)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+		t.Fatalf("expected hex-escaped tool_calls block to parse, got ok=%v calls=%v", ok, calls)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments invalid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	if args["command"] != "python3 -c 'print(1)'" {
+		t.Fatalf("command = %q, want %q", args["command"], "python3 -c 'print(1)'")
+	}
+
+	// Valid JSON with escaped backslash (\\x27) must remain literal \x27.
+	literalResponse := "```tool_calls\n[{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\\\x27\"}}]\n```"
+	calls, ok = extractToolCalls(literalResponse, false)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected literal \\\\x27 tool_calls block to parse, got ok=%v", ok)
+	}
+	args = nil
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("literal arguments invalid JSON: %v", err)
+	}
+	if args["command"] != `echo \x27` {
+		t.Fatalf("literal command = %q, want %q", args["command"], `echo \x27`)
+	}
+
+	// Mixed invalid \x27 and escaped \\x27 in the same payload.
+	mixedResponse := "```tool_calls\n{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \\x27hi\\x27 \\\\x27\"}}\n```"
+	calls, ok = extractToolCalls(mixedResponse, false)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected mixed tool_calls block to parse, got ok=%v", ok)
+	}
+	args = nil
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("mixed arguments invalid JSON: %v", err)
+	}
+	if args["command"] != `echo 'hi' \x27` {
+		t.Fatalf("mixed command = %q, want %q", args["command"], `echo 'hi' \x27`)
+	}
+
+	// Invalid \' escape (from bash single-quote escaping) and preserved \\' in the same payload.
+	singleQuoteResponse := "```tool_calls\n" +
+		`[{"name":"bash","arguments":{"command":"grep -oE '/subs/[^\"'\'']*tr[^\"'\'']*\\.srt'"}}]` +
+		"\n```"
+	calls, ok = extractToolCalls(singleQuoteResponse, false)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+		t.Fatalf("expected \\'-escaped tool_calls block to parse, got ok=%v calls=%v", ok, calls)
+	}
+	args = nil
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("single-quote arguments invalid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	wantCmd := `grep -oE '/subs/[^"''']*tr[^"''']*\.srt'`
+	if args["command"] != wantCmd {
+		t.Fatalf("single-quote command = %q, want %q", args["command"], wantCmd)
+	}
+
+	mixedQuoteResponse := "```tool_calls\n" +
+		`{"name":"bash","arguments":{"command":"echo \'hi\' \\'"}}` +
+		"\n```"
+	calls, ok = extractToolCalls(mixedQuoteResponse, false)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected mixed \\' and \\\\' tool_calls block to parse, got ok=%v", ok)
+	}
+	args = nil
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("mixed quote arguments invalid JSON: %v", err)
+	}
+	if args["command"] != `echo 'hi' \'` {
+		t.Fatalf("mixed quote command = %q, want %q", args["command"], `echo 'hi' \'`)
+	}
+
+	// Invalid regex/shell escapes such as \. and \d+ alongside valid \" and \u0020.
+	regexResponse := "```tool_calls\n" +
+		`[{"name":"bash","arguments":{"command":"grep -oE '/subs/\d+/[^\"]+\.html'\u0020| head"}}]` +
+		"\n```"
+	calls, ok = extractToolCalls(regexResponse, false)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+		t.Fatalf("expected regex-escaped tool_calls block to parse, got ok=%v calls=%v", ok, calls)
+	}
+	args = nil
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("regex arguments invalid JSON: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	wantRegexCmd := `grep -oE '/subs/\d+/[^"]+\.html' | head`
+	if args["command"] != wantRegexCmd {
+		t.Fatalf("regex command = %q, want %q", args["command"], wantRegexCmd)
+	}
+}
+
+func TestExtractToolCallsRepairsUnescapedQuotes(t *testing.T) {
+	response := "```tool_calls\n[\n  {\n    \"name\": \"terminal\",\n    \"arguments\": {\n      \"command\": \"adb shell 'nc -z \"$h\" \"$p\"'\",\n      \"timeout\": 25\n    }\n  }\n]\n```"
+	calls, ok := extractToolCalls(response, true)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected repaired tool call, got ok=%v len=%d", ok, len(calls))
+	}
+	if calls[0].Function.Name != "terminal" {
+		t.Fatalf("name = %q, want terminal", calls[0].Function.Name)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments invalid: %v (%s)", err, calls[0].Function.Arguments)
+	}
+	if args["command"] != `adb shell 'nc -z "$h" "$p"'` {
+		t.Fatalf("command = %q", args["command"])
 	}
 }
 

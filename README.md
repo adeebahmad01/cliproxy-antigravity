@@ -303,6 +303,9 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
 | `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home, reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache, and supports `input_audio`, `video_url`, and `file` attachments). Requests carrying a `conversation_id` stay on `print` mode. |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
+| `acp_session_idle_ttl` | `30m` | How long an ACP session that declared tools (an agent loop) may sit unused before it is closed; longer values avoid replaying the transcript after a pause. Accepts `10s`–`168h`. |
+| `acp_oneshot_session_ttl` | `30m` | Same as `acp_session_idle_ttl`, for turns that declared no tools (usually one-off prompts that will not be continued). Keep it short to free sessions sooner. Accepts `10s`–`168h`. |
+| `acp_session_cache_size` | `256` | Maximum number of cached ACP sessions; the oldest idle session is evicted first. Accepts `16`–`10000`. |
 | `accounts_dir` | empty | Directory holding one agy home per account. Accounts added from the panel go here (`~/.agy-accounts` when empty). See [Multiple accounts](#multiple-accounts). |
 
 ### Usage limits

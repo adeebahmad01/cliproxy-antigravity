@@ -3,6 +3,16 @@
 All notable changes to this project will be documented here.
 
 ## [Unreleased]
+
+### Added
+
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl`, and `acp_session_cache_size` make the ACP session lifetime and cache size configurable (defaults stay at 30m/30m/256), so long agent loops can survive a pause and one-off prompts can be evicted sooner (ported from #47).
+
+### Fixed
+
+- Tool-call arguments that are almost JSON but contain invalid escapes (for example `\s` in a shell command), trailing commas, unescaped quotes, or raw newlines are repaired as a fallback instead of being dropped and surfaced as plain text, so the command actually runs (ported from #64).
+- A turn that ends with an empty reply now keeps its ACP session for the client's retry, which continues with only the new turn instead of replaying the whole transcript (ported from #46).
+
 ## [0.8.0] - 2026-12-05
 
 ### Changed
