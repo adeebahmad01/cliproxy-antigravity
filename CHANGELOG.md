@@ -3,6 +3,11 @@
 All notable changes to this project will be documented here.
 
 ## [Unreleased]
+
+### Added
+
+- Gemini requests that declare Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`) let the model use agy's built-in `search_web` tool. CLIProxyAPI drops these tools when it translates the request to chat-completions, so the plugin reads them from the original request; other requests keep the no-network policy.
+
 ## [0.8.0] - 2026-12-05
 
 ### Changed

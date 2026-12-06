@@ -612,7 +612,7 @@ func mustErrorEnvelope(pe *pluginError) []byte {
 // without staged handoff wrapping or native-resume history trimming.
 func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := decodeChatRequest(req.Payload); err == nil {
+		if chatReq, err := decodeExecutorChatRequest(req); err == nil {
 			if full, err := buildChatPrompt(chatReq, "", run.cfg.Workdir); err == nil {
 				return full
 			}
@@ -624,7 +624,7 @@ func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req)
 	if err != nil {
 		return run.prompt
 	}

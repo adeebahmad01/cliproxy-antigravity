@@ -30,6 +30,7 @@ type chatCompletionRequest struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	conversationFields
 	ReplaySummary string `json:"agy_replay_summary,omitempty"`
+	WebSearch     bool   `json:"-"`
 }
 
 type chatMessage struct {
@@ -90,13 +91,23 @@ func addHandoffContext(req *chatCompletionRequest) error {
 const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
+
+	bridgeSearchPolicy       = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not read files, run commands, or inspect the environment. " + webSearchAllowance + "Answer from the conversation text and those search results, and never leave the reply empty.\n\n"
+	bridgeSearchPolicyStaged = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. " + webSearchAllowance + "Never leave the reply empty.\n\n"
+	webSearchAllowance       = "Web search is enabled: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on. "
+	webSearchTurnNote        = "Web search is enabled for this turn: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on.\n\n"
 )
 
 // bridgePreamble opens a prompt that starts a fresh agy session.
-func bridgePreamble(staged bool) string {
+func bridgePreamble(staged, webSearch bool) string {
 	policy := bridgeReadPolicy
-	if staged {
+	switch {
+	case staged && webSearch:
+		policy = bridgeSearchPolicyStaged
+	case staged:
 		policy = bridgeReadPolicyStaged
+	case webSearch:
+		policy = bridgeSearchPolicy
 	}
 	return "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
 		"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
@@ -105,8 +116,10 @@ func bridgePreamble(staged bool) string {
 
 // withStagedPreamble lets a prompt that was built once (building fetches ACP attachments) be staged.
 func withStagedPreamble(prompt string) string {
-	if rest, ok := strings.CutPrefix(prompt, bridgePreamble(false)); ok {
-		return bridgePreamble(true) + rest
+	for _, webSearch := range []bool{false, true} {
+		if rest, ok := strings.CutPrefix(prompt, bridgePreamble(false, webSearch)); ok {
+			return bridgePreamble(true, webSearch) + rest
+		}
 	}
 	return prompt
 }
@@ -141,7 +154,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	}
 
 	// For a single user message in a resumed conversation without tools, pass the content directly.
-	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
+	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
 		content, err := messageContent(messages[0].Content, workdir, attachments)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
@@ -151,7 +164,9 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	var b strings.Builder
 	if convID == "" {
-		b.WriteString(bridgePreamble(staged))
+		b.WriteString(bridgePreamble(staged, req.WebSearch))
+	} else if req.WebSearch {
+		b.WriteString(webSearchTurnNote)
 	}
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
