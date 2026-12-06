@@ -1348,6 +1348,9 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 	if err != nil {
 		return agyExecution{}, err
 	}
+	if chatReq.WebSearch && geminiOutput(req) {
+		ensureSearchHook(cfg.Workdir)
+	}
 	if handoff {
 		if err := addHandoffContext(&chatReq); err != nil {
 			return agyExecution{}, err
@@ -1399,9 +1402,10 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if err != nil {
 			return executorResponse{}, err
 		}
+		sessionID := result.ConversationID
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+		payload, err := makeExecutorCompletion(req, result, sessionID)
 		if err != nil {
 			var pe *pluginError
 			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1443,7 +1447,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
 
-	payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+	payload, err := makeExecutorCompletion(req, result, run.session.NativeID)
 	if err != nil {
 		var pe *pluginError
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1634,6 +1638,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 
+	out.setGroundingConversation(terminal.ConversationID)
 	fullResponse := terminal.Response
 	if fullResponse == "" {
 		fullResponse = streamedText.String()

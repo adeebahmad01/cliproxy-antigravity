@@ -1019,10 +1019,16 @@ type chatStream struct {
 	keepaliveErr   error
 	keepaliveOnce  sync.Once
 	keepaliveWG    sync.WaitGroup
+
+	req                   rpcExecutorRequest
+	gemini                bool
+	pendingToolCalls      []openAIToolCall
+	groundingConversation string
 }
 
 func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
 	path, _ := req.Metadata["request_path"].(string)
+	gemini := geminiOutput(req)
 	return &chatStream{
 		streamID:       req.StreamID,
 		completionID:   newCompletionID(),
@@ -1031,10 +1037,20 @@ func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
 		conversationID: conversationID,
 		// The OpenAI HTTP handlers frame plain JSON chunks and send [DONE].
 		// Other entrypoints may translate these chunks as SSE, so keep that framing.
-		rawChunks:   path == "/v1/chat/completions" || path == "/v1/completions",
+		// Gemini output goes out as bare JSON objects: the host frames them for the client.
+		rawChunks:   gemini || path == "/v1/chat/completions" || path == "/v1/completions",
 		emitChunk:   chatStreamEmitChunk,
 		closeStream: chatStreamClose,
+		req:         req,
+		gemini:      gemini,
 	}
+}
+
+// setGroundingConversation names the agy conversation whose search results the finish chunk reports.
+func (s *chatStream) setGroundingConversation(conversationID string) {
+	s.mu.Lock()
+	s.groundingConversation = conversationID
+	s.mu.Unlock()
 }
 
 func (s *chatStream) setConversationID(conversationID string) {
@@ -1050,6 +1066,13 @@ func (s *chatStream) hasSent() bool {
 }
 
 func (s *chatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any) error {
+	if s.gemini {
+		chunk, ok := s.geminiStreamChunk(delta, finishReason, usage)
+		if !ok {
+			return nil
+		}
+		return s.emitChunk(s.streamID, chunk)
+	}
 	chunk := makeChatChunk(s.completionID, s.created, s.model, delta, finishReason, usage, s.conversationID)
 	if !s.rawChunks {
 		chunk = append(append([]byte("data: "), chunk...), '\n', '\n')

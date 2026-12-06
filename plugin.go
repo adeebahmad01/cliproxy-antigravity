@@ -587,7 +587,7 @@ func pluginRegistration() registration {
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
 			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions"},
+			ExecutorOutputFormats:     []string{"chat-completions", "gemini"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,

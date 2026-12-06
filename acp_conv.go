@@ -196,6 +196,9 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if err != nil {
 		return nil, err
 	}
+	if chatReq.WebSearch && geminiOutput(req) {
+		ensureSearchHook(cfg.Workdir)
+	}
 	plan := &acpPlan{
 		scope:    convScope(cfg, opts, chatReq.WebSearch),
 		tools:    chatReq.Tools,
