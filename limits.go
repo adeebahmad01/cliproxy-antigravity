@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Antigravity reports per-account usage limits through the `/usage` slash command:
+// Antigravity reports per-account usage limits through the `agy usage` command:
 // models are grouped, and every group has a weekly and a five-hour bucket.
 
 type agyLimitBucket struct {
@@ -132,33 +132,58 @@ func fetchAgyLimits(cfg pluginConfig) (agyLimits, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	// Slash commands are deliberately enabled here: the prompt is our fixed "/usage", never client text.
-	binPath := resolveBinaryPath(cfg.BinaryPath)
-	cmd := exec.CommandContext(ctx, binPath, "--output-format", "json", "--print-timeout", "30s")
+	limits, err, unsupported := runAgyUsage(ctx, cfg, false)
+	if !unsupported {
+		return limits, err
+	}
+	// Older agy builds only expose the read-only quota command via print mode.
+	limits, err, _ = runAgyUsage(ctx, cfg, true)
+	return limits, err
+}
+
+func runAgyUsage(ctx context.Context, cfg pluginConfig, legacy bool) (agyLimits, error, bool) {
+	args := []string{"usage", "--json"}
+	if legacy {
+		args = []string{"--output-format", "json", "--print-timeout", "30s"}
+	}
+	cmd := exec.CommandContext(ctx, resolveBinaryPath(cfg.BinaryPath), args...)
 	if cfg.Workdir != "" {
 		cmd.Dir = cfg.Workdir
 	}
 	applyAccountEnv(cmd, cfg)
 	configureSysProcAttr(cmd)
-	cmd.Stdin = strings.NewReader("/usage\n")
+	if legacy {
+		cmd.Stdin = strings.NewReader("/usage\n")
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return agyLimits{}, classifyAgyError(err, stderr.String())
+		return agyLimits{}, classifyAgyError(err, stderr.String()), false
 	}
 	activeProcesses.add(cmd)
 	errWait := cmd.Wait()
 	activeProcesses.remove(cmd)
-
-	limits, err := parseAgyUsageOutput(stdout.Bytes())
-	if err != nil {
-		if errWait != nil {
-			return agyLimits{}, classifyAgyError(errWait, stderr.String())
-		}
-		return agyLimits{}, err
+	if ctx.Err() != nil {
+		return agyLimits{}, fmt.Errorf("agy usage: %w", ctx.Err()), false
 	}
-	return limits, nil
+	if errWait != nil {
+		return agyLimits{}, classifyAgyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
+	}
+	limits, err := parseAgyUsageOutput(stdout.Bytes())
+	return limits, err, false
+}
+
+func unsupportedAgyUsage(stderr string) bool {
+	for _, line := range strings.Split(strings.ToLower(stderr), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "error:"))
+		for _, prefix := range []string{"unexpected argument ", "unknown command ", "unrecognized subcommand "} {
+			if argument, ok := strings.CutPrefix(line, prefix); ok && strings.Trim(argument, " \t.\"'`") == "usage" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type limitsCache struct {
