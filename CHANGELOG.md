@@ -3,6 +3,11 @@
 All notable changes to this project will be documented here.
 
 ## [Unreleased]
+
+### Changed
+
+- A staged prompt is now read in one round: the handoff lists every `read_file` range the file needs and asks `agy` to issue them in parallel, in both modes and for staged ACP follow-ups. Before, `agy` read a chunk, looked at it, then read the rest, which took 2–3 model round trips.
+
 ## [0.8.0] - 2026-12-05
 
 ### Changed
