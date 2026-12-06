@@ -20,8 +20,6 @@ import (
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
 const (
-	acpConvIdleTTL   = 30 * time.Minute
-	acpConvMax       = 256
 	acpMaxChunkBytes = 100000 // 100 KB per chunk for full-history replay
 )
 
@@ -32,6 +30,21 @@ type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	idleTTL   time.Duration
+}
+
+func (c *acpConv) ttl() time.Duration {
+	if c.idleTTL > 0 {
+		return c.idleTTL
+	}
+	return defaultACPSessionIdleTTL
+}
+
+func acpSessionCacheSize() int {
+	if n := currentConfig().ACPSessionCacheSize; n > 0 {
+		return n
+	}
+	return defaultACPSessionCacheSize
 }
 
 var acpConvs = struct {
@@ -53,6 +66,7 @@ func takeConv(key string) *acpConv {
 
 func putConv(key string, c *acpConv) {
 	c.lastUsed = time.Now()
+	limit := acpSessionCacheSize()
 	var evict []*acpConv
 	acpConvs.Lock()
 	if old := acpConvs.m[key]; old != nil && old != c {
@@ -60,12 +74,12 @@ func putConv(key string, c *acpConv) {
 	}
 	acpConvs.m[key] = c
 	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !v.client.alive()) {
+		if v != c && (time.Since(v.lastUsed) > v.ttl() || !v.client.alive()) {
 			evict = append(evict, v)
 			delete(acpConvs.m, k)
 		}
 	}
-	for len(acpConvs.m) > acpConvMax {
+	for len(acpConvs.m) > limit {
 		oldestKey := ""
 		var oldest *acpConv
 		for k, v := range acpConvs.m {
@@ -117,6 +131,7 @@ type acpPlan struct {
 	hasChunks bool
 	follow    []acpPromptBlock
 	reuse     *acpConv
+	lookupKey string
 	scope     string
 	tools     []json.RawMessage
 	messages  []chatMessage
@@ -594,6 +609,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		return plan, nil
 	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
+	plan.lookupKey = key
 	conv := takeConv(key)
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
@@ -625,7 +641,17 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	if conv == nil {
 		return
 	}
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
+		if p.lookupKey != "" {
+			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": p.lookupKey[:12], "n": len(p.messages)})
+			restoreConv(p.lookupKey, conv)
+			return
+		}
 		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestParsePluginConfig(t *testing.T) {
@@ -244,6 +245,44 @@ stream_keepalive_interval: 15s
 		"stream_keepalive_interval: 10s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
+	} {
+		if _, err := parsePluginConfig([]byte(bad)); err == nil {
+			t.Fatalf("expected error for config %q", bad)
+		}
+	}
+}
+
+func TestParseACPSessionSettings(t *testing.T) {
+	def := defaultConfig()
+	if def.ACPSessionIdleTTL != 30*time.Minute || def.ACPOneShotSessionTTL != 30*time.Minute || def.ACPSessionCacheSize != 256 {
+		t.Fatalf("unexpected ACP session defaults: idle=%v oneshot=%v cache=%d", def.ACPSessionIdleTTL, def.ACPOneShotSessionTTL, def.ACPSessionCacheSize)
+	}
+
+	cfg, err := parsePluginConfig([]byte(`
+acp_session_idle_ttl: 12h
+acp_oneshot_session_ttl: 2m
+acp_session_cache_size: 512
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPSessionIdleTTL != 12*time.Hour {
+		t.Fatalf("ACPSessionIdleTTL = %v, want 12h", cfg.ACPSessionIdleTTL)
+	}
+	if cfg.ACPOneShotSessionTTL != 2*time.Minute {
+		t.Fatalf("ACPOneShotSessionTTL = %v, want 2m", cfg.ACPOneShotSessionTTL)
+	}
+	if cfg.ACPSessionCacheSize != 512 {
+		t.Fatalf("ACPSessionCacheSize = %d, want 512", cfg.ACPSessionCacheSize)
+	}
+
+	for _, bad := range []string{
+		"acp_session_idle_ttl: 1s\n",
+		"acp_session_idle_ttl: soon\n",
+		"acp_oneshot_session_ttl: 1s\n",
+		"acp_oneshot_session_ttl: soon\n",
+		"acp_session_cache_size: 3\n",
+		"acp_session_cache_size: soon\n",
 	} {
 		if _, err := parsePluginConfig([]byte(bad)); err == nil {
 			t.Fatalf("expected error for config %q", bad)

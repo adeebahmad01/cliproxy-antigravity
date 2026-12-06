@@ -5,8 +5,13 @@ All notable changes to this project will be documented here.
 ## [Unreleased]
 ## [0.8.1] - 2026-12-06
 
+### Added
+
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl`, and `acp_session_cache_size` make ACP session lifetime and cache size configurable (defaults remain `30m`/`30m`/`256`, inspired by #47/#65).
+
 ### Fixed
 
+- A turn that ends with an empty reply now retains its ACP session under `lookupKey` for the client's retry instead of closing and replaying the full transcript (inspired by #46/#65).
 - `mode: acp`: added `100 KB` chunked inline conversation-history replay for oversized/full-history ACP turns alongside staged handoffs, preserving full multi-turn context when `agy` drops tails or skips file reads.
 - `tool_calls` JSON parser (`openai.go`): added repair/sanitization for malformed JSON arguments emitted by models (invalid backslash escapes and trailing commas) so client tool calls parse reliably without failing validation.
 - Text-based error classification (`acp.go`, `agy.go`): detected `Verification Required` responses as non-retryable HTTP `403` and `Individual quota reached` responses as rate-limited HTTP `429` with parsed cooldown duration across both `acp` and `print` modes.

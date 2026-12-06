@@ -952,3 +952,90 @@ func TestDetectAgyTextErrorAndQuotaPrefixState(t *testing.T) {
 		t.Fatalf("quotaTextPrefixState(Merhaba) = %v, want toolPrefixNone", got)
 	}
 }
+
+func TestACPSessionTTLsFollowConfig(t *testing.T) {
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := defaultConfig()
+	cfg.Mode = modeACP
+	cfg.ACPSessionIdleTTL = 4 * time.Hour
+	cfg.ACPOneShotSessionTTL = 2 * time.Minute
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+
+	if got := acpSessionCacheSize(); got != 16 {
+		t.Fatalf("acpSessionCacheSize() = %d, want 16", got)
+	}
+
+	oneShotConv := &acpConv{
+		client:    &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}},
+		sessionID: "sess-oneshot",
+	}
+	oneShotPlan := &acpPlan{
+		cfg:      cfg,
+		messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+	}
+	oneShotPlan.retainConv(oneShotConv, "hello", nil, false)
+	if oneShotConv.ttl() != 2*time.Minute {
+		t.Fatalf("one-shot session ttl = %v, want 2m", oneShotConv.ttl())
+	}
+
+	toolConv := &acpConv{
+		client:    &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}},
+		sessionID: "sess-tools",
+	}
+	toolPlan := &acpPlan{
+		cfg:      cfg,
+		tools:    []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"ping"}}`)},
+		messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+	}
+	toolPlan.retainConv(toolConv, "hello", nil, false)
+	if toolConv.ttl() != 4*time.Hour {
+		t.Fatalf("tool session ttl = %v, want 4h", toolConv.ttl())
+	}
+}
+
+func TestACPEmptyReplyKeepsSessionForRetry(t *testing.T) {
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := defaultConfig()
+	cfg.Mode = modeACP
+	setConfig(cfg)
+
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	priorMsgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"earlier"`)},
+		{Role: "assistant", Content: json.RawMessage(`"answer"`)},
+	}
+	key := convKey(convScope(cfg, opts), nil, priorMsgs)
+	client := &acpClient{
+		dead: make(chan struct{}),
+		in:   nopWriteCloser{},
+		cmd:  &exec.Cmd{},
+	}
+	putConv(key, &acpConv{client: client, sessionID: "sess-retry"})
+
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"earlier"},{"role":"assistant","content":"answer"},{"role":"user","content":"next"}]}`),
+	}
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatalf("planACP failed: %v", err)
+	}
+	if plan.lookupKey != key {
+		t.Fatalf("plan.lookupKey = %q, want %q", plan.lookupKey, key)
+	}
+	if plan.reuse == nil || plan.reuse.sessionID != "sess-retry" {
+		t.Fatalf("expected reused session sess-retry, got %+v", plan.reuse)
+	}
+
+	plan.retainConv(plan.reuse, "   \n", nil, false)
+	if reused := takeConv(key); reused == nil || reused.sessionID != "sess-retry" {
+		t.Fatalf("expected session sess-retry to be kept for retry after empty reply, got %+v", reused)
+	}
+}
