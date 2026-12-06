@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+// authSave persists a credential document through the host. It is a variable
+// so tests can exercise the host-owned path without a live host.
+var authSave = callHost
 
 type hostAuthSaveRequest struct {
 	Name string          `json:"name"`
@@ -19,8 +23,10 @@ type hostAuthSaveRequest struct {
 // rejection: the auth file is the host's source of truth, so disabling it both
 // removes the account from rotation and lets the host retire its ACP worker.
 //
-// The file is rewritten atomically to avoid the host's watcher reading a
-// partially written credential. Native antigravity credentials are untouched.
+// The host owns the credential store. The plugin never writes the file itself:
+// it re-reads the document to make sure nobody changed it since the selection
+// pass, then hands the updated JSON to host.auth.save. Native antigravity
+// credentials are untouched.
 func disableAgyAuthForHome(authDir, home string) ([]string, error) {
 	if strings.TrimSpace(authDir) == "" {
 		return nil, fmt.Errorf("auth dir is not known yet")
@@ -78,36 +84,22 @@ func disableAuthFile(path string, raw []byte) error {
 	}
 	encoded = append(encoded, '\n')
 
-	// Save through the host when possible: it updates the credential manager at
-	// the same time, so a later host-side persist cannot restore the stale
-	// enabled flag. Fall back to a direct atomic write on older hosts.
-	payload := hostAuthSaveRequest{Name: filepath.Base(path), JSON: encoded}
-	if _, err := callHost("host.auth.save", payload); err == nil {
-		return nil
-	} else {
-		log.Printf("cliproxy-antigravity: host auth save failed for %s (%v); writing file directly", filepath.Base(path), err)
-	}
-	return writeAuthFileAtomically(path, encoded)
-}
-
-func writeAuthFileAtomically(path string, encoded []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-")
+	// Optimistic concurrency check: the raw document was read by the caller
+	// before it was parsed. If the host or an operator changed it since then,
+	// leave it alone and let the caller report the failure instead of
+	// clobbering the newer content.
+	current, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
+	if !bytes.Equal(current, raw) {
+		return fmt.Errorf("auth file changed while preparing the disable")
 	}
-	if _, err := tmp.Write(encoded); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+
+	// host.auth.save is the only writer: the host updates its credential
+	// manager and the file together. A plugin-side atomic rename cannot
+	// coordinate with concurrent host/operator changes.
+	payload := hostAuthSaveRequest{Name: filepath.Base(path), JSON: encoded}
+	_, err = authSave("host.auth.save", payload)
+	return err
 }

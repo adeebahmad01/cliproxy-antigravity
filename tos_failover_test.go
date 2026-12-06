@@ -31,6 +31,7 @@ func TestHandleTOSFailoverDisablesAuthAndReturnsRetryable(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatalf("write auth file: %v", err)
 	}
+	stubHostAuthSave(t, dir)
 
 	orig := pError(tosViolationCode, "You do not have a valid license of this product", http.StatusForbidden)
 	got := handleTOSFailover(home, orig)
