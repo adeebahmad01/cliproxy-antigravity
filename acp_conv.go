@@ -178,9 +178,9 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (st
 	p.stagedBytes = len(text)
 	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
 	if followUp {
-		return followUpHandoffPrompt(path, len(text), tools > 0), nil
+		return followUpHandoffPrompt(path, text, tools > 0), nil
 	}
-	return fileHandoffPromptFor(path, len(text), tools > 0), nil
+	return fileHandoffPromptFor(path, text, tools > 0), nil
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -308,10 +308,10 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 }
 
 // followUpHandoffPrompt is sent on a reused session, which already holds the tool contract and history.
-func followUpHandoffPrompt(path string, promptBytes int, hasTools bool) string {
+func followUpHandoffPrompt(path, staged string, hasTools bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: the next messages of this conversation (%d bytes) are stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	fmt.Fprintf(&b, "READ THIS FIRST: the next messages of this conversation (%d bytes) are stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged)
 	b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
 	if hasTools {
 		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the fenced tool_calls JSON block as instructed earlier.\n")
