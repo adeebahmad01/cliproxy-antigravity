@@ -163,10 +163,11 @@ func (t *tailBuffer) String() string {
 }
 
 type acpStart struct {
-	home   string
-	done   chan struct{}
-	client *acpClient
-	err    error
+	home    string
+	done    chan struct{}
+	client  *acpClient
+	err     error
+	waiters int // acquires blocked on done; each holds a reservation
 }
 
 var acpPool = struct {
@@ -266,16 +267,14 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 		return nil, pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 	}
 	if c := acpPool.clients[key]; c != nil && c.alive() {
-		c.lastUsed.Store(time.Now().UnixNano())
+		reserveACPClientLocked(c)
 		acpPool.Unlock()
 		return c, nil
 	}
 	if pending := acpPool.starting[key]; pending != nil {
+		pending.waiters++
 		acpPool.Unlock()
 		<-pending.done
-		if pending.client != nil {
-			pending.client.lastUsed.Store(time.Now().UnixNano())
-		}
 		return pending.client, pending.err
 	}
 	gen := acpPool.generation
@@ -300,8 +299,14 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 		}
 	}
 	if err == nil && stillValid {
-		client.lastUsed.Store(time.Now().UnixNano())
 		acpPool.clients[key] = client
+		// Reserve one slot for this caller and one for every acquire that
+		// joined while the worker was starting. This must happen under the
+		// pool lock: once it is unlocked an idle worker is evictable and the
+		// caller has no safe window to increment busy itself.
+		for i := 0; i <= pending.waiters; i++ {
+			reserveACPClientLocked(client)
+		}
 		evicted = evictIdleACPLocked(key, maxWorkers)
 	}
 	pending.client, pending.err = client, err
@@ -314,6 +319,29 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	}
 	close(pending.done)
 	return pending.client, pending.err
+}
+
+// reserveACPClientLocked marks c as in use. The caller must hold acpPool.
+func reserveACPClientLocked(c *acpClient) {
+	c.lastUsed.Store(time.Now().UnixNano())
+	c.busy.Add(1)
+}
+
+// reserveACPClient reserves the pooled resident backing a stored session.
+// Session reuse reads the client from the conversation record, so it must
+// revalidate residency under the pool lock before touching it: an LRU eviction
+// or a generation reload may already be shutting the worker down.
+func reserveACPClient(c *acpClient) bool {
+	if c == nil {
+		return false
+	}
+	acpPool.Lock()
+	defer acpPool.Unlock()
+	if acpPool.retired || acpPool.clients[c.key] != c || !c.alive() {
+		return false
+	}
+	reserveACPClientLocked(c)
+	return true
 }
 
 // evictIdleACPLocked removes idle residents beyond max workers, oldest first.
@@ -449,6 +477,7 @@ func livePooledACP(cfg pluginConfig) *acpClient {
 		return nil
 	}
 	if c := acpPool.clients[acpPoolKey(cfg)]; c != nil && c.alive() {
+		reserveACPClientLocked(c)
 		return c
 	}
 	return nil
@@ -1083,17 +1112,15 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	var sessionID string
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
-		c.busy.Add(1)
-		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
-		if !c.alive() {
+		if !reserveACPClient(c) {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	} else {
 		var err error
 		if c, err = acquireACP(cfg); err != nil {
 			return agyResult{}, nil, err, false
 		}
-		c.busy.Add(1)
 		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 		if err != nil {

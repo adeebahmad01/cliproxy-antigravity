@@ -5,6 +5,14 @@ import (
 	"time"
 )
 
+// releaseACPReservation releases a reservation taken by acquireACP or
+// livePooledACP, mimicking a turn that finished using the worker.
+func releaseACPReservation(c *acpClient) {
+	if c != nil {
+		c.busy.Add(-1)
+	}
+}
+
 func TestACPMaxWorkersEvictsIdleLRU(t *testing.T) {
 	base, _, _, _ := setupFakeACP(t)
 	base.ACPMaxWorkers = 2
@@ -23,21 +31,26 @@ func TestACPMaxWorkersEvictsIdleLRU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseACPReservation(ca)
 	time.Sleep(20 * time.Millisecond)
 	cb, err := acquireACP(cfgFor(homeB))
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseACPReservation(cb)
 	// Re-acquiring A makes B the least recently used resident.
 	time.Sleep(20 * time.Millisecond)
 	if again, err := acquireACP(cfgFor(homeA)); err != nil || again != ca {
 		t.Fatalf("re-acquire A = %v, %v", again, err)
+	} else {
+		releaseACPReservation(again)
 	}
 	time.Sleep(20 * time.Millisecond)
 	cc, err := acquireACP(cfgFor(homeC))
 	if err != nil {
 		t.Fatal(err)
 	}
+	releaseACPReservation(cc)
 
 	acpPool.Lock()
 	poolLen := len(acpPool.clients)
@@ -83,16 +96,14 @@ func TestACPMaxWorkersNeverEvictsBusyWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca.busy.Add(1)
-	cb.busy.Add(1)
 	released := false
 	release := func() {
 		if released {
 			return
 		}
 		released = true
-		ca.busy.Add(-1)
-		cb.busy.Add(-1)
+		releaseACPReservation(ca)
+		releaseACPReservation(cb)
 	}
 	defer release()
 
@@ -136,9 +147,11 @@ func TestACPMaxWorkersLoweredConfigEvictsIdle(t *testing.T) {
 		return c
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := acquireACP(cfgFor(t.TempDir())); err != nil {
+		c, err := acquireACP(cfgFor(t.TempDir()))
+		if err != nil {
 			t.Fatal(err)
 		}
+		releaseACPReservation(c)
 	}
 	acpPool.Lock()
 	before := len(acpPool.clients)
@@ -178,14 +191,99 @@ func TestACPMaxWorkersZeroKeepsUnlimited(t *testing.T) {
 	}
 	for i := 0; i < 4; i++ {
 		home := t.TempDir()
-		if _, err := acquireACP(cfgFor(home)); err != nil {
+		c, err := acquireACP(cfgFor(home))
+		if err != nil {
 			t.Fatal(err)
 		}
+		releaseACPReservation(c)
 	}
 	acpPool.Lock()
 	poolLen := len(acpPool.clients)
 	acpPool.Unlock()
 	if poolLen != 4 {
 		t.Fatalf("pool len = %d, want 4 (unlimited)", poolLen)
+	}
+}
+
+// acquireACP must return the worker already reserved. A caller that has not
+// incremented busy itself cannot be protected from a concurrent acquire
+// evicting the just-returned worker.
+func TestACPAcquireReservesWorkerUnderPoolLock(t *testing.T) {
+	base, _, _, _ := setupFakeACP(t)
+	base.ACPMaxWorkers = 1
+	setConfig(base)
+
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	cfgFor := func(home string) pluginConfig {
+		c := base
+		c.AccountHome = home
+		return c
+	}
+
+	ca, err := acquireACP(cfgFor(homeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No caller-side busy.Add here: that is exactly the window the reservation
+	// inside acquireACP has to close. B's acquire would evict A under the old
+	// (unreserved) contract.
+	cb, err := acquireACP(cfgFor(homeB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseACPReservation(cb)
+
+	if !ca.alive() {
+		t.Fatal("acquire returned a worker that a concurrent acquire could evict")
+	}
+	acpPool.Lock()
+	_, pooled := acpPool.clients[acpPoolKey(cfgFor(homeA))]
+	acpPool.Unlock()
+	if !pooled {
+		t.Fatal("acquired worker was evicted before its caller could use it")
+	}
+	releaseACPReservation(ca)
+}
+
+// Session reuse reads the worker from a conversation record, so it must
+// revalidate residency under the pool lock before reserving it.
+func TestACPReuseReservationRejectsEvictedWorker(t *testing.T) {
+	base, _, _, _ := setupFakeACP(t)
+	base.ACPMaxWorkers = 1
+	setConfig(base)
+
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	cfgFor := func(home string) pluginConfig {
+		c := base
+		c.AccountHome = home
+		return c
+	}
+
+	ca, err := acquireACP(cfgFor(homeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseACPReservation(ca) // the turn finished, the conversation keeps the client
+	if !reserveACPClient(ca) {
+		t.Fatal("live pooled worker must be reservable for session reuse")
+	}
+	releaseACPReservation(ca)
+
+	cb, err := acquireACP(cfgFor(homeB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseACPReservation(cb)
+	deadline := time.Now().Add(3 * time.Second)
+	for ca.alive() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ca.alive() {
+		t.Fatal("idle worker A was not evicted for B")
+	}
+	if reserveACPClient(ca) {
+		t.Fatal("evicted worker must not be reservable for session reuse")
 	}
 }

@@ -374,8 +374,9 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 			temp.shutdown(errors.New("discovery finished"))
 		}()
 		c = temp
+		c.busy.Add(1) // temp residents are not pooled; keep the same usage contract
 	}
-	c.busy.Add(1)
+	// livePooledACP and acquireACP return an already-reserved worker.
 	defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
