@@ -869,7 +869,6 @@ func (c *acpClient) unregister(sessionID string) {
 
 func (c *acpClient) wrapErr(err error) error {
 	classified := c.classifyErr(err)
-	classified = handleTOSFailover(c.home, classified)
 	noteAccountCooldownFromError(c.home, classified)
 	return classified
 }
