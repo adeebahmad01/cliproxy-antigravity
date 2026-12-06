@@ -352,10 +352,18 @@ func stagedReadChunks(text string) []readChunk {
 	return chunks
 }
 
+// maxReadPlanCalls keeps the listed plan far below agy's inline prompt limit; it covers about 2.9 MB.
+const maxReadPlanCalls = 64
+
 // writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
 func writeReadPlan(b *strings.Builder, path, text string) {
+	chunks := stagedReadChunks(text)
+	if len(chunks) > maxReadPlanCalls {
+		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+		return
+	}
 	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
-	for _, c := range stagedReadChunks(text) {
+	for _, c := range chunks {
 		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
 		if c.offset > 0 {
 			fmt.Fprintf(b, " ByteOffset=%d", c.offset)

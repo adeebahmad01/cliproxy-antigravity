@@ -791,6 +791,10 @@ func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
 	if followUp := followUpHandoffPrompt("/tmp/p.txt", text, true); !strings.Contains(followUp, "StartLine=3001 EndLine=3001 ByteOffset=92160") {
 		t.Fatalf("follow-up handoff misses the explicit read plan:\n%s", followUp)
 	}
+	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
+	if handoff := fileHandoffPromptFor("/tmp/p.txt", huge, true); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
+	}
 }
 
 // count_tokens must reflect the conversation, not the short handoff.
