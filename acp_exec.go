@@ -281,6 +281,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
+	out.setGroundingConversation(result.ConversationID)
 	fullResponse := nonEmpty(result.Response, streamed.String())
 	declared := declaredToolNames(req.Payload)
 	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
