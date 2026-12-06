@@ -43,7 +43,7 @@ Google Antigravity
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
-- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool
+- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool, with `groundingMetadata`
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
@@ -220,7 +220,9 @@ The client application can execute the function and pass the result back with `r
 
 A Gemini request that declares Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`) lets the model use agy's built-in `search_web` tool for that request. CLIProxyAPI drops Gemini built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed.
 
-Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. The answer cites the URLs in its text: agy reports the search queries but not their results, so responses carry no `groundingMetadata`. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
+Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
+
+Gemini clients get their reply in Gemini format straight from the plugin, so a search turn carries `candidates[0].groundingMetadata` with `webSearchQueries` and `groundingChunks` (`web.uri` is the Google grounding redirect URL, `web.title` the source domain). In a stream it arrives on the chunk that has `finishReason`. agy reports search results only to hooks, so the plugin adds a `PostToolUse` hook for `search_web` to `<workdir>/.agents/hooks.json`, under the key `cliproxy-antigravity-search`. Other entries in that file are kept, and a file that is not a JSON object is left alone (grounding is then off). The hook copies each result into a private directory under the staging directory, and the plugin reads and deletes it when the turn ends. Grounding needs `workdir` and a Unix host; without them, search still works and the answer cites its URLs in the text. Responses carry no `groundingSupports` or `searchEntryPoint`: agy's citation markers refer to its search summary, not to the final answer.
 
 ### Conversation Resumption
 

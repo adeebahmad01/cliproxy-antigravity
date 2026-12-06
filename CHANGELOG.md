@@ -7,6 +7,7 @@ All notable changes to this project will be documented here.
 ### Added
 
 - Gemini requests that declare Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`) let the model use agy's built-in `search_web` tool. CLIProxyAPI drops these tools when it translates the request to chat-completions, so the plugin reads them from the original request; other requests keep the no-network policy.
+- The plugin now declares the `gemini` output format, so Gemini clients get its reply without CLIProxyAPI's chat-completions to Gemini translation. A Google Search turn returns `groundingMetadata` (`webSearchQueries`, `groundingChunks`), taken from agy's `search_web` results through a `PostToolUse` hook that the plugin adds to `<workdir>/.agents/hooks.json`. Needs `workdir` and a Unix host.
 
 ## [0.9.0] - 2026-12-07
 
