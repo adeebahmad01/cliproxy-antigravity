@@ -51,6 +51,7 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
       ;;
@@ -128,6 +129,42 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	}
 	if got := acpModelChoice(agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "low"}, models); got != "gemini-4-hydrogen" {
 		t.Fatalf("missing variant should fall back to base model, got %q", got)
+	}
+}
+
+func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _, _ := setupFakeACP(t)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+
+	req := rpcExecutorRequest{
+		StreamID:     "s-thoughts",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": acctHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	cfg.AccountHome = acctHome
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr != nil {
+		t.Fatalf("stream closed with error: %v", closeErr)
+	}
+
+	s := stream.String()
+	thought := strings.Index(s, `"reasoning_content":"**Thinking** it over"`)
+	reply := strings.Index(s, `"content":"acp ok (`)
+	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
+		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
 	}
 }
 
