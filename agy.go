@@ -1344,7 +1344,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req)
 	if err != nil {
 		return agyExecution{}, err
 	}

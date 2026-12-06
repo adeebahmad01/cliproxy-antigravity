@@ -43,6 +43,7 @@ Google Antigravity
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
+- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
@@ -214,6 +215,12 @@ When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[
 ```
 
 The client application can execute the function and pass the result back with `role: "tool"`.
+
+### Google Search
+
+A Gemini request that declares Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`) lets the model use agy's built-in `search_web` tool for that request. CLIProxyAPI drops Gemini built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed.
+
+Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. The answer cites the URLs in its text: agy reports the search queries but not their results, so responses carry no `groundingMetadata`. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
 
 ### Conversation Resumption
 
