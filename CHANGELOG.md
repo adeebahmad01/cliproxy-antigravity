@@ -4,6 +4,26 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
+### Added
+
+- Gemini requests that declare Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`) let the model use agy's built-in `search_web` tool. CLIProxyAPI drops these tools when it translates the request to chat-completions, so the plugin reads them from the original request; other requests keep the no-network policy (#66, by @seiry).
+- A Google Search turn for a Gemini client returns `groundingMetadata` (`webSearchQueries`, `groundingChunks`), taken from agy's `search_web` results through a `PostToolUse` hook that the plugin adds to the account home's global agy config, `<account home>/.gemini/config/hooks.json`. Needs an account home managed by the plugin and a Unix host (#66).
+
+### Changed
+
+- ABI: the plugin now declares the `gemini` executor output format next to `chat-completions`. CLIProxyAPI then hands every Gemini request's response to the plugin instead of translating it: replies, streams and `countTokens` (`{"totalTokens": N}`) are rendered in Gemini format, with streamed reasoning summaries as `thought` parts (#66).
+
+### Fixed
+
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks. The plugin builds the JSON from the schema, keeping values as text when their type is unclear and stripping at most one line break from each edge (#53, by @maxdewald).
+- Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar), leave the whole reply as text. Scalars aren't told apart: `true` passes for an `integer`, and the client still validates against its schema. Prior calls whose arguments aren't valid JSON are replayed verbatim. Parameter tags are reserved and have no escape syntax: text that resembles another declared parameter can still be parsed as one (#53).
+
+### Removed
+
+- The model-side JSON tool-call parser (bare and `tool_calls`-fenced JSON). Start a fresh ACP session if a session primed before the upgrade keeps emitting the old format: those calls now appear as text. The client API still returns standard JSON `tool_calls` (#53).
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
