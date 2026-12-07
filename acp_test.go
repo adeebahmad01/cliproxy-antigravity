@@ -869,7 +869,7 @@ func TestACPStagesOversizedFullPrompt(t *testing.T) {
 		t.Fatalf("staged file missing: %v", err)
 	}
 	// agy cuts inline input from the tail, so the end of the request is what staging must preserve.
-	if !strings.HasPrefix(string(staged), bridgePreamble(true)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+	if !strings.HasPrefix(string(staged), bridgePreamble(true, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
 		t.Fatalf("staged file must carry the staged read policy and the whole request, got %d bytes", len(staged))
 	}
 	if plan.stagedBytes != len(staged) {

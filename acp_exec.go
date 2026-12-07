@@ -272,7 +272,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
-		return agyResult{}, 0, err
+		return agyResult{ConversationID: result.ConversationID}, 0, err
 	}
 	toolCalls, isToolCall := parseToolCalls(result.Response, declaredTools(req.Payload))
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
@@ -292,6 +292,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()
+	search := startSearchTurn(req, cfg)
+	defer search.end()
+	out.reportSearch(search)
 	keepaliveInterval := streamKeepaliveInterval(cfg)
 	var streamed strings.Builder
 	emittedLen := 0
@@ -330,6 +333,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
 		func() bool { return !out.hasSent() },
 	)
+	search.setConversation(result.ConversationID)
 	out.stopKeepalive()
 	if kErr := out.keepaliveFailure(); kErr != nil {
 		if conv != nil {

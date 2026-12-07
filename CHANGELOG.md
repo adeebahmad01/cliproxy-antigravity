@@ -4,6 +4,15 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Gemini requests that declare Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`) let the model use agy's built-in `search_web` tool. CLIProxyAPI drops these tools when it translates the request to chat-completions, so the plugin reads them from the original request; other requests keep the no-network policy.
+- A Google Search turn for a Gemini client returns `groundingMetadata` (`webSearchQueries`, `groundingChunks`), taken from agy's `search_web` results through a `PostToolUse` hook that the plugin adds to the account home's global agy config, `<account home>/.gemini/config/hooks.json`. Needs an account home managed by the plugin and a Unix host.
+
+### Changed
+
+- ABI: the plugin now declares the `gemini` executor output format next to `chat-completions`. CLIProxyAPI then hands every Gemini request's response to the plugin instead of translating it: replies, streams and `countTokens` (`{"totalTokens": N}`) are rendered in Gemini format, with streamed reasoning summaries as `thought` parts.
+
 ### Fixed
 
 - Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks. The plugin builds the JSON from the schema, keeping values as text when their type is unclear and stripping at most one line break from each edge.

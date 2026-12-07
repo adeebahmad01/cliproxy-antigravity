@@ -239,11 +239,15 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (st
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
-	return cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	scope := cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	if opts.WebSearch {
+		scope += "\x00web-search"
+	}
+	return scope
 }
 
 func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPlan, error) {
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req)
 	if err != nil {
 		return nil, err
 	}
