@@ -10,6 +10,14 @@ All notable changes to this project will be documented here.
 
 ### Added
 
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl` and `acp_session_cache_size` for `mode: acp` session reuse (defaults unchanged: `30m`, `30m`, `256`). Long agent loops can keep their session through long tool runs, and one-shot tool-less turns can expire quickly instead of crowding agent sessions out of the cache. Based on #47 by @Skeptomenos.
+
+### Fixed
+
+- `mode: acp` no longer resumes a session that sat idle past its TTL when nothing else had swept the cache; expiry is now checked on lookup, and expired sessions are closed outside the cache lock.
+
+### Added
+
 - `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking.
 
 ### Changed
