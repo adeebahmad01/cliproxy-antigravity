@@ -4,6 +4,18 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `mode: acp`: an empty assistant reply no longer closes the session of a conversation with history. The session is kept under the whole submitted turn, so the client's exact retry continues it (the turn's messages are resent with a short note) instead of replaying the whole history. A different follow-up that shares the same history does not continue it. Based on #46 by @Skeptomenos.
+
+### Added
+
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl` and `acp_session_cache_size` for `mode: acp` session reuse (defaults unchanged: `30m`, `30m`, `256`). Long agent loops can keep their session through long tool runs, and one-shot tool-less turns can expire quickly instead of crowding agent sessions out of the cache. Based on #47 by @Skeptomenos.
+
+### Fixed
+
+- `mode: acp` no longer resumes a session that sat idle past its TTL when nothing else had swept the cache; expiry is now checked on lookup, and expired sessions are closed outside the cache lock.
+
 ### Added
 
 - `max_prompt_action: trim`: in `mode: acp`, a full prompt over `max_prompt_bytes` drops the oldest middle messages (after the system messages and the first user message) and marks the gap, so the newest messages stay complete without a staged-file read. When trimming cannot fit, or the request has attachments, the full prompt is staged; follow-ups and `mode: print` stage too. Based on #48 by @Skeptomenos.

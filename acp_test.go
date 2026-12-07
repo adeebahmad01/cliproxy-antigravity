@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -962,6 +963,308 @@ func TestACPStagedPromptReachesAgyAsHandoffAndIsRemoved(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
 		t.Fatalf("staged file not removed after the turn: %v", entries)
+	}
+}
+
+// syncBuf is a goroutine-safe sink for an acpClient's stdin: sessions are closed asynchronously.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuf) Close() error { return nil }
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func waitForClose(t *testing.T, buf *syncBuf, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), `"session/close"`) || !strings.Contains(buf.String(), sessionID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("session %s was not closed; client input: %q", sessionID, buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestACPSessionTTLsFollowConfig(t *testing.T) {
+	setupFakeACP(t)
+	t.Cleanup(dropAllConvs)
+	cfg := currentConfig()
+	cfg.ACPSessionIdleTTL = 12 * time.Hour
+	cfg.ACPOneShotSessionTTL = 2 * time.Minute
+	opts := agyOptions{NativeModel: "gemini-3.8-flash"}
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+
+	oneShot, err := decodeChatRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"rate this"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := &acpConv{client: client, sessionID: "sess-oneshot"}
+	(&acpPlan{scope: convScope(cfg, opts), messages: oneShot.Messages, chatReq: oneShot, opts: opts, cfg: cfg}).retainConv(c1, "ok", nil, false)
+	if c1.ttl() != 2*time.Minute {
+		t.Fatalf("tool-less turn kept for %v, want 2m", c1.ttl())
+	}
+
+	agent, err := decodeChatRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"work"}],
+		"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := &acpConv{client: client, sessionID: "sess-agent"}
+	(&acpPlan{scope: convScope(cfg, opts), tools: agent.Tools, messages: agent.Messages, chatReq: agent, opts: opts, cfg: cfg}).retainConv(c2, "done", nil, false)
+	if c2.ttl() != 12*time.Hour {
+		t.Fatalf("tool turn kept for %v, want 12h", c2.ttl())
+	}
+}
+
+// An expired session must not be resumed even when no later insertion has swept the cache.
+func TestACPExpiredSessionIsNotReusedOnLookup(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+
+	stale := &acpConv{client: client, sessionID: "sess-stale", idleTTL: time.Minute}
+	other := &acpConv{client: client, sessionID: "sess-other-stale", idleTTL: time.Minute}
+	fresh := &acpConv{client: client, sessionID: "sess-fresh", idleTTL: time.Minute}
+	putConv("k-stale", stale)
+	putConv("k-other", other)
+	putConv("k-fresh", fresh)
+	past := time.Now().Add(-2 * time.Minute)
+	acpConvs.Lock()
+	stale.lastUsed, other.lastUsed = past, past
+	acpConvs.Unlock()
+
+	if got := takeConv("k-stale"); got != nil {
+		t.Fatalf("expired session was reused: %+v", got)
+	}
+	waitForClose(t, buf, "sess-stale")
+	// The lookup also sweeps other expired entries, without touching live ones.
+	waitForClose(t, buf, "sess-other-stale")
+	acpConvs.Lock()
+	_, otherLeft := acpConvs.m["k-other"]
+	_, freshLeft := acpConvs.m["k-fresh"]
+	acpConvs.Unlock()
+	if otherLeft || !freshLeft {
+		t.Fatalf("sweep: other expired kept=%v, fresh kept=%v", otherLeft, freshLeft)
+	}
+	if got := takeConv("k-fresh"); got != fresh {
+		t.Fatalf("live session not returned: %+v", got)
+	}
+}
+
+func TestACPSessionCacheSizeFollowsConfig(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	cfg := prev
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	for i := 0; i < 20; i++ {
+		putConv(fmt.Sprintf("k-%d", i), &acpConv{client: client, sessionID: fmt.Sprintf("s-%d", i)})
+	}
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 16 {
+		t.Fatalf("cache holds %d sessions, want 16", n)
+	}
+}
+
+// Lowering acp_session_cache_size trims the cache at once, without waiting for another insertion.
+func TestACPLoweredCacheSizeAppliesImmediately(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	cfg := prev
+	cfg.ACPSessionCacheSize = 256
+	setConfig(cfg)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	for i := 0; i < 20; i++ {
+		putConv(fmt.Sprintf("k-%d", i), &acpConv{client: client, sessionID: fmt.Sprintf("s-%d", i)})
+		time.Sleep(time.Millisecond) // distinct lastUsed so the LRU order is deterministic
+	}
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	_, oldestLeft := acpConvs.m["k-0"]
+	_, newestLeft := acpConvs.m["k-19"]
+	acpConvs.Unlock()
+	if n != 16 || oldestLeft || !newestLeft {
+		t.Fatalf("after lowering the cap: %d sessions, oldest kept=%v, newest kept=%v", n, oldestLeft, newestLeft)
+	}
+	waitForClose(t, buf, `"s-0"`)
+}
+
+// An insertion racing with a lowered cap never leaves the cache above the new cap: the cap is read
+// under the same lock as the insertion.
+func TestACPCacheSizeChangeRacingInsertions(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	for round := 0; round < 20; round++ {
+		dropAllConvs()
+		cfg := prev
+		cfg.ACPSessionCacheSize = 256
+		setConfig(cfg)
+		for i := 0; i < 40; i++ {
+			putConv(fmt.Sprintf("pre-%d-%d", round, i), &acpConv{client: client, sessionID: "s"})
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					putConv(fmt.Sprintf("r-%d-%d-%d", round, w, i), &acpConv{client: client, sessionID: "s"})
+				}
+			}(w)
+		}
+		cfg.ACPSessionCacheSize = 16
+		setConfig(cfg)
+		wg.Wait()
+		acpConvs.Lock()
+		n := len(acpConvs.m)
+		acpConvs.Unlock()
+		if n > 16 {
+			t.Fatalf("round %d: cache holds %d sessions after lowering the cap to 16", round, n)
+		}
+	}
+}
+
+// An empty reply keeps the session for an exact retry of that turn only.
+func TestACPEmptyReplyKeepsSessionForExactRetryOnly(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+	t.Cleanup(dropAllConvs)
+
+	turn1, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	conv := &acpConv{client: client, sessionID: "sess-empty"}
+	(&acpPlan{scope: convScope(cfg, opts), tools: turn1.Tools, messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "first answer", nil, false)
+
+	request := func(next string) rpcExecutorRequest {
+		return rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first answer"},
+			{"role":"user","content":"` + next + `"}
+		]}`)}
+	}
+
+	// Turn 2 continues the session, then agy answers with no text.
+	plan2, err := planACP(request("next step"), opts, cfg)
+	if err != nil || plan2.reuse != conv {
+		t.Fatalf("turn 2: expected reuse of sess-empty, got plan=%+v err=%v", plan2, err)
+	}
+	plan2.retainConv(plan2.reuse, "  ", nil, false)
+
+	// A different follow-up sharing the prefix must not continue a session that already saw "next step".
+	other, err := planACP(request("something else"), opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.reuse != nil {
+		t.Fatalf("different follow-up resumed the session kept after the empty reply")
+	}
+
+	// The exact retry continues the session and resends the turn with a note.
+	retry, err := planACP(request("next step"), opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("retry: expected reuse of sess-empty, got plan=%+v err=%v", retry, err)
+	}
+	text := fmt.Sprint(retry.follow[0]["text"])
+	if !strings.HasPrefix(text, emptyRetryNote) || !strings.Contains(text, "next step") || strings.Contains(text, "first answer") {
+		t.Fatalf("retry: expected the note and only the new turn, got %q", text)
+	}
+	if strings.Contains(buf.String(), "sess-empty") {
+		t.Fatalf("the kept session was closed: %q", buf.String())
+	}
+
+	// A successful retry is stored under the normal key for the next turn.
+	retry.retainConv(retry.reuse, "second answer", nil, false)
+	next, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"first answer"},
+		{"role":"user","content":"next step"},
+		{"role":"assistant","content":"second answer"},
+		{"role":"user","content":"third"}
+	]}`)}, opts, cfg)
+	if err != nil || next.reuse != conv {
+		t.Fatalf("turn after the retry: expected reuse, got plan=%+v err=%v", next, err)
+	}
+}
+
+// A first turn that ends empty has no history worth keeping and is closed as before.
+func TestACPEmptyFirstTurnClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	turn, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	(&acpPlan{scope: convScope(cfg, opts), messages: turn.Messages, chatReq: turn, opts: opts, cfg: cfg}).retainConv(&acpConv{client: client, sessionID: "sess-first"}, "", nil, false)
+	waitForClose(t, buf, "sess-first")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("first-turn empty reply kept %d sessions", n)
+	}
+}
+
+// A fresh session whose full prompt was staged never saw the history inline, so an empty reply
+// closes it instead of keeping it for a retry that would continue without the history.
+func TestACPEmptyReplyAfterStagedFullPromptClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	big := strings.Repeat("x", 30000)
+	plan, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon", Payload: []byte(`{"model":"agy/gemini-4-neon","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next step"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if plan.reuse != nil || len(plan.staged) != 1 {
+		t.Fatalf("expected a staged full prompt on a fresh session, reuse=%v staged=%v", plan.reuse, plan.staged)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	plan.retainConv(&acpConv{client: client, sessionID: "sess-staged"}, "", nil, false)
+	waitForClose(t, buf, "sess-staged")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("kept %d sessions after an empty reply to a staged full prompt", n)
 	}
 }
 
