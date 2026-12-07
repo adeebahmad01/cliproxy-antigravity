@@ -192,14 +192,21 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 			b.WriteString("Prior assistant tool calls:\n")
 			// Replayed in the format the model is asked to answer in.
 			var calls []openAIToolCall
-			if json.Unmarshal(msg.ToolCalls, &calls) != nil {
+			decoded := json.Unmarshal(msg.ToolCalls, &calls) == nil
+			argsByCall := make([]map[string]json.RawMessage, len(calls))
+			for i, call := range calls {
+				if strings.TrimSpace(call.Function.Arguments) != "" && json.Unmarshal([]byte(call.Function.Arguments), &argsByCall[i]) != nil {
+					decoded = false
+				}
+			}
+			// Keep undecodable arguments verbatim rather than replaying an empty call.
+			if !decoded {
 				b.WriteString(compactJSON(string(msg.ToolCalls)) + "\n")
 				continue
 			}
 			b.WriteString("<function_calls>\n")
-			for _, call := range calls {
-				var args map[string]json.RawMessage
-				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+			for i, call := range calls {
+				args := argsByCall[i]
 				b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
 				for _, key := range slices.Sorted(maps.Keys(args)) {
 					text := string(args[key])
@@ -771,9 +778,9 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 				kind = parameterJSONKind(value[0])
 			}
 			valid := json.Valid([]byte(value))
-			// Containers (including nullable ones) need valid JSON unless
-			// a string or an unconstrained alternative is allowed.
-			if kinds&parameterContainer != 0 && kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
+			// When the schema rules out strings, the value must be JSON of
+			// an allowed kind; otherwise the whole batch stays text.
+			if kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
 				return nil
 			}
 			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {

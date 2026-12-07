@@ -1201,6 +1201,7 @@ func TestParseToolCallsDecodesOnlyKnownParameterKinds(t *testing.T) {
 		{"description only", `{"description":"label"}`, `123`, `"123"`},
 		{"unconstrained union branch", `{"anyOf":[{"type":"integer"},{}]}`, `123`, `"123"`},
 		{"declared boolean", `{"type":"boolean"}`, `true`, `true`},
+		{"nullable integer", `{"type":["integer","null"]}`, `null`, `null`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"value":` + tt.schema + `}}}}]}`))
@@ -1210,6 +1211,41 @@ func TestParseToolCallsDecodesOnlyKnownParameterKinds(t *testing.T) {
 				t.Fatalf("expected value %s, got ok=%v calls=%v", tt.want, ok, calls)
 			}
 		})
+	}
+}
+
+func TestParseToolCallsRejectsMalformedTypedScalars(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"count":{"type":"integer"},"flag":{"type":"boolean"}}}}}]}`))
+	for name, param := range map[string]string{
+		"integer as text":   `<parameter name="count">oops</parameter>`,
+		"integer as string": `<parameter name="count">"42"</parameter>`,
+		"empty integer":     `<parameter name="count"></parameter>`,
+		"boolean as text":   `<parameter name="flag">True</parameter>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			response := `<function_calls><invoke name="sample">` + param + `</invoke></function_calls>`
+			if calls, ok := parseToolCalls(response, tools); ok || len(calls) != 0 {
+				t.Fatalf("expected text, got ok=%v calls=%v", ok, calls)
+			}
+		})
+	}
+}
+
+func TestBuildChatPromptKeepsUndecodableToolArguments(t *testing.T) {
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"},
+		{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf '\\x'\"}"}}]}],
+		"tools":[{"type":"function","function":{"name":"bash"}}]}`)
+	req, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := buildChatPrompt(req, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The undecodable call is replayed as its original JSON, escaped once more.
+	if !strings.Contains(prompt, `printf '\\x'`) || strings.Contains(prompt, `<invoke name="bash"`) {
+		t.Fatalf("undecodable arguments were dropped from replay:\n%s", prompt)
 	}
 }
 
