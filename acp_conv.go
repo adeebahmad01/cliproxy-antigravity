@@ -18,28 +18,69 @@ import (
 // Session reuse: Antigravity only hits its prompt cache inside one session, so a finished turn stays
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
-const (
-	acpConvIdleTTL = 30 * time.Minute
-	acpConvMax     = 256
-)
-
 type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
+	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
+	idleTTL time.Duration
+}
+
+func (c *acpConv) ttl() time.Duration {
+	if c.idleTTL > 0 {
+		return c.idleTTL
+	}
+	return defaultACPSessionIdleTTL
+}
+
+func (c *acpConv) expired(now time.Time) bool {
+	return now.Sub(c.lastUsed) > c.ttl()
 }
 
 var acpConvs = struct {
 	sync.Mutex
 	m map[string]*acpConv
-}{m: map[string]*acpConv{}}
+	// limit mirrors acp_session_cache_size. It lives under this lock, not configState, so an
+	// insertion and a concurrent change of the limit always agree on the cap.
+	limit int
+}{m: map[string]*acpConv{}, limit: defaultACPSessionCacheSize}
+
+// sweepConvsLocked removes expired or dead sessions other than keep and returns them for closing.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func sweepConvsLocked(keep *acpConv, now time.Time) []*acpConv {
+	var evict []*acpConv
+	for k, v := range acpConvs.m {
+		if v != keep && (v.expired(now) || !v.client.alive()) {
+			evict = append(evict, v)
+			delete(acpConvs.m, k)
+		}
+	}
+	return evict
+}
+
+func closeConvs(convs []*acpConv) {
+	for _, v := range convs {
+		v := v
+		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+	}
+}
 
 // takeConv removes the conversation stored under key, so two requests never share a live turn.
+// Expiry is enforced here as well as on insertion: after a quiet period nothing else has swept
+// the cache, and an expired session must not be resumed.
 func takeConv(key string) *acpConv {
+	now := time.Now()
 	acpConvs.Lock()
 	c := acpConvs.m[key]
 	delete(acpConvs.m, key)
+	evict := sweepConvsLocked(nil, now)
 	acpConvs.Unlock()
+	if c != nil && c.client.alive() && c.expired(now) {
+		evict = append(evict, c)
+		c = nil
+	}
+	closeConvs(evict)
 	if c == nil || !c.client.alive() {
 		return nil
 	}
@@ -47,20 +88,25 @@ func takeConv(key string) *acpConv {
 }
 
 func putConv(key string, c *acpConv) {
-	c.lastUsed = time.Now()
+	now := time.Now()
+	c.lastUsed = now
 	var evict []*acpConv
 	acpConvs.Lock()
 	if old := acpConvs.m[key]; old != nil && old != c {
 		evict = append(evict, old)
 	}
 	acpConvs.m[key] = c
-	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !v.client.alive()) {
-			evict = append(evict, v)
-			delete(acpConvs.m, k)
-		}
-	}
-	for len(acpConvs.m) > acpConvMax {
+	evict = append(evict, sweepConvsLocked(c, now)...)
+	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
+	acpConvs.Unlock()
+	closeConvs(evict)
+}
+
+// trimConvsLocked evicts the least recently used sessions until at most limit remain.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func trimConvsLocked(limit int) []*acpConv {
+	var evict []*acpConv
+	for len(acpConvs.m) > limit {
 		oldestKey := ""
 		var oldest *acpConv
 		for k, v := range acpConvs.m {
@@ -71,11 +117,20 @@ func putConv(key string, c *acpConv) {
 		delete(acpConvs.m, oldestKey)
 		evict = append(evict, oldest)
 	}
-	acpConvs.Unlock()
-	for _, v := range evict {
-		v := v
-		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+	return evict
+}
+
+// setConvCacheSize applies acp_session_cache_size, trimming right away when it was lowered instead
+// of at the next insertion. setConfig calls it after releasing configState.
+func setConvCacheSize(limit int) {
+	if limit <= 0 {
+		limit = defaultACPSessionCacheSize
 	}
+	acpConvs.Lock()
+	acpConvs.limit = limit
+	evict := trimConvsLocked(limit)
+	acpConvs.Unlock()
+	closeConvs(evict)
 }
 
 // restoreConv puts an unused conversation back unless a newer entry already replaced key.
@@ -240,6 +295,11 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAIToolCall, isToolCall bool) {
 	if conv == nil {
 		return
+	}
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
 		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
