@@ -1143,3 +1143,127 @@ func TestACPCacheSizeChangeRacingInsertions(t *testing.T) {
 		}
 	}
 }
+
+// An empty reply keeps the session for an exact retry of that turn only.
+func TestACPEmptyReplyKeepsSessionForExactRetryOnly(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+	t.Cleanup(dropAllConvs)
+
+	turn1, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	conv := &acpConv{client: client, sessionID: "sess-empty"}
+	(&acpPlan{scope: convScope(cfg, opts), tools: turn1.Tools, messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "first answer", nil, false)
+
+	request := func(next string) rpcExecutorRequest {
+		return rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first answer"},
+			{"role":"user","content":"` + next + `"}
+		]}`)}
+	}
+
+	// Turn 2 continues the session, then agy answers with no text.
+	plan2, err := planACP(request("next step"), opts, cfg)
+	if err != nil || plan2.reuse != conv {
+		t.Fatalf("turn 2: expected reuse of sess-empty, got plan=%+v err=%v", plan2, err)
+	}
+	plan2.retainConv(plan2.reuse, "  ", nil, false)
+
+	// A different follow-up sharing the prefix must not continue a session that already saw "next step".
+	other, err := planACP(request("something else"), opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.reuse != nil {
+		t.Fatalf("different follow-up resumed the session kept after the empty reply")
+	}
+
+	// The exact retry continues the session and resends the turn with a note.
+	retry, err := planACP(request("next step"), opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("retry: expected reuse of sess-empty, got plan=%+v err=%v", retry, err)
+	}
+	text := fmt.Sprint(retry.follow[0]["text"])
+	if !strings.HasPrefix(text, emptyRetryNote) || !strings.Contains(text, "next step") || strings.Contains(text, "first answer") {
+		t.Fatalf("retry: expected the note and only the new turn, got %q", text)
+	}
+	if strings.Contains(buf.String(), "sess-empty") {
+		t.Fatalf("the kept session was closed: %q", buf.String())
+	}
+
+	// A successful retry is stored under the normal key for the next turn.
+	retry.retainConv(retry.reuse, "second answer", nil, false)
+	next, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"first answer"},
+		{"role":"user","content":"next step"},
+		{"role":"assistant","content":"second answer"},
+		{"role":"user","content":"third"}
+	]}`)}, opts, cfg)
+	if err != nil || next.reuse != conv {
+		t.Fatalf("turn after the retry: expected reuse, got plan=%+v err=%v", next, err)
+	}
+}
+
+// A first turn that ends empty has no history worth keeping and is closed as before.
+func TestACPEmptyFirstTurnClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	turn, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	(&acpPlan{scope: convScope(cfg, opts), messages: turn.Messages, chatReq: turn, opts: opts, cfg: cfg}).retainConv(&acpConv{client: client, sessionID: "sess-first"}, "", nil, false)
+	waitForClose(t, buf, "sess-first")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("first-turn empty reply kept %d sessions", n)
+	}
+}
+
+// A fresh session whose full prompt was staged never saw the history inline, so an empty reply
+// closes it instead of keeping it for a retry that would continue without the history.
+func TestACPEmptyReplyAfterStagedFullPromptClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	big := strings.Repeat("x", 30000)
+	plan, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon", Payload: []byte(`{"model":"agy/gemini-4-neon","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next step"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if plan.reuse != nil || len(plan.staged) != 1 {
+		t.Fatalf("expected a staged full prompt on a fresh session, reuse=%v staged=%v", plan.reuse, plan.staged)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	plan.retainConv(&acpConv{client: client, sessionID: "sess-staged"}, "", nil, false)
+	waitForClose(t, buf, "sess-staged")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("kept %d sessions after an empty reply to a staged full prompt", n)
+	}
+}
