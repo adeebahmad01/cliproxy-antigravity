@@ -908,7 +908,7 @@ func TestACPStagesOversizedFullPrompt(t *testing.T) {
 		t.Fatalf("staged file missing: %v", err)
 	}
 	// agy cuts inline input from the tail, so the end of the request is what staging must preserve.
-	if !strings.HasPrefix(string(staged), bridgePreamble(true)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+	if !strings.HasPrefix(string(staged), bridgePreamble(true, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
 		t.Fatalf("staged file must carry the staged read policy and the whole request, got %d bytes", len(staged))
 	}
 	if plan.stagedBytes != len(staged) {
@@ -937,7 +937,7 @@ func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
 		setConfig(defaultConfig())
 	})
 	cfg := currentConfig()
-	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen", HasTools: true}
 	priorMsgs := []chatMessage{
 		{Role: "user", Content: json.RawMessage(`"earlier question"`)},
 		{Role: "assistant", Content: json.RawMessage(`"earlier answer"`)},
@@ -947,13 +947,12 @@ func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
 		in:   nopWriteCloser{},
 		cmd:  &exec.Cmd{},
 	}
-	putConv(convKey(convScope(cfg, opts), nil, priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
-
 	blob := strings.Repeat("y", 30000)
 	req := rpcExecutorRequest{
 		Model:   "agy/gemini-4-hydrogen",
-		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"` + blob + `"}]}`),
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"sample"}}],"messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"` + blob + `"}]}`),
 	}
+	putConv(convKey(convScope(cfg, opts), declaredTools(req.Payload), priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
 	plan, err := planACP(req, opts, cfg)
 	if err != nil {
 		t.Fatalf("oversized ACP follow-up should be staged, got %v", err)
@@ -962,6 +961,9 @@ func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
 		t.Fatalf("oversized follow-up must keep the reused session, got %+v", plan.reuse)
 	}
 	handoff, _ := plan.follow[0]["text"].(string)
+	if !strings.Contains(handoff, "<function_calls>") || strings.Contains(handoff, "tool_calls JSON") {
+		t.Fatalf("staged follow-up must advertise the current tool format, got %q", handoff)
+	}
 	staged, err := os.ReadFile(stagedPathFromHandoff(t, handoff))
 	if err != nil {
 		t.Fatalf("staged file missing: %v", err)

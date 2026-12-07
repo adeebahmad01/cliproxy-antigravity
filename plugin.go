@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.9.0"
+var pluginVersion = "0.10.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -424,7 +424,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		// Token counting must reflect the conversation, not the short handoff that
 		// replaced an oversized prompt.
 		estimated := estimateTokens(promptForTokenCount(req, run))
-		payload, _ := json.Marshal(map[string]int{"total_tokens": estimated})
+		payload := outputFor(req).tokenCount(estimated)
 		return okEnvelope(executorResponse{Payload: payload, Headers: http.Header{"Content-Type": []string{"application/json"}}})
 
 	case methodExecutorHTTPRequest:
@@ -599,7 +599,7 @@ func pluginRegistration() registration {
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
 			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions"},
+			ExecutorOutputFormats:     []string{"chat-completions", "gemini"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,
@@ -624,7 +624,7 @@ func mustErrorEnvelope(pe *pluginError) []byte {
 // without staged handoff wrapping or native-resume history trimming.
 func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := decodeChatRequest(req.Payload); err == nil {
+		if chatReq, err := decodeExecutorChatRequest(req); err == nil {
 			if full, err := buildChatPrompt(chatReq, "", run.cfg.Workdir); err == nil {
 				return full
 			}
@@ -636,7 +636,7 @@ func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req)
 	if err != nil {
 		return run.prompt
 	}
