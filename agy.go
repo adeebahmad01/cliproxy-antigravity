@@ -1625,12 +1625,16 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		}
 		return
 	}
-	// The final result may complete the held deltas, but must not replace them
-	// with a different tool call or turn an already streamed reply into one.
+	// The final result may complete the held deltas or trim their outer
+	// whitespace, but cannot change their content or replace delivered text.
 	var toolCalls []openAIToolCall
 	var isToolCall bool
-	if opts.HasTools && emittedLen == 0 && strings.HasPrefix(fullResponse, streamedText.String()) {
-		toolCalls, isToolCall = parseToolCalls(fullResponse, declaredTools(req.Payload))
+	if opts.HasTools && emittedLen == 0 {
+		final := strings.TrimSpace(fullResponse)
+		held := strings.TrimLeftFunc(streamedText.String(), unicode.IsSpace)
+		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
+			toolCalls, isToolCall = parseToolCalls(final, declaredTools(req.Payload))
+		}
 	}
 	if isToolCall {
 		// Emit tool_calls delta chunk

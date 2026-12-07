@@ -1002,7 +1002,9 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 	const wrapper = `<function_calls><invoke name="sample"></invoke></function_calls>`
 	const prefix = `<function_calls>`
 	const rejected = wrapper + "\nA plain note."
-	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample"}}]}`
+	const parameter = `<function_calls><invoke name="sample"><parameter name="label">`
+	const parameterEnd = `</parameter></invoke></function_calls>`
+	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}}]}`
 	for _, tt := range []struct {
 		name, delta, final, content string
 		calls                       int
@@ -1010,6 +1012,9 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 		{name: "sent prose cannot become a call", delta: "A plain note.", final: wrapper, content: "A plain note."},
 		{name: "held delta disagrees with final call", delta: prefix + " ", final: wrapper, content: wrapper},
 		{name: "final completes held call", delta: prefix, final: wrapper, calls: 1},
+		{name: "final trims leading whitespace from held prefix", delta: " \n" + prefix, final: wrapper, calls: 1},
+		{name: "final trims outer whitespace from complete held call", delta: "\n" + wrapper + "\r\n", final: wrapper, calls: 1},
+		{name: "final changes whitespace inside held parameter", delta: parameter + "note ", final: parameter + "note" + parameterEnd, content: parameter + "note" + parameterEnd},
 		{name: "final only call", final: wrapper, calls: 1},
 		{name: "final only prose", final: "A plain note.", content: "A plain note."},
 		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
