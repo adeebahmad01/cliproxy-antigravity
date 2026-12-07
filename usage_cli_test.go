@@ -91,7 +91,11 @@ func TestFetchAgyLimitsVerificationChallenge(t *testing.T) {
 			dir := t.TempDir()
 			binary := filepath.Join(dir, "agy")
 			t.Setenv("TEST_AGY_STDERR", tc.stderr)
-			if err := os.WriteFile(binary, []byte("#!/bin/sh\n[ \"$*\" = 'usage --json' ] || exit 99\nprintf '%s\\n' \"$TEST_AGY_STDERR\" >&2\nexit "+tc.exit+"\n"), 0700); err != nil {
+			redirect := " >&2"
+			if tc.name == "structured" {
+				redirect = "" // Some CLI versions emit the challenge on stdout.
+			}
+			if err := os.WriteFile(binary, []byte("#!/bin/sh\n[ \"$*\" = 'usage --json' ] || exit 99\nprintf '%s\\n' \"$TEST_AGY_STDERR\""+redirect+"\nexit "+tc.exit+"\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
 			_, err := fetchAgyLimits(pluginConfig{BinaryPath: binary, AccountHome: dir, Workdir: dir})

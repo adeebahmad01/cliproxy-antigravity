@@ -171,14 +171,14 @@ func runAgyUsage(ctx context.Context, cfg pluginConfig, legacy bool) (agyLimits,
 		return agyLimits{}, fmt.Errorf("agy usage: %w", ctx.Err()), false
 	}
 	if errWait != nil {
-		if challenge := agyQuotaVerificationError(stderr.String()); challenge != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
 			return agyLimits{}, challenge, false
 		}
 		return agyLimits{}, classifyAgyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
 	}
 	limits, err := parseAgyUsageOutput(stdout.Bytes())
 	if err != nil {
-		if challenge := agyQuotaVerificationError(stderr.String()); challenge != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
 			return agyLimits{}, challenge, false
 		}
 	}
