@@ -209,31 +209,59 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		}
 		return plan, nil
 	}
+	// A turn that ended with an empty reply is kept under the whole submitted transcript, so only an
+	// exact retry of that turn resumes it. Its session already holds the new messages, but they are
+	// sent again in case agy never read them (for example a staged file that has since been removed).
+	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
+	if conv := takeConv(rkey); conv != nil {
+		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+			restoreConv(rkey, conv)
+			return nil, err
+		}
+		return plan, nil
+	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
-		var attachments []acpPromptBlock
-		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil {
-			if text, err = plan.applyPromptLimit(text, len(chatReq.Messages)-(last+1), true); err != nil {
-				releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			}
+		if err := plan.planFollowUp(conv, last, ""); err != nil {
+			restoreConv(key, conv)
+			return nil, err
 		}
-		if err == nil {
-			plan.reuse = conv
-			plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
-			plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
-			return plan, nil
-		}
-		restoreConv(key, conv)
-		return nil, err
+		return plan, nil
 	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
 	return plan, nil
+}
+
+// emptyRetryNote prefixes the resent messages when a client retries a turn that ended empty.
+const emptyRetryNote = "[The previous attempt at this turn ended without a reply. The same messages follow again; answer them now.]\n\n"
+
+// planFollowUp continues conv with only the messages after index last, prefixed by note.
+func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
+	var attachments []acpPromptBlock
+	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
+	if err == nil {
+		text, err = p.applyPromptLimit(note+text, len(p.messages)-(last+1), true)
+	}
+	if err != nil {
+		releaseMediaRefs(mediaPathsFromBlocks(attachments))
+		return err
+	}
+	p.reuse = conv
+	p.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
+	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
+	return nil
+}
+
+// retryKey fingerprints a whole submitted transcript for a session kept after an empty reply. The
+// scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+func retryKey(scope string, tools []json.RawMessage, messages []chatMessage) string {
+	return convKey(scope+"\x00empty-retry", tools, messages)
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
@@ -242,6 +270,15 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		return
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
+		// Closing the session would make the client's retry replay the whole history. Keep it for an
+		// exact retry of this turn only: a different follow-up must not continue a session that has
+		// already seen this turn. A first turn has no history worth keeping and is closed as before.
+		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 {
+			key := retryKey(p.scope, p.tools, p.messages)
+			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": key[:12], "n": len(p.messages)})
+			putConv(key, conv)
+			return
+		}
 		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
