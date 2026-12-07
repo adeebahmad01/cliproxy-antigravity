@@ -160,8 +160,13 @@ func TestResumedConversationAnnouncesWebSearch(t *testing.T) {
 
 func TestConvScopeSeparatesWebSearch(t *testing.T) {
 	cfg := pluginConfig{AccountHome: "/home/a", Workdir: "/w"}
-	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
-	if convScope(cfg, opts, true) == convScope(cfg, opts, false) {
+	payload := []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}`)
+	plain, _ := parseExecutionOptions(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload}, cfg)
+	searching, _ := parseExecutionOptions(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, OriginalRequest: []byte(`{"tools":[{"googleSearch":{}}]}`)}, cfg)
+	if plain.WebSearch || !searching.WebSearch {
+		t.Fatalf("WebSearch must follow the original request's tools, got plain=%v search=%v", plain.WebSearch, searching.WebSearch)
+	}
+	if convScope(cfg, searching) == convScope(cfg, plain) {
 		t.Fatal("a web search turn must never share an ACP session scope with a turn without it")
 	}
 }
@@ -179,11 +184,13 @@ func TestACPWebSearchTurnDoesNotReuseSessionWithoutSearch(t *testing.T) {
 		{Role: "assistant", Content: json.RawMessage(`"earlier answer"`)},
 	}
 	client := &acpClient{dead: make(chan struct{}), in: nopWriteCloser{}, cmd: &exec.Cmd{}}
-	putConv(convKey(convScope(cfg, opts, false), nil, prior), &acpConv{client: client, sessionID: "no-search"})
+	putConv(convKey(convScope(cfg, opts), nil, prior), &acpConv{client: client, sessionID: "no-search"})
 
 	payload := []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"search the news"}]}`)
 	searchReq := rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, OriginalRequest: []byte(`{"tools":[{"google_search":{}}]}`)}
-	plan, err := planACP(searchReq, opts, cfg)
+	searchOpts := opts
+	searchOpts.WebSearch = true
+	plan, err := planACP(searchReq, searchOpts, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

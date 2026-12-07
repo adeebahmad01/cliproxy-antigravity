@@ -12,17 +12,35 @@ import (
 	"time"
 )
 
-func readHooksFile(t *testing.T, workdir string) map[string]json.RawMessage {
+func skipOnWindows(t *testing.T) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(workdir, ".agents", "hooks.json"))
+	if runtime.GOOS == "windows" {
+		t.Skip("command hooks are installed on Unix only")
+	}
+}
+
+func readHooksMembers(t *testing.T, path string) []jsonMember {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hooks map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &hooks); err != nil {
+	members, err := decodeJSONObject(raw)
+	if err != nil {
 		t.Fatalf("hooks.json is not a JSON object: %v\n%s", err, raw)
 	}
-	return hooks
+	return members
+}
+
+func hooksMember(t *testing.T, members []jsonMember, key string) json.RawMessage {
+	t.Helper()
+	for _, m := range members {
+		if m.key == key {
+			return m.value
+		}
+	}
+	t.Fatalf("hooks.json has no %q entry", key)
+	return nil
 }
 
 func searchHookCommand(t *testing.T, raw json.RawMessage) string {
@@ -60,11 +78,19 @@ func writeSpoolFixture(t *testing.T, spool, name, conversationID, query, result 
 		"result":         result,
 		"error":          "",
 	})
-	path := filepath.Join(spool, name+".json")
+	path := filepath.Join(spool, searchRecordPrefix+name)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func backdate(t *testing.T, path string, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
 }
 
 const goSearchResult = "The search for \"latest go\" returned the following summary:\nGo 1.27.4 is the latest stable release[1][2].\n\n" +
@@ -72,92 +98,154 @@ const goSearchResult = "The search for \"latest go\" returned the following summ
 	"[2] [github.com](https://vertexaisearch.cloud.google.com/grounding-api-redirect/BBB==)\n\n" +
 	"Note: Source URLs are HTTP redirects; check where they resolve if you need the direct link."
 
-func TestEnsureSearchHookWritesNamedPostToolUseHook(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("command hooks are installed on Unix only")
-	}
+var googleSearchTools = []byte(`{"tools":[{"googleSearch":{}}]}`)
+
+func geminiSearchRequest() rpcExecutorRequest {
+	return rpcExecutorRequest{Format: "gemini", Model: "agy/m", OriginalRequest: googleSearchTools}
+}
+
+func TestSearchTurnInstallsHookInAccountHomeOnly(t *testing.T) {
+	skipOnWindows(t)
 	useTempStagingDir(t)
-	workdir := t.TempDir()
-	spool, ok := ensureSearchHook(workdir)
-	if !ok || spool == "" {
-		t.Fatal("search hook must be installed for a configured workdir")
+	home, workdir := t.TempDir(), t.TempDir()
+	turn := startSearchTurn(geminiSearchRequest(), pluginConfig{AccountHome: home, Workdir: workdir})
+	defer turn.end()
+	if turn == nil || !turn.grounding {
+		t.Fatal("a Gemini search turn with an account home must install the hook")
 	}
-	hooks := readHooksFile(t, workdir)
-	command := searchHookCommand(t, hooks[searchHookName])
-	if !strings.Contains(command, spool) {
-		t.Fatalf("hook command must write into the spool %s, got %q", spool, command)
+	path := searchHooksPath(home)
+	if !strings.HasPrefix(path, filepath.Join(home, ".gemini", "config")+string(filepath.Separator)) {
+		t.Fatalf("hook must live in the account's global agy config, got %s", path)
 	}
-	before, _ := os.ReadFile(filepath.Join(workdir, ".agents", "hooks.json"))
-	if _, ok := ensureSearchHook(workdir); !ok {
+	command := searchHookCommand(t, hooksMember(t, readHooksMembers(t, path), searchHookName))
+	if !strings.Contains(command, turn.spool) {
+		t.Fatalf("hook command must write into the spool %s, got %q", turn.spool, command)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), `\u0026`) {
+		t.Fatalf("hook command must be stored unescaped, got %s", raw)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != newHooksFileMode {
+		t.Fatalf("a new hooks.json must be private, got %v (%v)", info.Mode().Perm(), err)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".agents")); err == nil {
+		t.Fatal("the hook must never be written into the project workdir")
+	}
+
+	before, _ := os.ReadFile(path)
+	backdate(t, path, time.Hour)
+	stamp, _ := os.Stat(path)
+	if !ensureSearchHook(home, turn.spool) {
 		t.Fatal("second install must succeed")
 	}
-	after, _ := os.ReadFile(filepath.Join(workdir, ".agents", "hooks.json"))
-	if string(before) != string(after) {
+	after, _ := os.ReadFile(path)
+	again, _ := os.Stat(path)
+	if string(before) != string(after) || !again.ModTime().Equal(stamp.ModTime()) {
 		t.Fatal("installing the hook twice must not rewrite hooks.json")
 	}
 }
 
-func TestEnsureSearchHookKeepsExistingHooks(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("command hooks are installed on Unix only")
-	}
+func TestWriteSearchHookKeepsOrderModeAndSymlinkTarget(t *testing.T) {
+	skipOnWindows(t)
 	useTempStagingDir(t)
-	workdir := t.TempDir()
+	spool, err := ensureSearchSpoolDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	shared := filepath.Join(t.TempDir(), "shared-hooks.json")
 	existing := `{
-  "lint-checker": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"command": "./lint.sh"}]}]},
-  "cliproxy-antigravity-search": {"PostToolUse": []}
+  "zeta": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./zeta.sh"}]}]},
+  "cliproxy-antigravity-search": {"PostToolUse": []},
+  "alpha": {"PreToolUse": []}
 }`
-	if err := os.MkdirAll(filepath.Join(workdir, ".agents"), 0o755); err != nil {
+	if err := os.WriteFile(shared, []byte(existing), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workdir, ".agents", "hooks.json"), []byte(existing), 0o644); err != nil {
+	path := searchHooksPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ensureSearchHook(workdir); !ok {
+	if err := os.Symlink(shared, path); err != nil {
+		t.Fatal(err)
+	}
+
+	if !ensureSearchHook(home, spool) {
 		t.Fatal("search hook must be merged into an existing hooks.json")
 	}
-	hooks := readHooksFile(t, workdir)
-	var lint map[string]any
-	if err := json.Unmarshal(hooks["lint-checker"], &lint); err != nil || lint["PostToolUse"] == nil {
-		t.Fatalf("existing hooks must be kept, got %s", hooks["lint-checker"])
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("a symlinked hooks.json must stay a symlink, got %v (%v)", info.Mode(), err)
 	}
-	searchHookCommand(t, hooks[searchHookName])
+	if info, err := os.Stat(shared); err != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("the file mode must be kept, got %v (%v)", info.Mode().Perm(), err)
+	}
+	members := readHooksMembers(t, shared)
+	var keys []string
+	for _, m := range members {
+		keys = append(keys, m.key)
+	}
+	if !reflect.DeepEqual(keys, []string{"zeta", searchHookName, "alpha"}) {
+		t.Fatalf("entries must keep their order, got %v", keys)
+	}
+	var zeta map[string]any
+	if err := json.Unmarshal(hooksMember(t, members, "zeta"), &zeta); err != nil || zeta["PostToolUse"] == nil {
+		t.Fatalf("other entries must be kept, got %s", hooksMember(t, members, "zeta"))
+	}
+	searchHookCommand(t, hooksMember(t, members, searchHookName))
 }
 
 func TestEnsureSearchHookRefusesInvalidHooksFile(t *testing.T) {
+	skipOnWindows(t)
 	useTempStagingDir(t)
-	workdir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(workdir, ".agents"), 0o755); err != nil {
+	spool, err := ensureSearchSpoolDir()
+	if err != nil {
 		t.Fatal(err)
 	}
-	broken := []byte(`{"lint-checker": [`)
-	path := filepath.Join(workdir, ".agents", "hooks.json")
-	if err := os.WriteFile(path, broken, 0o644); err != nil {
+	home := t.TempDir()
+	path := searchHooksPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ensureSearchHook(workdir); ok {
-		t.Fatal("an unreadable hooks.json must turn grounding off, not be replaced")
-	}
-	if got, _ := os.ReadFile(path); string(got) != string(broken) {
-		t.Fatalf("an unreadable hooks.json must stay untouched, got %s", got)
+	for _, broken := range []string{`{"lint-checker": [`, `["not", "an", "object"]`, `{"a": {}} trailing`} {
+		if err := os.WriteFile(path, []byte(broken), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if ensureSearchHook(home, spool) {
+			t.Fatalf("hooks.json %q must turn grounding off, not be replaced", broken)
+		}
+		if got, _ := os.ReadFile(path); string(got) != broken {
+			t.Fatalf("an unreadable hooks.json must stay untouched, got %s", got)
+		}
 	}
 }
 
-func TestEnsureSearchHookSkipsEmptyWorkdir(t *testing.T) {
+func TestSearchTurnWithoutAccountHomeInstallsNothing(t *testing.T) {
 	useTempStagingDir(t)
 	cwd, _ := os.Getwd()
-	if _, ok := ensureSearchHook(""); ok {
-		t.Fatal("without a workdir the hook must not be installed")
+	turn := startSearchTurn(geminiSearchRequest(), pluginConfig{})
+	defer turn.end()
+	if turn == nil || turn.grounding {
+		t.Fatal("without an account home the turn still runs, with grounding off")
 	}
 	if _, err := os.Stat(filepath.Join(cwd, ".agents", "hooks.json")); err == nil {
 		t.Fatal("the hook must never be written into the process working directory")
 	}
 }
 
-func TestSearchHookCommandCapturesInputIntoSpool(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("command hooks are installed on Unix only")
+func TestSearchTurnIsNilWithoutGoogleSearch(t *testing.T) {
+	useTempStagingDir(t)
+	turn := startSearchTurn(rpcExecutorRequest{Format: "gemini", OriginalRequest: []byte(`{"contents":[]}`)}, pluginConfig{AccountHome: t.TempDir()})
+	if turn != nil {
+		t.Fatal("a request without Google Search must not start a search turn")
 	}
+	turn.setConversation("c")
+	if turn.groundingMetadata() != nil {
+		t.Fatal("a nil turn reports nothing")
+	}
+	turn.end()
+}
+
+func TestSearchHookCommandCapturesInputIntoSpool(t *testing.T) {
+	skipOnWindows(t)
 	root := filepath.Join(t.TempDir(), "it's a spool dir")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -165,15 +253,15 @@ func TestSearchHookCommandCapturesInputIntoSpool(t *testing.T) {
 	previous := stagingDirOverride
 	stagingDirOverride = root
 	t.Cleanup(func() { stagingDirOverride = previous })
-	workdir := t.TempDir()
-	spool, ok := ensureSearchHook(workdir)
-	if !ok {
+	home := t.TempDir()
+	turn := startSearchTurn(geminiSearchRequest(), pluginConfig{AccountHome: home})
+	if turn == nil || !turn.grounding {
 		t.Fatal("hook must install under a staging root with spaces and quotes")
 	}
-	command := searchHookCommand(t, readHooksFile(t, workdir)[searchHookName])
+	command := searchHookCommand(t, hooksMember(t, readHooksMembers(t, searchHooksPath(home)), searchHookName))
 	input := `{"conversationId":"c1","toolCall":{"id":"call_1","name":"search_web","args":{"query":"q"}},"result":"r"}`
 	cmd := exec.Command("sh", "-c", command)
-	cmd.Dir = filepath.Join(workdir, ".agents")
+	cmd.Dir = filepath.Dir(searchHooksPath(home))
 	cmd.Stdin = strings.NewReader(input)
 	out, err := cmd.Output()
 	if err != nil {
@@ -182,16 +270,21 @@ func TestSearchHookCommandCapturesInputIntoSpool(t *testing.T) {
 	if strings.TrimSpace(string(out)) != "{}" {
 		t.Fatalf("hook must answer agy with an empty JSON object, got %q", out)
 	}
-	entries, _ := os.ReadDir(spool)
-	if len(entries) != 1 {
-		t.Fatalf("hook must write exactly one spool file, got %d", len(entries))
+	matches, _ := filepath.Glob(filepath.Join(turn.spool, searchRecordPrefix+"*"))
+	if len(matches) != 1 {
+		t.Fatalf("hook must write exactly one record, got %v", matches)
 	}
-	got, _ := os.ReadFile(filepath.Join(spool, entries[0].Name()))
+	got, _ := os.ReadFile(matches[0])
 	if string(got) != input {
-		t.Fatalf("spool file must hold the hook input verbatim, got %q", got)
+		t.Fatalf("record must hold the hook input verbatim, got %q", got)
 	}
-	if info, _ := entries[0].Info(); info.Mode().Perm()&0o077 != 0 {
-		t.Fatalf("spool file must be private, got %v", info.Mode().Perm())
+	if info, _ := os.Stat(matches[0]); info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("record must be private, got %v", info.Mode().Perm())
+	}
+	turn.setConversation("c1")
+	meta := turn.groundingMetadata()
+	if meta == nil || !reflect.DeepEqual(meta["webSearchQueries"], []string{"q"}) {
+		t.Fatalf("the turn must report what its hook recorded, got %v", meta)
 	}
 }
 
@@ -201,10 +294,7 @@ func TestSearchSpoolSurvivesStagingSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(spool, old, old); err != nil {
-		t.Fatal(err)
-	}
+	backdate(t, spool, 2*time.Hour)
 	path, err := writePromptFile("prompt")
 	if err != nil {
 		t.Fatal(err)
@@ -215,38 +305,126 @@ func TestSearchSpoolSurvivesStagingSweep(t *testing.T) {
 	}
 }
 
-func TestCollectSearchCallsTakesOnlyThisConversation(t *testing.T) {
+func TestCollectSearchCallsTakesThisTurnOfThisConversation(t *testing.T) {
 	useTempStagingDir(t)
 	spool, err := ensureSearchSpoolDir()
 	if err != nil {
 		t.Fatal(err)
 	}
+	earlier := writeSpoolFixture(t, spool, "earlier", "conv-1", "failed turn query", "failed", 1)
+	backdate(t, earlier, time.Minute)
+	since := time.Now().Add(-time.Second)
 	writeSpoolFixture(t, spool, "b", "conv-1", "second query", "second", 7)
 	writeSpoolFixture(t, spool, "a", "conv-1", "first query", "first", 3)
 	other := writeSpoolFixture(t, spool, "c", "conv-2", "other", "other", 1)
 	staleOther := writeSpoolFixture(t, spool, "d", "conv-3", "stale", "stale", 1)
-	old := time.Now().Add(-2 * time.Hour)
-	_ = os.Chtimes(staleOther, old, old)
-	if err := os.WriteFile(filepath.Join(spool, "broken.json"), []byte(`{"conversationId":`), 0o600); err != nil {
+	backdate(t, staleOther, 2*time.Hour)
+	broken := filepath.Join(spool, searchRecordPrefix+"broken")
+	if err := os.WriteFile(broken, []byte(`{"conversationId":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	backdate(t, broken, 2*time.Hour)
+	lock := filepath.Join(spool, searchHooksLockName)
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backdate(t, lock, 2*time.Hour)
 
-	calls := collectSearchCalls(spool, "conv-1")
+	calls := collectSearchCalls(spool, "conv-1", since)
 	want := []searchCall{{Query: "first query", Result: "first", StepIdx: 3}, {Query: "second query", Result: "second", StepIdx: 7}}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("collectSearchCalls = %+v, want %+v", calls, want)
 	}
-	if again := collectSearchCalls(spool, "conv-1"); len(again) != 0 {
+	if _, err := os.Stat(earlier); err == nil {
+		t.Fatal("a record left by an earlier turn of the conversation must be removed, not reported")
+	}
+	if again := collectSearchCalls(spool, "conv-1", since); len(again) != 0 {
 		t.Fatalf("a turn's results must be consumed, the next turn got %+v", again)
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Fatal("results of another conversation must stay for that conversation")
 	}
-	if _, err := os.Stat(staleOther); err == nil {
-		t.Fatal("stale results of an abandoned conversation must be removed")
+	for _, gone := range []string{staleOther, broken} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Fatalf("stale record %s must be removed", filepath.Base(gone))
+		}
 	}
-	if got := collectSearchCalls(spool, ""); got != nil {
-		t.Fatalf("an empty conversation id must collect nothing, got %+v", got)
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatal("the hooks lock file is not a record and must stay")
+	}
+	if got := collectSearchCalls(spool, "", since); got != nil {
+		t.Fatalf("an unknown conversation must collect nothing, got %+v", got)
+	}
+}
+
+func TestFailedSearchTurnLeavesNothingForTheNextTurn(t *testing.T) {
+	skipOnWindows(t)
+	useTempStagingDir(t)
+	cfg := pluginConfig{AccountHome: t.TempDir()}
+	failed := startSearchTurn(geminiSearchRequest(), cfg)
+	record := writeSpoolFixture(t, failed.spool, "f", "conv-7", "failed query", goSearchResult, 2)
+	failed.setConversation("conv-7")
+	failed.end()
+	if _, err := os.Stat(record); err == nil {
+		t.Fatal("a turn that ends without reporting must remove its records")
+	}
+
+	leftover := writeSpoolFixture(t, failed.spool, "g", "conv-7", "unknown-session query", goSearchResult, 3)
+	backdate(t, leftover, time.Second)
+	next := startSearchTurn(geminiSearchRequest(), cfg)
+	next.setConversation("conv-7")
+	if meta := next.groundingMetadata(); meta != nil {
+		t.Fatalf("the next turn must not report an earlier turn's searches, got %v", meta)
+	}
+}
+
+func TestNonGeminiSearchTurnClearsItsRecords(t *testing.T) {
+	useTempStagingDir(t)
+	home := t.TempDir()
+	turn := startSearchTurn(rpcExecutorRequest{Format: "openai", OriginalRequest: googleSearchTools}, pluginConfig{AccountHome: home})
+	if turn == nil || turn.grounding {
+		t.Fatal("a search turn with chat-completions output runs without grounding")
+	}
+	if _, err := os.Stat(searchHooksPath(home)); err == nil {
+		t.Fatal("a turn that cannot carry groundingMetadata must not install the hook")
+	}
+	record := writeSpoolFixture(t, turn.spool, "o", "conv-o", "q", goSearchResult, 1)
+	turn.setConversation("conv-o")
+	if meta := turn.groundingMetadata(); meta != nil {
+		t.Fatalf("chat-completions output must not carry grounding, got %v", meta)
+	}
+	turn.end()
+	if _, err := os.Stat(record); err == nil {
+		t.Fatal("a non-Gemini search turn must still remove its records")
+	}
+}
+
+func TestCountTokensWritesNothingAndAnswersInTheOutputFormat(t *testing.T) {
+	useTempStagingDir(t)
+	home := t.TempDir()
+	payload := []byte(`{"model":"agy/m","messages":[{"role":"user","content":"how many tokens is this"}]}`)
+	for format, field := range map[string]string{"gemini": "totalTokens", "openai": "total_tokens"} {
+		body, _ := json.Marshal(rpcExecutorRequest{Format: format, Model: "agy/m", Payload: payload, OriginalRequest: googleSearchTools, AuthMetadata: map[string]any{"home": home}})
+		raw, err := handleMethod(methodExecutorCountTokens, body)
+		if err != nil {
+			t.Fatalf("%s count_tokens: %v", format, err)
+		}
+		var env struct {
+			OK     bool `json:"ok"`
+			Result struct {
+				Payload []byte `json:"Payload"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+			t.Fatalf("%s: unexpected envelope %s (%v)", format, raw, err)
+		}
+		var counts map[string]int
+		if err := json.Unmarshal(env.Result.Payload, &counts); err != nil || len(counts) != 1 || counts[field] <= 0 {
+			t.Fatalf("%s output must count tokens as {%q: N}, got %s", format, field, env.Result.Payload)
+		}
+	}
+	if _, err := os.Stat(searchHooksPath(home)); err == nil {
+		t.Fatal("count_tokens must not install the search hook")
 	}
 }
 
@@ -274,32 +452,5 @@ func TestBuildGroundingMetadata(t *testing.T) {
 	}
 	if buildGroundingMetadata(nil) != nil {
 		t.Fatal("no searches must give no groundingMetadata")
-	}
-}
-
-func TestResponseGroundingNeedsSearchAndGeminiOutput(t *testing.T) {
-	useTempStagingDir(t)
-	spool, err := ensureSearchSpoolDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	search := []byte(`{"tools":[{"googleSearch":{}}]}`)
-	cases := []struct {
-		name string
-		req  rpcExecutorRequest
-	}{
-		{"openai output", rpcExecutorRequest{Format: "openai", OriginalRequest: search}},
-		{"no search tool", rpcExecutorRequest{Format: "gemini", OriginalRequest: []byte(`{"contents":[]}`)}},
-	}
-	for _, tc := range cases {
-		writeSpoolFixture(t, spool, "x", "conv-9", "q", goSearchResult, 1)
-		if got := responseGrounding(tc.req, "conv-9"); got != nil {
-			t.Fatalf("%s: must not report grounding, got %v", tc.name, got)
-		}
-	}
-	writeSpoolFixture(t, spool, "x", "conv-9", "q", goSearchResult, 1)
-	got := responseGrounding(rpcExecutorRequest{Format: "gemini", OriginalRequest: search}, "conv-9")
-	if got == nil || got["webSearchQueries"] == nil {
-		t.Fatalf("gemini output with googleSearch must report grounding, got %v", got)
 	}
 }

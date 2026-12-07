@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testGroundingJSON = `{"groundingChunks":[{"web":{"title":"go.dev","uri":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/AAA="}},{"web":{"title":"github.com","uri":"https://vertexaisearch.cloud.google.com/grounding-api-redirect/BBB=="}}],"webSearchQueries":["latest go"]}`
@@ -138,10 +139,12 @@ func TestGeminiStreamTextWithGrounding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	turn := &searchTurn{spool: spool, started: time.Now().Add(-time.Minute), grounding: true}
 	writeSpoolFixture(t, spool, "a", "conv-s", "latest go", goSearchResult, 2)
 	out := newChatStream(geminiStreamRequest(), "")
 	events := captureStream(out)
-	out.setGroundingConversation("conv-s")
+	out.reportSearch(turn)
+	turn.setConversation("conv-s")
 	stop := "stop"
 	for _, step := range []struct {
 		delta  map[string]any
@@ -218,5 +221,35 @@ func TestOpenAIStreamKeepsSSEFraming(t *testing.T) {
 	out.finish()
 	if len(*events) != 4 || !strings.HasPrefix((*events)[1], "data: {") || (*events)[2] != "data: [DONE]\n\n" {
 		t.Fatalf("chat-completions output on a translated route must keep SSE framing and [DONE], got %q", *events)
+	}
+}
+
+func TestGeminiStreamCarriesThoughtsAsThoughtParts(t *testing.T) {
+	out := newChatStream(geminiStreamRequest(), "")
+	events := captureStream(out)
+	for _, delta := range []map[string]any{{"reasoning_content": "checking go.dev"}, {"reasoning_content": ""}, {"content": "Go 1.27.4"}} {
+		if err := out.emit(delta, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{
+		`{"candidates":[{"content":{"parts":[],"role":"model"},"index":0}],"model":"agy/m"}`,
+		`{"candidates":[{"content":{"parts":[{"text":"checking go.dev","thought":true}],"role":"model"},"index":0}],"model":"agy/m"}`,
+		`{"candidates":[{"content":{"parts":[{"text":"Go 1.27.4"}],"role":"model"},"index":0}],"model":"agy/m"}`,
+	}
+	if !reflect.DeepEqual(*events, want) {
+		t.Fatalf("thoughts must stream as thought parts, as the host translator does:\n%s", strings.Join(*events, "\n"))
+	}
+}
+
+func TestExecutorOutputCompletionFollowsFormat(t *testing.T) {
+	result := agyResult{Response: "hi", Usage: agyUsage{InputTokens: 3, OutputTokens: 1}}
+	gemini, err := outputFor(rpcExecutorRequest{Format: "gemini", Model: "agy/m"}).completion(rpcExecutorRequest{Format: "gemini", Model: "agy/m"}, result, nil)
+	if err != nil || !strings.HasPrefix(string(gemini), `{"candidates":`) {
+		t.Fatalf("gemini output must render a GenerateContentResponse, got %s (%v)", gemini, err)
+	}
+	chat, err := outputFor(rpcExecutorRequest{Format: "openai", Model: "agy/m"}).completion(rpcExecutorRequest{Format: "openai", Model: "agy/m"}, result, map[string]any{"webSearchQueries": []string{"q"}})
+	if err != nil || !strings.Contains(string(chat), `"object":"chat.completion"`) || strings.Contains(string(chat), "groundingMetadata") {
+		t.Fatalf("chat-completions output must stay a chat completion without grounding, got %s (%v)", chat, err)
 	}
 }

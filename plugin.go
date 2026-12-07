@@ -418,7 +418,7 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		// Token counting must reflect the conversation, not the short handoff that
 		// replaced an oversized prompt.
 		estimated := estimateTokens(promptForTokenCount(req, run))
-		payload, _ := json.Marshal(map[string]int{"total_tokens": estimated})
+		payload := outputFor(req).tokenCount(estimated)
 		return okEnvelope(executorResponse{Payload: payload, Headers: http.Header{"Content-Type": []string{"application/json"}}})
 
 	case methodExecutorHTTPRequest:

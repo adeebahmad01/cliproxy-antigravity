@@ -1073,15 +1073,13 @@ type chatStream struct {
 	keepaliveOnce  sync.Once
 	keepaliveWG    sync.WaitGroup
 
-	req                   rpcExecutorRequest
-	gemini                bool
-	pendingToolCalls      []openAIToolCall
-	groundingConversation string
+	output           executorOutput
+	search           *searchTurn
+	pendingToolCalls []openAIToolCall
 }
 
 func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
 	path, _ := req.Metadata["request_path"].(string)
-	gemini := geminiOutput(req)
 	return &chatStream{
 		streamID:       req.StreamID,
 		completionID:   newCompletionID(),
@@ -1091,18 +1089,17 @@ func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
 		// The OpenAI HTTP handlers frame plain JSON chunks and send [DONE].
 		// Other entrypoints may translate these chunks as SSE, so keep that framing.
 		// Gemini output goes out as bare JSON objects: the host frames them for the client.
-		rawChunks:   gemini || path == "/v1/chat/completions" || path == "/v1/completions",
+		rawChunks:   geminiOutput(req) || path == "/v1/chat/completions" || path == "/v1/completions",
 		emitChunk:   chatStreamEmitChunk,
 		closeStream: chatStreamClose,
-		req:         req,
-		gemini:      gemini,
+		output:      outputFor(req),
 	}
 }
 
-// setGroundingConversation names the agy conversation whose search results the finish chunk reports.
-func (s *chatStream) setGroundingConversation(conversationID string) {
+// reportSearch makes the finish chunk carry the turn's groundingMetadata.
+func (s *chatStream) reportSearch(turn *searchTurn) {
 	s.mu.Lock()
-	s.groundingConversation = conversationID
+	s.search = turn
 	s.mu.Unlock()
 }
 
@@ -1119,16 +1116,9 @@ func (s *chatStream) hasSent() bool {
 }
 
 func (s *chatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any) error {
-	if s.gemini {
-		chunk, ok := s.geminiStreamChunk(delta, finishReason, usage)
-		if !ok {
-			return nil
-		}
-		return s.emitChunk(s.streamID, chunk)
-	}
-	chunk := makeChatChunk(s.completionID, s.created, s.model, delta, finishReason, usage, s.conversationID)
-	if !s.rawChunks {
-		chunk = append(append([]byte("data: "), chunk...), '\n', '\n')
+	chunk, ok := s.output.streamChunk(s, delta, finishReason, usage)
+	if !ok {
+		return nil
 	}
 	return s.emitChunk(s.streamID, chunk)
 }

@@ -572,7 +572,7 @@ func TestACPPlanSessionReuseSkipsHistoricalAttachmentFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeClient := &acpClient{dead: make(chan struct{})}
-	plan1 := &acpPlan{scope: convScope(cfg, opts, false), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfg}
+	plan1 := &acpPlan{scope: convScope(cfg, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfg}
 	plan1.retainConv(&acpConv{client: fakeClient, sessionID: "sess-hist"}, "saw it", nil, false)
 	t.Cleanup(dropAllConvs)
 
@@ -626,7 +626,7 @@ func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T
 	cfgB.Workdir = t.TempDir()
 	opts := agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "xhigh"}
 
-	if convScope(cfgA, opts, false) == convScope(cfgB, opts, false) {
+	if convScope(cfgA, opts) == convScope(cfgB, opts) {
 		t.Fatal("expected convScope to isolate conversations across different workdirs")
 	}
 
@@ -639,7 +639,7 @@ func TestACPFollowUpMediaFailureKeepsRetainedSessionAndWorkdirScope(t *testing.T
 	}
 	var closeBuf bytes.Buffer
 	fakeClient := &acpClient{dead: make(chan struct{}), in: nopWriteCloserBuf{&closeBuf}}
-	plan1 := &acpPlan{scope: convScope(cfgA, opts, false), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfgA}
+	plan1 := &acpPlan{scope: convScope(cfgA, opts), tools: chat1.Tools, messages: chat1.Messages, chatReq: chat1, opts: opts, cfg: cfgA}
 	plan1.retainConv(&acpConv{client: fakeClient, sessionID: "sess-retain"}, "saw it", nil, false)
 	t.Cleanup(dropAllConvs)
 
@@ -825,7 +825,7 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 		in:   nopWriteCloser{},
 		cmd:  &exec.Cmd{},
 	}
-	key := convKey(convScope(cfg, opts, false), nil, priorMsgs)
+	key := convKey(convScope(cfg, opts), nil, priorMsgs)
 	putConv(key, &acpConv{client: client, sessionID: "sess-1"})
 
 	followReq := rpcExecutorRequest{
@@ -908,7 +908,7 @@ func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
 		in:   nopWriteCloser{},
 		cmd:  &exec.Cmd{},
 	}
-	putConv(convKey(convScope(cfg, opts, false), nil, priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
+	putConv(convKey(convScope(cfg, opts), nil, priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
 
 	blob := strings.Repeat("y", 30000)
 	req := rpcExecutorRequest{

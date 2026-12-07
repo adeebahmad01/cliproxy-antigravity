@@ -238,9 +238,9 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (st
 	return fileHandoffPromptFor(path, text, tools > 0), nil
 }
 
-func convScope(cfg pluginConfig, opts agyOptions, webSearch bool) string {
+func convScope(cfg pluginConfig, opts agyOptions) string {
 	scope := cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
-	if webSearch {
+	if opts.WebSearch {
 		scope += "\x00web-search"
 	}
 	return scope
@@ -251,11 +251,8 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if err != nil {
 		return nil, err
 	}
-	if chatReq.WebSearch && geminiOutput(req) {
-		ensureSearchHook(cfg.Workdir)
-	}
 	plan := &acpPlan{
-		scope:    convScope(cfg, opts, chatReq.WebSearch),
+		scope:    convScope(cfg, opts),
 		tools:    chatReq.Tools,
 		messages: chatReq.Messages,
 		chatReq:  chatReq,
