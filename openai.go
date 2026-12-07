@@ -190,6 +190,13 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 				for _, key := range slices.Sorted(maps.Keys(args)) {
 					text := string(args[key])
 					_ = json.Unmarshal(args[key], &text)
+					// Add a formatting newline where replay would otherwise lose one.
+					if strings.HasPrefix(text, "\n") || strings.HasPrefix(text, "\r\n") {
+						text = "\n" + text
+					}
+					if strings.HasSuffix(text, "\n") {
+						text += "\n"
+					}
 					b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
 				}
 				b.WriteString("</invoke>\n")
@@ -216,8 +223,8 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	}
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
 	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
-	b.WriteString("String and scalar parameters are written as is, without quoting or escaping; lists and objects use JSON.\n")
-	b.WriteString("Parameter opening and closing tags are reserved; do not include them in parameter values.\n")
+	b.WriteString("Write strings without quoting or escaping. Use JSON for lists and objects, and for scalars only if the schema rules out strings. One line break next to each parameter tag is removed.\n")
+	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
@@ -640,7 +647,7 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 }
 
 func parseInvokes(body string, tools []json.RawMessage, names []string) []openAIToolCall {
-	types := map[string]map[string]json.RawMessage{}
+	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
 			Function struct {
@@ -649,7 +656,7 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 			}
 		}
 		_ = json.Unmarshal(raw, &tool)
-		types[tool.Function.Name] = tool.Function.Parameters.Properties
+		propertiesByTool[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
 	var calls []openAIToolCall
 	for body = strings.TrimSpace(body); body != ""; body = strings.TrimSpace(body) {
@@ -668,16 +675,22 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 			if param == nil {
 				return nil
 			}
+			key := param[1]
+			schema, declared := propertiesByTool[name][key]
+			if _, duplicate := args[key]; !declared || duplicate {
+				return nil
+			}
 			// Use the first terminator; never backtrack to a later tag to make
 			// a malformed parameter or call look valid.
 			valueText, rest, closed := strings.Cut(body[len(param[0]):], "</parameter>")
-			if _, duplicate := args[param[1]]; !closed || duplicate || strings.Contains(valueText, "<parameter ") {
+			if !closed || strings.Contains(valueText, "<parameter ") {
 				return nil
 			}
 			body = strings.TrimSpace(rest)
-			args[param[1]] = valueText
+			valueText = trimParameterLineBreaks(valueText)
+			args[key] = valueText
 			value := strings.TrimSpace(valueText)
-			kinds := parameterSchemaKinds(types[name][param[1]])
+			kinds := parameterSchemaKinds(schema)
 			var kind parameterKinds
 			if value != "" {
 				kind = parameterJSONKind(value[0])
@@ -688,8 +701,8 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 			if kinds&parameterContainer != 0 && kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
 				return nil
 			}
-			if valid && kind != parameterString && (kinds&parameterString == 0 || kinds&kind&parameterContainer != 0) {
-				args[param[1]] = json.RawMessage(value)
+			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {
+				args[key] = json.RawMessage(value)
 			}
 		}
 		body = body[len("</invoke>"):]
@@ -698,6 +711,19 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
 	return calls
+}
+
+// Trim a single formatting line break at each edge, leaving other whitespace intact.
+func trimParameterLineBreaks(text string) string {
+	if rest, ok := strings.CutPrefix(text, "\r\n"); ok {
+		text = rest
+	} else {
+		text = strings.TrimPrefix(text, "\n")
+	}
+	if rest, ok := strings.CutSuffix(text, "\r\n"); ok {
+		return rest
+	}
+	return strings.TrimSuffix(text, "\n")
 }
 
 type parameterKinds uint8
@@ -725,13 +751,13 @@ func parameterJSONKind(first byte) parameterKinds {
 }
 
 // parameterSchemaKinds looks only at top-level shape hints for decoding. It
-// doesn't check required fields, literal matches, or nested values.
+// doesn't resolve references or validate required fields, literals, or nested values.
 func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 	var s struct {
-		Type         any
-		Enum         []json.RawMessage
-		Const        json.RawMessage
-		AnyOf, OneOf []json.RawMessage
+		Type                any
+		Enum                []json.RawMessage
+		Const               json.RawMessage
+		AnyOf, OneOf, AllOf []json.RawMessage
 	}
 	if json.Unmarshal(raw, &s) != nil {
 		return parameterUnspecified
@@ -745,8 +771,10 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 			kinds |= parameterObject
 		case "array":
 			kinds |= parameterArray
-		default:
+		case "number", "integer", "boolean", "null":
 			kinds |= parameterOther
+		default:
+			kinds |= parameterUnspecified
 		}
 	}
 	switch types := s.Type.(type) {
@@ -760,16 +788,31 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 	}
 	// An explicit type remains a constraint even when a subschema
 	// doesn't declare its own type.
-	if kinds != 0 {
-		return kinds
-	}
-	for _, literal := range append(s.Enum, s.Const) {
-		if len(literal) > 0 {
-			kinds |= parameterJSONKind(literal[0])
+	if kinds == 0 {
+		for _, literal := range append(s.Enum, s.Const) {
+			if len(literal) > 0 {
+				kinds |= parameterJSONKind(literal[0])
+			}
+		}
+		for _, branch := range append(s.AnyOf, s.OneOf...) {
+			kinds |= parameterSchemaKinds(branch)
 		}
 	}
-	for _, branch := range append(s.AnyOf, s.OneOf...) {
-		kinds |= parameterSchemaKinds(branch)
+	if kinds == 0 {
+		kinds = parameterUnspecified
+	}
+	// Unlike a union, every allOf branch applies. A branch without a
+	// known kind doesn't narrow the other branches' type constraints.
+	for _, branch := range s.AllOf {
+		required := parameterSchemaKinds(branch)
+		if required&parameterUnspecified != 0 {
+			continue
+		}
+		if kinds&parameterUnspecified != 0 {
+			kinds = required
+		} else {
+			kinds &= required
+		}
 	}
 	if kinds == 0 {
 		return parameterUnspecified
