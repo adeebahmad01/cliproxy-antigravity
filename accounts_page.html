@@ -328,7 +328,10 @@
         el('div', { class: 'row' }, toggle, remove)),
       groups.children.length ? groups : null,
       acc.fetched_at && !acc.error ? el('div', { class: 'meta' }, 'Limits checked ' + new Date(acc.fetched_at).toLocaleString()) : null,
-      acc.error ? el('div', { class: 'err' },
+      acc.code === 'agy_validation_required' ? el('div', { class: 'err' },
+        'Verify your account to continue. ',
+        !hideEmail && acc.verification_url ? el('a', { href: acc.verification_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null)
+      : acc.error ? el('div', { class: 'err' },
         groups.children.length ? 'Could not refresh limits. Showing previous values. ' : 'Account details unavailable. ',
         hideEmail ? '' : acc.error) : null);
   }
