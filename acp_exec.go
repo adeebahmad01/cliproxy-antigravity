@@ -230,26 +230,31 @@ func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg plugin
 	if droppable < 1 {
 		return "", 0, nil
 	}
-	build := func(drop int) (string, error) {
+	build := func(drop int) (string, int, error) {
+		// Never start the kept tail on tool results whose tool call was dropped; drop them too.
+		for head+drop < len(msgs)-1 && canonRole(msgs[head+drop].Role) == "tool" {
+			drop++
+		}
 		note, err := json.Marshal(fmt.Sprintf("[%d earlier messages were omitted here to fit the agy input limit. The newest messages follow in full.]", drop))
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		trimmed := chatReq
 		trimmed.Messages = append(append(append([]chatMessage(nil), msgs[:head]...), chatMessage{Role: "user", Content: note}), msgs[head+drop:]...)
 		var none []acpPromptBlock
-		return buildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none)
+		text, err := buildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none)
+		return text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.
 	best, bestDrop := "", 0
 	for lo, hi := 1, droppable; lo <= hi; {
 		mid := (lo + hi) / 2
-		text, err := build(mid)
+		text, dropped, err := build(mid)
 		if err != nil {
 			return "", 0, err
 		}
 		if len(text) <= limit {
-			best, bestDrop, hi = text, mid, mid-1
+			best, bestDrop, hi = text, dropped, mid-1
 		} else {
 			lo = mid + 1
 		}

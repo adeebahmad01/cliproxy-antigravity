@@ -1050,3 +1050,35 @@ func TestACPTrimFallsBackToStagingWhenHeadDoesNotFit(t *testing.T) {
 		t.Fatal("the staged file should hold the full, untrimmed prompt")
 	}
 }
+
+// The kept tail never starts with tool results whose assistant tool call was dropped.
+func TestACPTrimDoesNotOrphanToolResults(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 60000
+	cfg.MaxPromptAction = promptActionTrim
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"user","content":"the task"}`
+	for i := 0; i < 6; i++ {
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":null,"tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d %s"}`, i, i, i, big)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	p := trimTestPlan(t, cfg, `{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`],
+		"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(p.staged) != 0 || !strings.Contains(text, "omitted") || !strings.Contains(text, "NEWEST REQUEST") {
+		t.Fatalf("expected an inline trimmed prompt, staged=%v", p.staged)
+	}
+	// The first message after the omission note must not be a tool result.
+	after := text[strings.Index(text, "omitted"):]
+	next := strings.Index(after, " role=")
+	if next < 0 || strings.HasPrefix(after[next:], " role=tool") {
+		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
+	}
+}
