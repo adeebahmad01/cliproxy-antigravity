@@ -1084,3 +1084,37 @@ func waitForClose(t *testing.T, buf *syncBuf, sessionID string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A fresh session whose full prompt was staged never saw the history inline, so an empty reply
+// closes it instead of keeping it for a retry that would continue without the history.
+func TestACPEmptyReplyAfterStagedFullPromptClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	big := strings.Repeat("x", 30000)
+	plan, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon", Payload: []byte(`{"model":"agy/gemini-4-neon","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next step"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if plan.reuse != nil || len(plan.staged) != 1 {
+		t.Fatalf("expected a staged full prompt on a fresh session, reuse=%v staged=%v", plan.reuse, plan.staged)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	plan.retainConv(&acpConv{client: client, sessionID: "sess-staged"}, "", nil, false)
+	waitForClose(t, buf, "sess-staged")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("kept %d sessions after an empty reply to a staged full prompt", n)
+	}
+}

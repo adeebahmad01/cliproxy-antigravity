@@ -273,7 +273,10 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		// Closing the session would make the client's retry replay the whole history. Keep it for an
 		// exact retry of this turn only: a different follow-up must not continue a session that has
 		// already seen this turn. A first turn has no history worth keeping and is closed as before.
-		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 {
+		// A fresh session whose full prompt was staged holds only the file handoff, not the history
+		// (agy may never have read the file), so it cannot continue the conversation either.
+		fullPromptStaged := p.reuse == nil && len(p.staged) > 0
+		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 && !fullPromptStaged {
 			key := retryKey(p.scope, p.tools, p.messages)
 			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": key[:12], "n": len(p.messages)})
 			putConv(key, conv)
