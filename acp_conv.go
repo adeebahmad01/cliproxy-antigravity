@@ -402,7 +402,7 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		}
 	}
 	if hasTools {
-		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a <function_calls> block as instructed earlier.]\n")
 	}
 	return b.String(), nil
 }
@@ -414,7 +414,7 @@ func followUpHandoffPrompt(path, staged string, hasTools bool) string {
 	writeReadPlan(&b, path, staged)
 	b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
 	if hasTools {
-		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the fenced tool_calls JSON block as instructed earlier.\n")
+		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the <function_calls> block as instructed earlier.\n")
 	} else {
 		b.WriteString("Then continue the conversation from those messages and answer directly without leaving the reply empty.\n")
 	}

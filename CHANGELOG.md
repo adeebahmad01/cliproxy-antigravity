@@ -4,6 +4,15 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks. The plugin builds the JSON from the schema, keeping values as text when their type is unclear and stripping at most one line break from each edge.
+- Duplicate or undeclared parameters, and values that aren't valid JSON of a type the schema requires, leave the whole reply as text. Prior calls whose arguments aren't valid JSON are replayed verbatim. Parameter tags are reserved and have no escape syntax: text that resembles another declared parameter can still be parsed as one.
+
+### Removed
+
+- The model-side JSON tool-call parser (bare and `tool_calls`-fenced JSON). Start a fresh ACP session if a session primed before the upgrade keeps emitting the old format: those calls now appear as text. The client API still returns standard JSON `tool_calls`.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

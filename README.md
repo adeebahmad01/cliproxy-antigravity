@@ -215,6 +215,8 @@ When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[
 
 The client application can execute the function and pass the result back with `role: "tool"`.
 
+The model emits an internal `<function_calls>` block; the client API still uses JSON. Parameter names must be listed in the tool's `parameters.properties` and may appear only once per call. Duplicate or undeclared parameters, and values that aren't valid JSON of a type the schema requires (such as `oops` for an `integer`), leave the entire reply as plain text. Parameter tags are reserved: there is no way to escape a literal `</parameter>` inside a value, and text that looks like a second declared parameter can be interpreted as one. One leading and one trailing line break (LF or CRLF) are removed from each value; other whitespace is preserved in string values.
+
 ### Conversation Resumption
 
 On `/v1/chat/completions`, save the `conversation_id` returned in the JSON response or in the final stream chunk. Pass it back in the JSON body or via `X-AGY-Conversation-ID` to resume on the same account:
