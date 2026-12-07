@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -683,11 +684,11 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false)
+	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false)
 	if strings.Contains(withoutTools, "tool_calls") {
 		t.Fatalf("did not expect tool_calls instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true)
+	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true)
 	if !strings.Contains(withTools, "tool_calls") {
 		t.Fatalf("expected tool_calls instructions when hasTools=true: %s", withTools)
 	}
@@ -741,14 +742,59 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	if !strings.Contains(string(mustHandoff(t)), "Do not read any other file") {
+	if !strings.Contains(fileHandoffPromptFor(filepath.Join(promptStagingDir(), "prompt_x.txt"), "hi\n", true), "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
 }
 
-func mustHandoff(t *testing.T) string {
-	t.Helper()
-	return fileHandoffPrompt(filepath.Join(promptStagingDir(), "prompt_x.txt"), 1234)
+// The handoff lists read_file ranges that cover every line once, each within agy's per-call limits.
+func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 3000; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", i%300))
+	}
+	long := strings.Repeat("y", 100000)
+	text := b.String() + long + "\n" + "tail\n"
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+
+	next, longParts := 1, 0
+	for _, c := range stagedReadChunks(text) {
+		if c.start == 3001 {
+			if c.end != 3001 || c.offset != longParts*agyReadMaxBytes {
+				t.Fatalf("unexpected split chunk %+v", c)
+			}
+			longParts++
+			if c.offset+agyReadMaxBytes >= len("3001: ")+len(long)+1 {
+				next = c.start + 1
+			}
+			continue
+		}
+		if c.start != next || c.end < c.start || c.end-c.start+1 > agyReadMaxLines {
+			t.Fatalf("chunk %+v does not continue at line %d within %d lines", c, next, agyReadMaxLines)
+		}
+		size := 0
+		for n := c.start; n <= c.end; n++ {
+			size += len(fmt.Sprint(n)) + 2 + len(lines[n-1]) + 1
+		}
+		if size > agyReadMaxBytes {
+			t.Fatalf("chunk %+v renders %d bytes, over %d", c, size, agyReadMaxBytes)
+		}
+		next = c.end + 1
+	}
+	if next != len(lines)+1 || longParts != 3 {
+		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
+	}
+	handoff := fileHandoffPromptFor("/tmp/p.txt", text, true)
+	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
+		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
+	}
+	if followUp := followUpHandoffPrompt("/tmp/p.txt", text, true); !strings.Contains(followUp, "StartLine=3001 EndLine=3001 ByteOffset=92160") {
+		t.Fatalf("follow-up handoff misses the explicit read plan:\n%s", followUp)
+	}
+	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
+	if handoff := fileHandoffPromptFor("/tmp/p.txt", huge, true); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
+	}
 }
 
 // count_tokens must reflect the conversation, not the short handoff.
