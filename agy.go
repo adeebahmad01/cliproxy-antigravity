@@ -64,6 +64,7 @@ type agyOptions struct {
 	ConversationID  string
 	ReasoningEffort string
 	HasTools        bool
+	WebSearch       bool
 }
 
 type processRegistry struct {
@@ -1049,6 +1050,7 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
+		WebSearch:       requestsGoogleSearch(req.OriginalRequest),
 	}, requestedModel
 }
 
@@ -1552,7 +1554,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req)
 	if err != nil {
 		return agyExecution{}, err
 	}
@@ -1606,13 +1608,16 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
 			return executorResponse{}, err
 		}
+		search := startSearchTurn(req, cfg)
+		defer search.end()
 		result, stagedBytes, err := executeNonStreamACP(req, cfg, opts)
+		search.setConversation(result.ConversationID)
 		if err != nil {
 			return executorResponse{}, err
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+		payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 		if err != nil {
 			var pe *pluginError
 			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1644,17 +1649,20 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 		return executorResponse{}, err
 	}
+	search := startSearchTurn(req, cfg)
+	defer search.end()
 	result, _, err := runAgyJSON(cfg, opts, run.prompt)
 	if run.cleanup != nil {
 		run.cleanup()
 	}
+	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
+	search.setConversation(run.session.NativeID)
 	if err != nil {
 		return executorResponse{}, err
 	}
-	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
 
-	payload, err := makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+	payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 	if err != nil {
 		var pe *pluginError
 		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
@@ -1722,9 +1730,14 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	session := run.session
 	out := newChatStream(req, session.clientID())
 	defer out.stopKeepalive()
+	search := startSearchTurn(req, cfg)
+	defer search.end()
+	search.setConversation(session.NativeID)
+	out.reportSearch(search)
 	updateConversationID := func(nativeID string) {
 		if nativeID = strings.TrimSpace(nativeID); nativeID != "" && nativeID != session.NativeID {
 			session.NativeID = nativeID
+			search.setConversation(nativeID)
 			out.setConversationID(session.clientID())
 		}
 	}
@@ -1846,13 +1859,11 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 
 	fullResponse := terminal.Response
-	if fullResponse == "" {
+	if strings.TrimSpace(fullResponse) == "" {
 		fullResponse = streamedText.String()
 	}
 
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
-	toolCalls = normalizeToolCalls(toolCalls, declaredToolNames(req.Payload))
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
@@ -1863,7 +1874,18 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		}
 		return
 	}
-	if opts.HasTools && isToolCall {
+	// The final result may complete the held deltas or trim their outer
+	// whitespace, but cannot change their content or replace delivered text.
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if opts.HasTools && emittedLen == 0 {
+		final := strings.TrimSpace(fullResponse)
+		held := strings.TrimLeftFunc(streamedText.String(), unicode.IsSpace)
+		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
+			toolCalls, isToolCall = parseToolCalls(final, declaredTools(req.Payload))
+		}
+	}
+	if isToolCall {
 		// Emit tool_calls delta chunk
 		if err := emit(map[string]any{
 			"tool_calls": toolCalls,
@@ -1888,14 +1910,10 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 
-	// If it was buffered thinking it was a tool call but turned out not to be
-	if streamedText.Len() > emittedLen {
-		if err := emit(map[string]any{"content": streamedText.String()[emittedLen:]}, nil, nil); err != nil {
-			out.closeError(err)
-			return
-		}
-	} else if streamedText.Len() == 0 && terminal.Response != "" {
-		if err := emit(map[string]any{"content": terminal.Response}, nil, nil); err != nil {
+	// Flush the full result if held, or only its unsent suffix if it extends
+	// text already delivered. An inconsistent final cannot retract that text.
+	if pending, extends := strings.CutPrefix(fullResponse, streamedText.String()[:emittedLen]); extends && pending != "" {
+		if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}
@@ -1923,8 +1941,6 @@ const (
 	toolPrefixNone
 )
 
-var toolCallMarkers = []string{"```tool_calls", "```json", "[", "{"}
-
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`").
 func toolCallPrefixState(text string) toolPrefixState {
@@ -1933,11 +1949,11 @@ func toolCallPrefixState(text string) toolPrefixState {
 		return toolPrefixPending
 	}
 	pending := false
-	for _, marker := range toolCallMarkers {
-		if strings.HasPrefix(trimmed, marker) {
+	for _, wrapper := range toolCallWrappers {
+		if strings.HasPrefix(trimmed, wrapper.open) {
 			return toolPrefixMatch
 		}
-		if strings.HasPrefix(marker, trimmed) {
+		if strings.HasPrefix(wrapper.open, trimmed) {
 			pending = true
 		}
 	}
