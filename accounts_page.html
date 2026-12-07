@@ -110,6 +110,9 @@
     <div id="addStatus" class="meta" role="status" style="margin-top:8px"></div>
   </div>
 
+  <div id="emailSearchRow" class="row hidden">
+    <input id="emailSearch" type="search" aria-label="Search accounts by email" placeholder="Search by email" autocomplete="off" spellcheck="false">
+  </div>
   <p id="summary" class="summary" role="status"></p>
   <div id="accounts" class="accounts"></div>
   <div id="pager" class="pager hidden" role="navigation" aria-label="Account pages"></div>
@@ -365,6 +368,7 @@
 
   function render() {
     const list = $('accounts');
+    $('emailSearchRow').classList.toggle('hidden', hideEmail || disconnected || !report);
     $('accessNote').classList.toggle('hidden', !disconnected);
     $('addBtn').disabled = disconnected || mutating || Boolean(login);
     $('refreshBtn').disabled = disconnected || loading || mutating;
@@ -377,7 +381,9 @@
       list.replaceChildren();
       return;
     }
-    const { accounts, tracking } = report;
+    const { accounts: allAccounts, tracking } = report;
+    const query = hideEmail ? '' : $('emailSearch').value.trim().toLowerCase();
+    const accounts = query ? allAccounts.filter((account) => (account.email || '').toLowerCase().includes(query)) : allAccounts;
     const disabled = accounts.filter((account) => account.disabled).length;
     const enabled = accounts.filter((account) => !account.disabled && account.signed_in).length;
     const totalPages = Math.max(1, Math.ceil(accounts.length / pageSize));
@@ -392,7 +398,7 @@
       : '';
     list.replaceChildren(...(accounts.length
       ? visible.map((acc, index) => accountCard(acc, start + index))
-      : [el('div', { class: 'empty-state' }, 'No Antigravity accounts yet. Click “Add account” to sign one in.')]));
+      : [el('div', { class: 'empty-state' }, query ? 'No accounts match that email.' : 'No Antigravity accounts yet. Click “Add account” to sign one in.')]));
     renderPager(accounts.length, totalPages);
   }
 
@@ -659,8 +665,16 @@
     }
   }
 
+  $('emailSearch').addEventListener('input', () => {
+    page = 1;
+    render();
+  });
   $('privacyToggle').addEventListener('change', () => {
     hideEmail = $('privacyToggle').checked;
+    if (hideEmail) {
+      $('emailSearch').value = '';
+      page = 1;
+    }
     try { localStorage.setItem(PRIVACY_STORE, hideEmail ? '1' : '0'); } catch (_) {}
     renderMessage();
     render();
