@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,36 @@ const (
 	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. Answer from them, and never leave the reply empty.\n\n"
 )
 
+// bridgePreamble opens a prompt that starts a fresh agy session.
+func bridgePreamble(staged, media bool) string {
+	policy := bridgeReadPolicy
+	switch {
+	case staged && media:
+		policy = bridgeReadPolicyStagedMedia
+	case staged:
+		policy = bridgeReadPolicyStaged
+	case media:
+		policy = bridgeReadPolicyMedia
+	}
+	return "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
+		"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
+		policy
+}
+
+// withStagedPreamble lets a prompt that was built once (building fetches ACP attachments) be staged.
+func withStagedPreamble(prompt string) string {
+	for _, media := range []bool{false, true} {
+		if rest, ok := strings.CutPrefix(prompt, bridgePreamble(false, media)); ok {
+			return bridgePreamble(true, media) + rest
+		}
+	}
+	// A resumed media turn starts with the read policy alone.
+	if rest, ok := strings.CutPrefix(prompt, bridgeReadPolicyMedia); ok {
+		return bridgeReadPolicyStagedMedia + rest
+	}
+	return prompt
+}
+
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
 	// Auxiliary builds (token counting, previews) must not pin staged media.
 	var mediaRefs []string
@@ -167,18 +198,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	var b strings.Builder
 	if convID == "" {
-		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
-		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		switch {
-		case staged && requestHasMedia(req):
-			b.WriteString(bridgeReadPolicyStagedMedia)
-		case staged:
-			b.WriteString(bridgeReadPolicyStaged)
-		case requestHasMedia(req):
-			b.WriteString(bridgeReadPolicyMedia)
-		default:
-			b.WriteString(bridgeReadPolicy)
-		}
+		b.WriteString(bridgePreamble(staged, requestHasMedia(req)))
 	} else if requestHasMedia(req) {
 		if staged {
 			b.WriteString(bridgeReadPolicyStagedMedia)
@@ -264,6 +284,9 @@ func promptStagingDir() string {
 // stagingDirOverride lets tests isolate the staging root.
 var stagingDirOverride string
 
+// activeStagedDirs holds the turn directories still in use, which the sweep must not remove.
+var activeStagedDirs sync.Map
+
 // ensurePrivateStagingDir creates the staging root and refuses to use one another
 // local user could control. MkdirAll keeps an existing directory's mode and owner,
 // so a shared /tmp entry created first by someone else would otherwise be accepted.
@@ -294,11 +317,15 @@ func writePromptFile(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Sweep directories left behind by a crashed turn.
+	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
 	if entries, readErr := os.ReadDir(base); readErr == nil {
 		for _, entry := range entries {
+			stale := filepath.Join(base, entry.Name())
+			if _, active := activeStagedDirs.Load(stale); active {
+				continue
+			}
 			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+				_ = os.RemoveAll(stale)
 			}
 		}
 	}
@@ -322,6 +349,7 @@ func writePromptFile(prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
+	activeStagedDirs.Store(filepath.Dir(path), struct{}{})
 	return path, nil
 }
 
@@ -331,6 +359,7 @@ func removeStagedPrompt(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
+	activeStagedDirs.Delete(dir)
 	// Only clean up directories this plugin created.
 	if filepath.Dir(dir) == promptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
 		_ = os.RemoveAll(dir)
@@ -339,15 +368,67 @@ func removeStagedPrompt(path string) {
 	_ = os.Remove(path)
 }
 
-// fileHandoffPrompt is the short inline prompt sent when the request is staged.
-func fileHandoffPrompt(path string, promptBytes int) string {
-	return fileHandoffPromptFor(path, promptBytes, true)
+// agy's read_file returns at most this many lines, or this many bytes of the range rendered as "N: line".
+const (
+	agyReadMaxLines = 800
+	agyReadMaxBytes = 46080
+)
+
+type readChunk struct{ start, end, offset int }
+
+// stagedReadChunks splits text into read_file ranges that each fit one call, so agy can read the
+// whole file in one round of parallel calls. A line too long for one call is read by ByteOffset.
+func stagedReadChunks(text string) []readChunk {
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	var chunks []readChunk
+	start, size := 1, 0
+	for i, line := range lines {
+		n := i + 1
+		rendered := len(strconv.Itoa(n)) + 2 + len(line) + 1
+		if size > 0 && (size+rendered > agyReadMaxBytes || n-start >= agyReadMaxLines) {
+			chunks = append(chunks, readChunk{start, n - 1, 0})
+			start, size = n, 0
+		}
+		if rendered > agyReadMaxBytes {
+			for off := 0; off < rendered-1; off += agyReadMaxBytes {
+				chunks = append(chunks, readChunk{n, n, off})
+			}
+			start = n + 1
+			continue
+		}
+		size += rendered
+	}
+	if size > 0 {
+		chunks = append(chunks, readChunk{start, len(lines), 0})
+	}
+	return chunks
 }
 
-func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
+// maxReadPlanCalls keeps the listed plan far below agy's inline prompt limit; it covers about 2.9 MB.
+const maxReadPlanCalls = 64
+
+// writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
+func writeReadPlan(b *strings.Builder, path, text string) {
+	chunks := stagedReadChunks(text)
+	if len(chunks) > maxReadPlanCalls {
+		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+		return
+	}
+	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
+	for _, c := range chunks {
+		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
+		if c.offset > 0 {
+			fmt.Fprintf(b, " ByteOffset=%d", c.offset)
+		}
+		b.WriteByte('\n')
+	}
+}
+
+// fileHandoffPromptFor is the short inline prompt sent when the request is staged.
+func fileHandoffPromptFor(path, staged string, hasTools bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged)
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")

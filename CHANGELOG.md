@@ -8,6 +8,35 @@ All notable changes to this project will be documented here.
 
 - Audio, video, and file attachments (`input_audio`, `video_url`, `input_video`, `file`, `input_file`): media requests are routed to `print` mode, the attachment is staged under the workdir, and `agy` reads the `@path` mention natively. The prompt policy only permits reading those staged paths, so no external decoder or transcription dependency is needed.
 
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking (#50).
+- `max_prompt_action: trim`: in `mode: acp`, a full prompt over `max_prompt_bytes` drops the oldest middle messages (after the system messages and the first user message) and marks the gap, so the newest messages stay complete without a staged-file read. When trimming cannot fit, or the request has attachments, the full prompt is staged; follow-ups and `mode: print` stage too (#71, based on #48 by @Skeptomenos).
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl` and `acp_session_cache_size` for `mode: acp` session reuse (defaults unchanged: `30m`, `30m`, `256`). Long agent loops can keep their session through long tool runs, and one-shot tool-less turns can expire quickly instead of crowding agent sessions out of the cache. A lowered cache size applies immediately (#69, based on #47 by @Skeptomenos).
+
+### Changed
+
+- A staged prompt is now read in one round: the handoff lists every `read_file` range the file needs and asks `agy` to issue them in parallel, in both modes and for staged ACP follow-ups. Before, `agy` read a chunk, looked at it, then read the rest, which took 2–3 model round trips (#67).
+
+### Fixed
+
+- `mode: acp`: an empty assistant reply no longer closes the session of a conversation with history. The session is kept under the whole submitted turn, so the client's exact retry continues it (the turn's messages are resent with a short note) instead of replaying the whole history. A different follow-up that shares the same history does not continue it (#70, based on #46 by @Skeptomenos).
+- `mode: acp` no longer resumes a session that sat idle past its TTL when nothing else had swept the cache; expiry is now checked on lookup, and expired sessions are closed outside the cache lock (#69).
+
+## [0.8.0] - 2026-12-05
+
+### Changed
+
+- Fetch account quotas with the official `agy usage --json` command. Older CLI builds that reject the subcommand fall back to the read-only `/usage` command.
+
+### Fixed
+
+- `mode: acp` now honors `max_prompt_action: stage` (the default): a prompt over `max_prompt_bytes` is written to a private file that `agy` reads in full, instead of being sent inline where `agy` drops its tail and with it the newest user message. A reused session stays reused, and only its new messages are staged. Non-streaming responses report the staged size like `mode: print` (#52).
+- The cleanup of abandoned staged prompts no longer removes the file of a turn that is still running, which could happen to turns longer than one hour (`print_timeout` above `1h`) in both modes.
+- Model metadata now reports the effort levels advertised by each model’s agy variants (#54).
+
 ## [0.7.1] - 2026-11-26
 
 ### Fixed
