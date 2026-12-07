@@ -103,6 +103,15 @@ func putConv(key string, c *acpConv) {
 	}
 	acpConvs.m[key] = c
 	evict = append(evict, sweepConvsLocked(c, now)...)
+	evict = append(evict, trimConvsLocked(limit)...)
+	acpConvs.Unlock()
+	closeConvs(evict)
+}
+
+// trimConvsLocked evicts the least recently used sessions until at most limit remain.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func trimConvsLocked(limit int) []*acpConv {
+	var evict []*acpConv
 	for len(acpConvs.m) > limit {
 		oldestKey := ""
 		var oldest *acpConv
@@ -114,6 +123,17 @@ func putConv(key string, c *acpConv) {
 		delete(acpConvs.m, oldestKey)
 		evict = append(evict, oldest)
 	}
+	return evict
+}
+
+// shrinkConvCache applies a lowered acp_session_cache_size right away instead of at the next insertion.
+// setConfig calls it after releasing configState, passing the new limit.
+func shrinkConvCache(limit int) {
+	if limit <= 0 {
+		return
+	}
+	acpConvs.Lock()
+	evict := trimConvsLocked(limit)
 	acpConvs.Unlock()
 	closeConvs(evict)
 }

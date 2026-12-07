@@ -1079,3 +1079,30 @@ func TestACPSessionCacheSizeFollowsConfig(t *testing.T) {
 		t.Fatalf("cache holds %d sessions, want 16", n)
 	}
 }
+
+// Lowering acp_session_cache_size trims the cache at once, without waiting for another insertion.
+func TestACPLoweredCacheSizeAppliesImmediately(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	cfg := prev
+	cfg.ACPSessionCacheSize = 256
+	setConfig(cfg)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	for i := 0; i < 20; i++ {
+		putConv(fmt.Sprintf("k-%d", i), &acpConv{client: client, sessionID: fmt.Sprintf("s-%d", i)})
+		time.Sleep(time.Millisecond) // distinct lastUsed so the LRU order is deterministic
+	}
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	_, oldestLeft := acpConvs.m["k-0"]
+	_, newestLeft := acpConvs.m["k-19"]
+	acpConvs.Unlock()
+	if n != 16 || oldestLeft || !newestLeft {
+		t.Fatalf("after lowering the cap: %d sessions, oldest kept=%v, newest kept=%v", n, oldestLeft, newestLeft)
+	}
+	waitForClose(t, buf, `"s-0"`)
+}

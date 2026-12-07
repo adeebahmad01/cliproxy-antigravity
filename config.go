@@ -99,6 +99,9 @@ func setConfig(cfg pluginConfig) {
 	if len(detached) > 0 {
 		closeDetachedACP(detached)
 	}
+	if cfg.ACPSessionCacheSize < old.ACPSessionCacheSize {
+		shrinkConvCache(cfg.ACPSessionCacheSize)
+	}
 	invalidateModels()
 	invalidateLimits()
 }
