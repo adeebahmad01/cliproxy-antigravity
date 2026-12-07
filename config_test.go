@@ -137,12 +137,18 @@ func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
 	if !cfg.AutoDisableTOS {
 		t.Fatal("auto_disable_tos should default to true")
 	}
-	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\n"))
+	if cfg.AutoDisableInvalidLicense {
+		t.Fatal("auto_disable_invalid_license must default to false")
+	}
+	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\nauto_disable_invalid_license: true\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AutoDisableTOS {
-		t.Fatal("auto_disable_tos should be false")
+	if cfg.AutoDisableTOS || !cfg.AutoDisableInvalidLicense {
+		t.Fatal("ToS and invalid-license policies must be independently configurable")
+	}
+	if _, err := parsePluginConfig([]byte("auto_disable_invalid_license: sometimes\n")); err == nil {
+		t.Fatal("invalid license setting must reject non-boolean values")
 	}
 	if cfg.ModelAPIMaxRetries != 0 {
 		t.Fatalf("model_api_max_retries should default to 0, got %d", cfg.ModelAPIMaxRetries)

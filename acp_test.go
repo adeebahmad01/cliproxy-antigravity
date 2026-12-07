@@ -52,6 +52,12 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" '\u00a0'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
@@ -166,6 +172,39 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	reply := strings.Index(s, `"content":"acp ok (`)
 	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
 		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestExecuteStreamACPHoldsSplitUnicodeLicenseBanner(t *testing.T) {
+	useTempModelCache(t)
+	t.Setenv("ACP_TEST_LICENSE_BANNER", "1")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AutoDisableTOS = false
+	setConfig(cfg)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	req := rpcExecutorRequest{
+		StreamID:     "s-license-banner",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": cfg.AccountHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr == nil || asPluginError(closeErr).Code != "agy_license_unavailable" {
+		t.Fatalf("stream close error = %v, want agy_license_unavailable", closeErr)
+	}
+	if stream.Len() != 0 {
+		t.Fatalf("whitespace/banner was emitted as successful SSE: %q", stream.String())
 	}
 }
 
@@ -1399,8 +1438,8 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
 	if _, err := acpTurnResult("conv-1", licenseBanner, usage); err == nil {
 		t.Fatal("expected license banner turn to fail even when usage is non-zero")
-	} else if pe := asPluginError(err); pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
-		t.Fatalf("got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	} else if pe := asPluginError(err); pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_license_unavailable/503 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
 	}
 
 	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."

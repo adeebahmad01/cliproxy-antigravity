@@ -654,13 +654,14 @@ func TestClassifyAgyErrorSpecificClassesBeatCapacityWording(t *testing.T) {
 	}
 }
 
-func TestClassifyAgyErrorLicenseBannerSharesAutoDisable(t *testing.T) {
+func TestClassifyAgyErrorLicenseBannerRequiresItsOwnOptIn(t *testing.T) {
 	banner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
 	orig := currentConfig()
 	defer setConfig(orig)
 
 	autoDisable := orig
-	autoDisable.AutoDisableTOS = true
+	autoDisable.AutoDisableTOS = false
+	autoDisable.AutoDisableInvalidLicense = true
 	setConfig(autoDisable)
 	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
 	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
@@ -668,11 +669,18 @@ func TestClassifyAgyErrorLicenseBannerSharesAutoDisable(t *testing.T) {
 	}
 
 	coolDown := orig
-	coolDown.AutoDisableTOS = false
+	coolDown.AutoDisableTOS = true
+	coolDown.AutoDisableInvalidLicense = false
 	setConfig(coolDown)
 	pe = asPluginError(classifyAgyError(errors.New(banner), ""))
 	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 30 {
 		t.Fatalf("auto-disable off: got %s/%d retryable=%v after=%d, want agy_license_unavailable/503 retryable=true after=30", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
+	for _, text := range []string{"Could not request a license for the operation", "The user asked about a valid license of this product"} {
+		if agyLicenseUnavailable(text) {
+			t.Fatalf("ordinary text classified as license banner: %q", text)
+		}
 	}
 
 	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"You do not have a valid license of this product."}`

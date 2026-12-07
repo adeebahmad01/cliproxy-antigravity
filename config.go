@@ -24,6 +24,7 @@ type pluginConfig struct {
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
 	AutoDisableTOS             bool
+	AutoDisableInvalidLicense  bool
 	ModelAPIMaxRetries         int
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error" or "trim") to
@@ -420,6 +421,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo+1)
 			}
 			cfg.AutoDisableTOS = parsed
+		case "auto_disable_invalid_license":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_invalid_license must be true or false", lineNo+1)
+			}
+			cfg.AutoDisableInvalidLicense = parsed
 		case "model_api_max_retries":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed < 0 {
