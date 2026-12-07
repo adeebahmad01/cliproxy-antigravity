@@ -1061,7 +1061,8 @@ func TestACPTrimDoesNotOrphanToolResults(t *testing.T) {
 	big := strings.Repeat("x", 20000)
 	msgs := `{"role":"user","content":"the task"}`
 	for i := 0; i < 6; i++ {
-		msgs += fmt.Sprintf(`,{"role":"assistant","content":null,"tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d %s"}`, i, i, i, big)
+		// Large assistant turns and small results, so the cheapest cut lands right before a result.
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
 	}
 	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
 	p := trimTestPlan(t, cfg, `{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`],
