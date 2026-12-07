@@ -64,8 +64,12 @@ func TestMakeGeminiResponseText(t *testing.T) {
 }
 
 func TestMakeGeminiResponseFunctionCall(t *testing.T) {
-	result := agyResult{Response: "```tool_calls\n[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}},{\"name\":\"get_time\",\"arguments\":\"not json\"}]\n```", Usage: testUsage()}
-	raw, err := makeGeminiResponse("agy/m", []string{"get_weather", "get_time"}, result, nil)
+	result := agyResult{Response: "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n</invoke>\n<invoke name=\"get_time\">\n</invoke>\n</function_calls>", Usage: testUsage()}
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}`),
+	}
+	raw, err := makeGeminiResponse("agy/m", tools, result, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +99,7 @@ func TestMakeGeminiResponseFunctionCall(t *testing.T) {
 		t.Fatalf("first functionCall wrong: %s", raw)
 	}
 	if parts[1].FunctionCall.Name != "get_time" || parts[1].FunctionCall.Args == nil || len(parts[1].FunctionCall.Args) != 0 {
-		t.Fatalf("arguments that are not a JSON object must become {}: %s", raw)
+		t.Fatalf("a call without parameters must carry empty args: %s", raw)
 	}
 }
 

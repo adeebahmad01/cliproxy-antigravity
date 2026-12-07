@@ -29,7 +29,7 @@ func outputFor(req rpcExecutorRequest) executorOutput {
 type chatCompletionsOutput struct{}
 
 func (chatCompletionsOutput) completion(req rpcExecutorRequest, result agyResult, _ map[string]any) ([]byte, error) {
-	return makeChatCompletion(req.Model, declaredToolNames(req.Payload), result)
+	return makeChatCompletion(req.Model, declaredTools(req.Payload), result)
 }
 
 func (chatCompletionsOutput) streamChunk(s *chatStream, delta map[string]any, finishReason *string, usage map[string]any) ([]byte, bool) {
@@ -50,7 +50,7 @@ func (chatCompletionsOutput) tokenCount(total int) []byte {
 type geminiResponseOutput struct{}
 
 func (geminiResponseOutput) completion(req rpcExecutorRequest, result agyResult, grounding map[string]any) ([]byte, error) {
-	return makeGeminiResponse(req.Model, declaredToolNames(req.Payload), result, grounding)
+	return makeGeminiResponse(req.Model, declaredTools(req.Payload), result, grounding)
 }
 
 func (geminiResponseOutput) tokenCount(total int) []byte {
@@ -92,9 +92,8 @@ func (geminiResponseOutput) streamChunk(s *chatStream, delta map[string]any, fin
 	return raw, err == nil
 }
 
-func makeGeminiResponse(requestedModel string, declared []string, result agyResult, grounding map[string]any) ([]byte, error) {
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+func makeGeminiResponse(requestedModel string, tools []json.RawMessage, result agyResult, grounding map[string]any) ([]byte, error) {
+	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}
