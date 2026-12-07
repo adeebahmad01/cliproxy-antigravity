@@ -38,18 +38,13 @@ func (c *acpConv) expired(now time.Time) bool {
 	return now.Sub(c.lastUsed) > c.ttl()
 }
 
-// acpSessionCacheSize is read before taking acpConvs: setConfig holds configState while it drops sessions.
-func acpSessionCacheSize() int {
-	if n := currentConfig().ACPSessionCacheSize; n > 0 {
-		return n
-	}
-	return defaultACPSessionCacheSize
-}
-
 var acpConvs = struct {
 	sync.Mutex
 	m map[string]*acpConv
-}{m: map[string]*acpConv{}}
+	// limit mirrors acp_session_cache_size. It lives under this lock, not configState, so an
+	// insertion and a concurrent change of the limit always agree on the cap.
+	limit int
+}{m: map[string]*acpConv{}, limit: defaultACPSessionCacheSize}
 
 // sweepConvsLocked removes expired or dead sessions other than keep and returns them for closing.
 // The caller holds acpConvs and closes the returned sessions after unlocking.
@@ -93,7 +88,6 @@ func takeConv(key string) *acpConv {
 }
 
 func putConv(key string, c *acpConv) {
-	limit := acpSessionCacheSize()
 	now := time.Now()
 	c.lastUsed = now
 	var evict []*acpConv
@@ -103,7 +97,7 @@ func putConv(key string, c *acpConv) {
 	}
 	acpConvs.m[key] = c
 	evict = append(evict, sweepConvsLocked(c, now)...)
-	evict = append(evict, trimConvsLocked(limit)...)
+	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
 	acpConvs.Unlock()
 	closeConvs(evict)
 }
@@ -126,13 +120,14 @@ func trimConvsLocked(limit int) []*acpConv {
 	return evict
 }
 
-// shrinkConvCache applies a lowered acp_session_cache_size right away instead of at the next insertion.
-// setConfig calls it after releasing configState, passing the new limit.
-func shrinkConvCache(limit int) {
+// setConvCacheSize applies acp_session_cache_size, trimming right away when it was lowered instead
+// of at the next insertion. setConfig calls it after releasing configState.
+func setConvCacheSize(limit int) {
 	if limit <= 0 {
-		return
+		limit = defaultACPSessionCacheSize
 	}
 	acpConvs.Lock()
+	acpConvs.limit = limit
 	evict := trimConvsLocked(limit)
 	acpConvs.Unlock()
 	closeConvs(evict)

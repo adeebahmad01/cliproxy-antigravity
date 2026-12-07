@@ -1106,3 +1106,40 @@ func TestACPLoweredCacheSizeAppliesImmediately(t *testing.T) {
 	}
 	waitForClose(t, buf, `"s-0"`)
 }
+
+// An insertion racing with a lowered cap never leaves the cache above the new cap: the cap is read
+// under the same lock as the insertion.
+func TestACPCacheSizeChangeRacingInsertions(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	for round := 0; round < 20; round++ {
+		dropAllConvs()
+		cfg := prev
+		cfg.ACPSessionCacheSize = 256
+		setConfig(cfg)
+		for i := 0; i < 40; i++ {
+			putConv(fmt.Sprintf("pre-%d-%d", round, i), &acpConv{client: client, sessionID: "s"})
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					putConv(fmt.Sprintf("r-%d-%d-%d", round, w, i), &acpConv{client: client, sessionID: "s"})
+				}
+			}(w)
+		}
+		cfg.ACPSessionCacheSize = 16
+		setConfig(cfg)
+		wg.Wait()
+		acpConvs.Lock()
+		n := len(acpConvs.m)
+		acpConvs.Unlock()
+		if n > 16 {
+			t.Fatalf("round %d: cache holds %d sessions after lowering the cap to 16", round, n)
+		}
+	}
+}
