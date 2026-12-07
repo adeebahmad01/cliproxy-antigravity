@@ -4,14 +4,22 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
 ### Added
 
-- `acp_session_idle_ttl`, `acp_oneshot_session_ttl`, and `acp_session_cache_size` make the ACP session lifetime and cache size configurable (defaults stay at 30m/30m/256), so long agent loops can survive a pause and one-off prompts can be evicted sooner (ported from #47).
+- `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking (#50).
+- `max_prompt_action: trim`: in `mode: acp`, a full prompt over `max_prompt_bytes` drops the oldest middle messages (after the system messages and the first user message) and marks the gap, so the newest messages stay complete without a staged-file read. When trimming cannot fit, or the request has attachments, the full prompt is staged; follow-ups and `mode: print` stage too (#71, based on #48 by @Skeptomenos).
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl` and `acp_session_cache_size` for `mode: acp` session reuse (defaults unchanged: `30m`, `30m`, `256`). Long agent loops can keep their session through long tool runs, and one-shot tool-less turns can expire quickly instead of crowding agent sessions out of the cache. A lowered cache size applies immediately (#69, based on #47 by @Skeptomenos).
+
+### Changed
+
+- A staged prompt is now read in one round: the handoff lists every `read_file` range the file needs and asks `agy` to issue them in parallel, in both modes and for staged ACP follow-ups. Before, `agy` read a chunk, looked at it, then read the rest, which took 2–3 model round trips (#67).
 
 ### Fixed
 
-- Tool-call arguments that are almost JSON but contain invalid escapes (for example `\s` in a shell command), trailing commas, unescaped quotes, or raw newlines are repaired as a fallback instead of being dropped and surfaced as plain text, so the command actually runs (ported from #64).
-- A turn that ends with an empty reply now keeps its ACP session for the client's retry, which continues with only the new turn instead of replaying the whole transcript (ported from #46).
+- `mode: acp`: an empty assistant reply no longer closes the session of a conversation with history. The session is kept under the whole submitted turn, so the client's exact retry continues it (the turn's messages are resent with a short note) instead of replaying the whole history. A different follow-up that shares the same history does not continue it (#70, based on #46 by @Skeptomenos).
+- `mode: acp` no longer resumes a session that sat idle past its TTL when nothing else had swept the cache; expiry is now checked on lookup, and expired sessions are closed outside the cache lock (#69).
 
 ## [0.8.0] - 2026-12-05
 

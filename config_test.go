@@ -264,9 +264,19 @@ func TestParseACPSessionSettings(t *testing.T) {
 	if def.ACPSessionIdleTTL != 30*time.Minute || def.ACPOneShotSessionTTL != 30*time.Minute || def.ACPSessionCacheSize != 256 {
 		t.Fatalf("defaults changed: %v %v %d", def.ACPSessionIdleTTL, def.ACPOneShotSessionTTL, def.ACPSessionCacheSize)
 	}
-	for _, bad := range []string{"acp_session_idle_ttl: 1s", "acp_oneshot_session_ttl: soon", "acp_session_cache_size: 3"} {
+	for _, bad := range []string{"acp_session_idle_ttl: 1s", "acp_session_idle_ttl: 200h", "acp_oneshot_session_ttl: soon", "acp_session_cache_size: 3", "acp_session_cache_size: 20000"} {
 		if _, err := parsePluginConfig([]byte(bad + "\n")); err == nil {
 			t.Fatalf("%q accepted", bad)
 		}
+	}
+}
+
+func TestParseMaxPromptActionTrim(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("max_prompt_action: trim\n"))
+	if err != nil || cfg.MaxPromptAction != promptActionTrim {
+		t.Fatalf("trim not accepted: %v %q", err, cfg.MaxPromptAction)
+	}
+	if _, err := parsePluginConfig([]byte("max_prompt_action: shorten\n")); err == nil {
+		t.Fatal("unknown action accepted")
 	}
 }
