@@ -1267,3 +1267,122 @@ func TestACPEmptyReplyAfterStagedFullPromptClosesSession(t *testing.T) {
 		t.Fatalf("kept %d sessions after an empty reply to a staged full prompt", n)
 	}
 }
+
+func trimTestPlan(t *testing.T, cfg pluginConfig, body string) *acpPlan {
+	t.Helper()
+	chatReq, err := decodeChatRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+	return &acpPlan{scope: convScope(cfg, opts), tools: chatReq.Tools, messages: chatReq.Messages, chatReq: chatReq, opts: opts, cfg: cfg}
+}
+
+func TestACPTrimDropsMiddleNotTail(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 100000
+	cfg.MaxPromptAction = promptActionTrim
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"system","content":"rules"},{"role":"user","content":"the task"}`
+	for i := 0; i < 20; i++ {
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"step %d %s"},{"role":"user","content":"result %d"}`, i, big, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	body := `{"model":"agy/gemini-4-neon:high","messages":[` + msgs + `]}`
+
+	p := trimTestPlan(t, cfg, body)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(text) > cfg.MaxPromptBytes || len(p.staged) != 0 {
+		t.Fatalf("prompt is %d bytes (limit %d), staged=%v", len(text), cfg.MaxPromptBytes, p.staged)
+	}
+	for _, want := range []string{"rules", "the task", "NEWEST REQUEST", "result 19", "omitted"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("trimmed prompt lost %q", want)
+		}
+	}
+	if strings.Contains(text, "step 0 ") {
+		t.Fatal("the oldest middle message should have been dropped")
+	}
+
+	// Under the limit nothing changes.
+	cfg.MaxPromptBytes = len(text) * 10
+	p2 := trimTestPlan(t, cfg, body)
+	blocks, _, err = buildACPBlocks(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprint(blocks[0]["text"]), "omitted") {
+		t.Fatal("trimmed a prompt that fits")
+	}
+}
+
+// When the kept head and the newest message cannot fit even with all middle history dropped, the
+// full prompt is staged rather than forwarded oversized (where agy would cut its tail).
+func TestACPTrimFallsBackToStagingWhenHeadDoesNotFit(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 50000
+	cfg.MaxPromptAction = promptActionTrim
+	task := strings.Repeat("t", 60000)
+	body := `{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"` + task + `"},
+		{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`
+
+	p := trimTestPlan(t, cfg, body)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(p.staged) != 1 || len(text) > cfg.MaxPromptBytes || !strings.Contains(text, "READ THIS FIRST") {
+		t.Fatalf("expected a staged handoff, got staged=%v, %d-byte prompt", p.staged, len(text))
+	}
+	staged, err := os.ReadFile(p.staged[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(staged), "NEWEST REQUEST") || !strings.Contains(string(staged), "middle") || strings.Contains(string(staged), "omitted") {
+		t.Fatal("the staged file should hold the full, untrimmed prompt")
+	}
+}
+
+// The kept tail never starts with tool results whose assistant tool call was dropped.
+func TestACPTrimDoesNotOrphanToolResults(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 60000
+	cfg.MaxPromptAction = promptActionTrim
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"user","content":"the task"}`
+	for i := 0; i < 6; i++ {
+		// Large assistant turns and small results, so the cheapest cut lands right before a result.
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	p := trimTestPlan(t, cfg, `{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`],
+		"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(p.staged) != 0 || !strings.Contains(text, "omitted") || !strings.Contains(text, "NEWEST REQUEST") {
+		t.Fatalf("expected an inline trimmed prompt, staged=%v", p.staged)
+	}
+	// The first message after the omission note must not be a tool result.
+	after := text[strings.Index(text, "omitted"):]
+	next := strings.Index(after, " role=")
+	if next < 0 || strings.HasPrefix(after[next:], " role=tool") {
+		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
+	}
+}

@@ -18,6 +18,10 @@ All notable changes to this project will be documented here.
 
 ### Added
 
+- `max_prompt_action: trim`: in `mode: acp`, a full prompt over `max_prompt_bytes` drops the oldest middle messages (after the system messages and the first user message) and marks the gap, so the newest messages stay complete without a staged-file read. When trimming cannot fit, or the request has attachments, the full prompt is staged; follow-ups and `mode: print` stage too. Based on #48 by @Skeptomenos.
+
+### Added
+
 - `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking.
 
 ### Changed
