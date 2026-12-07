@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -955,6 +956,53 @@ func TestIsPathUnder(t *testing.T) {
 		if got := isPathUnder(path, base); got != want {
 			t.Fatalf("isPathUnder(%q, %q) = %v, want %v", path, base, got, want)
 		}
+	}
+}
+
+func TestOversizedPrintPromptFetchesMediaOnceAndAllowsItsPath(t *testing.T) {
+	useTempStagingDir(t)
+	setConfig(pluginConfig{BinaryPath: "agy", Workdir: t.TempDir(), MaxPromptBytes: 20000})
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+
+	fetches := 0
+	prev := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetches++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("attachment contents\n")),
+		}, nil
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = prev })
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"` +
+		strings.Repeat("x", 30000) + `"},{"type":"input_file","file":{"filename":"attachment.txt","file_url":"https://example.test/attachment.txt"}}]}]}`)
+	run, err := prepareAgyExecutionWithOptions(rpcExecutorRequest{Payload: payload}, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.cleanup()
+	if fetches != 1 || run.stagedBytes == 0 {
+		t.Fatalf("fetches=%d staged bytes=%d; want one fetch and a staged prompt", fetches, run.stagedBytes)
+	}
+	mediaCacheMu.Lock()
+	paths := make(map[string]int, len(activeMediaRef))
+	for path, refs := range activeMediaRef {
+		paths[path] = refs
+	}
+	mediaCacheMu.Unlock()
+	matched := 0
+	for path, refs := range paths {
+		if !strings.Contains(run.fullPrompt, path) {
+			continue
+		}
+		matched++
+		if refs != 1 || !strings.Contains(run.prompt, fmt.Sprintf("- %q\n", path)) {
+			t.Fatalf("staged attachment %q: held refs=%d, handoff=%q", path, refs, run.prompt)
+		}
+	}
+	if matched != 1 || !strings.Contains(run.prompt, "Allowed attachment paths (and no others)") {
+		t.Fatalf("missing attachment allowlist in handoff: %q", run.prompt)
 	}
 }
 

@@ -409,12 +409,20 @@ const maxReadPlanCalls = 64
 
 // writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
 func writeReadPlan(b *strings.Builder, path, text string) {
+	writeReadPlanWithMedia(b, path, text, nil)
+}
+
+func writeReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []string) {
+	instruction := "Do not read any other file.\n"
+	if len(mediaPaths) > 0 {
+		instruction = "After reading the request, read only the attachments listed below as needed. Do not read any other files.\n"
+	}
 	chunks := stagedReadChunks(text)
 	if len(chunks) > maxReadPlanCalls {
-		b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+		b.WriteString("Read the request file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. " + instruction)
 		return
 	}
-	b.WriteString("Read exactly that one file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response, then answer from the combined result. If a read still reports a partial read, continue it with the ByteOffset it names. Do not read any other file.\n")
+	b.WriteString("Read the request file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response. If a read still reports a partial read, continue it with the ByteOffset it names. " + instruction)
 	for _, c := range chunks {
 		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
 		if c.offset > 0 {
@@ -425,10 +433,20 @@ func writeReadPlan(b *strings.Builder, path, text string) {
 }
 
 // fileHandoffPromptFor is the short inline prompt sent when the request is staged.
-func fileHandoffPromptFor(path, staged string, hasTools bool) string {
+func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
-	writeReadPlan(&b, path, staged)
+	writeReadPlanWithMedia(&b, path, staged, mediaPaths)
+	if len(mediaPaths) > 0 {
+		b.WriteString("Allowed attachment paths (and no others):\n")
+		seen := make(map[string]bool, len(mediaPaths))
+		for _, mediaPath := range mediaPaths {
+			if !seen[mediaPath] {
+				fmt.Fprintf(&b, "- %q\n", mediaPath)
+				seen[mediaPath] = true
+			}
+		}
+	}
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the fenced tool_calls JSON block described there.\n")
@@ -436,7 +454,11 @@ func fileHandoffPromptFor(path, staged string, hasTools bool) string {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	if len(mediaPaths) > 0 {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading the request file and those listed attachments.\n")
+	} else {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	}
 	return b.String()
 }
 
