@@ -1516,7 +1516,7 @@ func TestPrintMediaCompatibility(t *testing.T) {
 	previous := remoteFetchClientOverride
 	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		fetched = append(fetched, r.URL.Path)
-		return nil, errors.New("expired reference")
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"video/mp4"}}, Body: io.NopCloser(strings.NewReader("test video"))}, nil
 	})}
 	t.Cleanup(func() { remoteFetchClientOverride = previous })
 	req, err := decodeChatRequest([]byte(payload))
@@ -1529,10 +1529,10 @@ func TestPrintMediaCompatibility(t *testing.T) {
 	}
 	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
 	defer releaseMediaRefs(refs)
-	if err != nil || len(refs) != 1 || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") {
+	if err != nil || len(refs) != 3 || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") {
 		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
-	if len(fetched) != 1 || fetched[0] != "/current.mp4" {
+	if len(fetched) != 2 || fetched[0] != "/old.mp4" || fetched[1] != "/current.mp4" {
 		t.Fatalf("unexpected downloads: %v", fetched)
 	}
 	if ext := mediaExtension("application/octet-stream", "test.a\nb"); ext != ".bin" {

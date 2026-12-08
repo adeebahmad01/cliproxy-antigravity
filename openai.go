@@ -165,9 +165,9 @@ func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, stage
 // buildChatPromptTracked renders the print prompt and returns the staged media
 // paths whose cache references stay held. The caller must release them once agy
 // exits, including error and cancellation paths.
-func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string) (string, []string, error) {
+func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string, imagePaths ...*[]string) (string, []string, error) {
 	var mediaRefs []string
-	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs, imagePaths...)
 	return prompt, mediaRefs, err
 }
 
@@ -179,7 +179,7 @@ func buildChatPromptForTracked(req chatCompletionRequest, convID, workdir string
 
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
+func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, imagePaths ...*[]string) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -198,7 +198,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	// For a single user message in a resumed conversation without tools, pass the content directly.
 	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs)
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, imagePaths...)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
 		}
@@ -238,23 +238,12 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		writeToolInstruction(&b, req.Tools)
 	}
 
-	latestUser := -1
-	for i, msg := range messages {
-		role := strings.ToLower(strings.TrimSpace(msg.Role))
-		if role == "user" || role == "" {
-			latestUser = i
-		}
-	}
 	for i, msg := range messages {
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
 		}
-		refs := mediaRefs
-		if i != latestUser {
-			refs = nil // Do not download old print attachments again.
-		}
-		content, err := messageContent(msg.Content, workdir, attachments, refs)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, imagePaths...)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -595,7 +584,7 @@ func messageContentText(raw json.RawMessage, workdir string) (string, error) {
 	return messageContent(raw, workdir, nil, nil)
 }
 
-func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
+func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, imagePaths ...*[]string) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -646,9 +635,16 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					parts = append(parts, "[Attached image]")
 					continue
 				}
+				if mediaRefs == nil {
+					parts = append(parts, "[Attached image]")
+					continue
+				}
 				stagedPath, err := stageImage(imgURL, workdir)
 				if err != nil {
 					return "", fmt.Errorf("staging image: %w", err)
+				}
+				if len(imagePaths) > 0 && imagePaths[0] != nil {
+					*imagePaths[0] = append(*imagePaths[0], stagedPath)
 				}
 				parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
 			}
@@ -658,10 +654,11 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					continue
 				}
 				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
+				if errors.Is(err, errMissingMediaData) {
+					continue // Unresolvable file IDs were historically ignored in print mode.
+				}
 				if err != nil {
-					// Print historically ignored unsupported or unavailable media.
-					// Keep the text turn usable without exposing attachment URLs.
-					continue
+					return "", fmt.Errorf("could not stage %s attachment", block["type"])
 				}
 				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue
