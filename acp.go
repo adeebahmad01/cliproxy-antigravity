@@ -266,6 +266,10 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 		acpPool.Unlock()
 		return nil, pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 	}
+	if err := accountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
+		return nil, err
+	}
 	if c := acpPool.clients[key]; c != nil && c.alive() {
 		reserveACPClientLocked(c)
 		acpPool.Unlock()
@@ -424,6 +428,18 @@ func retireACPAccount(home, reason string) {
 	key := accountCooldownKeyForHome(home)
 	var retired []*acpClient
 	acpPool.Lock()
+	for poolKey, pending := range acpPool.starting {
+		if accountCooldownKeyForHome(pending.home) == key {
+			delete(acpPool.starting, poolKey)
+		}
+	}
+	var temporary []*acpClient
+	for c := range acpPool.temps {
+		if accountCooldownKeyForHome(c.home) == key {
+			delete(acpPool.temps, c)
+			temporary = append(temporary, c)
+		}
+	}
 	for poolKey, c := range acpPool.clients {
 		if accountCooldownKeyForHome(c.home) == key {
 			delete(acpPool.clients, poolKey)
@@ -431,6 +447,9 @@ func retireACPAccount(home, reason string) {
 		}
 	}
 	acpPool.Unlock()
+	for _, c := range temporary {
+		c.shutdown(errors.New(reason))
+	}
 	for _, c := range retired {
 		c := c
 		safeGo("retireACPAccount", func() {
@@ -579,6 +598,11 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 	if acpPool.retired {
 		acpPool.Unlock()
 		err := pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
+		c.shutdown(err)
+		return nil, err
+	}
+	if err := accountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
 		c.shutdown(err)
 		return nil, err
 	}

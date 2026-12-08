@@ -712,9 +712,19 @@ func TestClassifyAgyErrorEligibilitySharesAutoDisable(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorDisabledAccountBanner(t *testing.T) {
+	const banner = "⚠ This service has been disabled in this account."
+	if !agyErrorBanner(banner) {
+		t.Fatal("expected a leading account banner")
+	}
+	if got := asPluginError(classifyAgyError(nil, banner)); got.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", got.HTTPStatus)
+	}
+}
+
 func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
-	resetAt := time.Date(2026, 12, 8, 14, 15, 22, 0, time.UTC)
-	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)"
+	resetAt := time.Now().Add(93*time.Hour + 25*time.Minute).UTC().Truncate(time.Second)
+	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"
 	structured := `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"` + short + `"}`
 	pe := asPluginError(classifyAgyError(errors.New("agent failed"), structured))
 	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -287,7 +288,7 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 	if emittedLen != 0 {
 		return false
 	}
-	trimmed := strings.TrimLeft(streamed, " \t\r\n")
+	trimmed := strings.TrimLeftFunc(streamed, unicode.IsSpace)
 	return trimmed == "" || strings.HasPrefix(trimmed, "⚠")
 }
 
