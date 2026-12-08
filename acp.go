@@ -889,7 +889,8 @@ func (c *acpClient) classifyErr(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return classifyAgyError(err, "")
 	}
-	return classifyAgyError(err, c.stderr.String())
+	// A resident worker's stderr spans turns and cannot identify this failure.
+	return classifyAgyError(err, "")
 }
 
 func isACPModelRejection(err *acpRPCError) bool {

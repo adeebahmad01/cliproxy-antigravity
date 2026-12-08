@@ -9,7 +9,9 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -278,6 +280,18 @@ func invalidateLimits() {
 	limitsState.Unlock()
 }
 
+// peekLimits returns the cached limits without starting a refresh. The accounts
+// list uses it so opening the page never spawns an agy process per account.
+func peekLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}, nil
+	}
+	return c.limits, c.fetchedAt, c.lastErr
+}
+
 // markLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.
 func markLimitsStale() {
 	limitsState.Lock()
@@ -455,14 +469,83 @@ type managementResponse struct {
 }
 
 type limitsReport struct {
-	Provider    string          `json:"provider"`
-	Tracking    bool            `json:"tracking"`
-	FetchedAt   string          `json:"fetched_at,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Groups      []agyLimitGroup `json:"groups"`
-	Error       string          `json:"error,omitempty"`
+	Provider        string          `json:"provider"`
+	Tracking        bool            `json:"tracking"`
+	FetchedAt       string          `json:"fetched_at,omitempty"`
+	Description     string          `json:"description,omitempty"`
+	Groups          []agyLimitGroup `json:"groups"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	VerificationURL string          `json:"verification_url,omitempty"`
 }
 
+// handleAccountLimits returns the usage limits for one auth file. The accounts
+// page calls it only when the user asks for an account's limits, so loading the
+// page never probes every account at once.
+func handleAccountLimits(cfg pluginConfig, authDir, file string, refresh bool) managementResponse {
+	name := filepath.Base(file)
+	if name != file || !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid account file"})
+	}
+	raw, err := os.ReadFile(filepath.Join(authDir, name))
+	if os.IsNotExist(err) {
+		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "account file not found"})
+	}
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "could not read account file"})
+	}
+	var meta map[string]any
+	if json.Unmarshal(raw, &meta) != nil {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid account file"})
+	}
+	if typ, _ := meta["type"].(string); !strings.EqualFold(typ, providerID) {
+		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "not an antigravity account"})
+	}
+	accCfg, err := withAccount(cfg, meta)
+	if err != nil {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	report := limitsReport{Provider: providerID, Tracking: cfg.LimitsTracking, Groups: []agyLimitGroup{}}
+	if !cfg.LimitsTracking {
+		return jsonManagementResponse(http.StatusOK, report)
+	}
+	home := accCfg.AccountHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if !accountSignedIn(home) {
+		report.Error = "account is not signed in"
+		return jsonManagementResponse(http.StatusOK, report)
+	}
+	if refresh {
+		markAccountLimitsStale(accCfg)
+	}
+	limits, fetchedAt, limitErr := currentLimits(accCfg)
+	if limits != nil {
+		report.Description = limits.Description
+		report.Groups = limits.Groups
+	}
+	if !fetchedAt.IsZero() {
+		report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+	}
+	status := http.StatusOK
+	if limitErr != nil {
+		report.Error = limitErr.Error()
+		if isAgyQuotaVerificationError(limitErr) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
+			status = http.StatusBadGateway
+		}
+	}
+	resp := jsonManagementResponse(status, report)
+	resp.Headers.Set("Cache-Control", "no-store")
+	return resp
+}
 func handleManagement(req managementRequest) managementResponse {
 	path := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(req.Path), "/v0/management"), "/")
 	// Resource pages are served without management auth: only the static page lives there.
@@ -482,8 +565,16 @@ func handleManagement(req managementRequest) managementResponse {
 
 	switch path {
 	case limitsManagementPath:
+		if files := req.Query["file"]; len(files) > 0 && files[0] != "" {
+			file := files[0]
+			return handleAccountLimits(currentConfig(), currentAuthDir(), file, refresh)
+		}
 	case accountsManagementPath:
-		resp := jsonManagementResponse(http.StatusOK, listAccounts(currentConfig(), currentAuthDir(), refresh))
+		eager := false
+		if v := firstQueryValue(req.Query, "limits"); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+			eager = true
+		}
+		resp := jsonManagementResponse(http.StatusOK, listAccounts(currentConfig(), currentAuthDir(), refresh, eager))
 		resp.Headers.Set("Cache-Control", "no-store")
 		return resp
 	default:
@@ -509,7 +600,14 @@ func handleManagement(req managementRequest) managementResponse {
 	status := http.StatusOK
 	if err != nil {
 		report.Error = err.Error()
-		if limits == nil {
+		if isAgyQuotaVerificationError(err) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
 			status = http.StatusBadGateway
 		}
 	}

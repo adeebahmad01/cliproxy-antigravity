@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.10.0"
+var pluginVersion = "0.11.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -582,7 +582,7 @@ func pluginRegistration() registration {
 				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
 				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
 				{Name: "enforce_limits", Type: "boolean", Default: defaults.EnforceLimits, Description: "Reject requests with HTTP 429 when the quota group of the model is exhausted, without launching agy (default: false)."},
-				{Name: "auto_disable_tos", Type: "boolean", Default: defaults.AutoDisableTOS, Description: "Return tos_violation/403 when Antigravity reports a Terms of Service violation, an invalid license, or an account that fails its eligibility check, so CLIProxyAPI disables that account (default: true). When false, the credential is only cooled down before retrying."},
+				{Name: "auto_disable_tos", Type: "boolean", Default: defaults.AutoDisableTOS, Description: "Opt in to disabling a credential and failing over only for a structured Terms of Service reason (default: false)."},
 				{Name: "model_api_max_retries", Type: "integer", Default: defaults.ModelAPIMaxRetries, Description: "Value passed to agy as AGY_CLI_MODEL_API_MAX_RETRIES (default: 0). Zero fails over to another account immediately when the upstream reports no capacity instead of retrying inside agy for minutes."},
 				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError, promptActionTrim}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full), error (reject with HTTP 413 request_scoped so the client can compact) or trim (mode: acp drops the oldest middle messages and marks the gap, staging when that cannot fit; otherwise stages). Ignored when max_prompt_bytes is 0."},
@@ -593,6 +593,7 @@ func pluginRegistration() registration {
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_oneshot_session_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a tool-less turn stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
+				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},
 		},
@@ -631,7 +632,7 @@ func mustErrorEnvelope(pe *pluginError) []byte {
 // without staged handoff wrapping or native-resume history trimming.
 func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := decodeExecutorChatRequest(req); err == nil {
+		if chatReq, err := decodeExecutorChatRequest(req, run.cfg.StripClientMetadata); err == nil {
 			if full, err := buildChatPrompt(chatReq, "", run.cfg.Workdir); err == nil {
 				return full
 			}
@@ -643,7 +644,7 @@ func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := decodeExecutorChatRequest(req)
+	chatReq, err := decodeExecutorChatRequest(req, run.cfg.StripClientMetadata)
 	if err != nil {
 		return run.prompt
 	}
