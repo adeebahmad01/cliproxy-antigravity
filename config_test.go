@@ -309,6 +309,37 @@ func TestACPSettingsChangedIncludesRetryBudget(t *testing.T) {
 	}
 }
 
+func TestParsePluginConfigACPMaxWorkers(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("acp_max_workers: 5\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPMaxWorkers != 5 {
+		t.Fatalf("ACPMaxWorkers = %d, want 5", cfg.ACPMaxWorkers)
+	}
+	unlimited, err := parsePluginConfig([]byte("acp_max_workers: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlimited.ACPMaxWorkers != 0 {
+		t.Fatalf("ACPMaxWorkers = %d, want 0", unlimited.ACPMaxWorkers)
+	}
+	for _, bad := range []string{"acp_max_workers: -1\n", "acp_max_workers: many\n"} {
+		if _, err := parsePluginConfig([]byte(bad)); err == nil {
+			t.Fatalf("expected error for config %q", bad)
+		}
+	}
+}
+
+func TestACPMaxWorkersDoesNotRetireResidents(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ACPMaxWorkers = 5
+	if acpSettingsChanged(base, changed) {
+		t.Fatal("changing acp_max_workers must apply lazily, not retire workers")
+	}
+}
+
 func TestParseACPSessionSettings(t *testing.T) {
 	cfg, err := parsePluginConfig([]byte("acp_session_idle_ttl: 12h\nacp_oneshot_session_ttl: 2m\nacp_session_cache_size: 512\n"))
 	if err != nil {

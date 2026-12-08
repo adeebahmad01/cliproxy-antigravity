@@ -1131,7 +1131,10 @@ func newAgyCommand(ctx context.Context, cfg pluginConfig, opts agyOptions, promp
 	return cmd, nil
 }
 
-func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (agyResult, string, error) {
+func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (result agyResult, stderrText string, err error) {
+	defer func() {
+		noteAccountCooldownFromError(cfg.AccountHome, err)
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
 	defer cancel()
 
@@ -1605,6 +1608,9 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	if err != nil {
 		return executorResponse{}, err
 	}
+	if err := accountCoolingError(cfg); err != nil {
+		return executorResponse{}, err
+	}
 	opts, acp := resolveExecutionOptionsForRequest(req, cfg)
 	if acp {
 		if err := beginACPWork(); err != nil {
@@ -1725,7 +1731,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		closePluginStream(streamID, classifyAgyError(err, stderr.String()))
+		closePluginStream(streamID, classifyAgyErrorForAccount(cfg, err, stderr.String()))
 		return
 	}
 	activeProcesses.add(cmd)
@@ -1835,7 +1841,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		out.closeError(classifyAgyError(ctx.Err(), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, ctx.Err(), stderr.String()))
 		return
 	}
 	if scanErr != nil {
@@ -1843,12 +1849,12 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 	if streamError != "" {
-		out.closeError(classifyAgyError(errors.New(streamError), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, errors.New(streamError), stderr.String()))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.closeError(classifyAgyError(waitErr, stderr.String()))
+			out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		} else {
 			out.closeError(pError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
 		}
@@ -1856,11 +1862,11 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := nonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.closeError(classifyAgyError(errors.New(msg), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, errors.New(msg), stderr.String()))
 		return
 	}
 	if waitErr != nil {
-		out.closeError(classifyAgyError(waitErr, stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		return
 	}
 

@@ -35,8 +35,10 @@ type pluginConfig struct {
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
 	Mode                    string
-	ConvDebugFile           string
-	StripClientMetadata     bool
+	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
+	ACPMaxWorkers       int
+	ConvDebugFile       string
+	StripClientMetadata bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
 	// are usually single prompts. ACPSessionCacheSize caps the stored sessions.
@@ -110,6 +112,8 @@ func setConfig(cfg pluginConfig) {
 	setConvCacheSize(cfg.ACPSessionCacheSize)
 	invalidateModels()
 	invalidateLimits()
+	// A lowered acp_max_workers applies without waiting for the next turn.
+	trimACPAfterWork()
 }
 
 func currentConfig() pluginConfig {
@@ -471,6 +475,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: mode must be acp or print", lineNo+1)
 			}
 			cfg.Mode = mode
+		case "acp_max_workers":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_max_workers must be a non-negative integer (0 = unlimited)", lineNo+1)
+			}
+			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
 		case "strip_client_metadata":

@@ -114,6 +114,29 @@ func TestCheckModelLimitsEnforcement(t *testing.T) {
 	}
 }
 
+func TestCheckModelLimitsDoesNotCoolWholeAccount(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+	stubLimits(t, fixtureLimits(t), nil)
+
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	cfg.AccountHome = t.TempDir()
+	if _, _, err := currentLimits(cfg); err != nil {
+		t.Fatalf("currentLimits: %v", err)
+	}
+	err := checkModelLimits(cfg, "claude-sonnet-4-6")
+	if err == nil {
+		t.Fatal("expected enforced limit rejection")
+	}
+	if remaining, _ := accountCooldowns.remaining(cfg.AccountHome); remaining != 0 {
+		t.Fatalf("quota gate unexpectedly cooled the whole account: %v", remaining)
+	}
+	if err := checkModelLimits(cfg, "gemini-3.8-flash"); err != nil {
+		t.Fatalf("unrelated quota group should remain available: %v", err)
+	}
+}
+
 func TestLimitHeaders(t *testing.T) {
 	stubLimits(t, fixtureLimits(t), nil)
 	cfg := defaultConfig()
