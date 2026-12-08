@@ -150,11 +150,7 @@ func withStagedPreamble(prompt string) string {
 }
 
 func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
-	// Auxiliary builds (token counting, previews) must not pin staged media.
-	var mediaRefs []string
-	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
-	releaseMediaRefs(mediaRefs)
-	return prompt, err
+	return buildChatPromptWithAttachments(req, convID, workdir, false, nil, nil)
 }
 
 // buildChatPromptFor renders the forwarded prompt. When staged is true the
@@ -242,12 +238,23 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		writeToolInstruction(&b, req.Tools)
 	}
 
+	latestUser := -1
+	for i, msg := range messages {
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		if role == "user" || role == "" {
+			latestUser = i
+		}
+	}
 	for i, msg := range messages {
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs)
+		refs := mediaRefs
+		if i != latestUser {
+			refs = nil // Do not download old print attachments again.
+		}
+		content, err := messageContent(msg.Content, workdir, attachments, refs)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -647,10 +654,14 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
 			if attachments == nil {
+				if mediaRefs == nil {
+					continue
+				}
 				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
 				if err != nil {
-					kind, _ := block["type"].(string)
-					return "", fmt.Errorf("staging %s attachment: %w", kind, err)
+					// Print historically ignored unsupported or unavailable media.
+					// Keep the text turn usable without exposing attachment URLs.
+					continue
 				}
 				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue

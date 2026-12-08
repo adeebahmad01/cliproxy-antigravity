@@ -22,7 +22,9 @@ func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (str
 	if err != nil {
 		return "", err
 	}
-	return buildChatPrompt(req, nativeID, workdir)
+	prompt, refs, err := buildChatPromptTracked(req, nativeID, workdir)
+	releaseMediaRefs(refs)
+	return prompt, err
 }
 
 func TestBuildPromptPreservesConversationRoles(t *testing.T) {
@@ -1508,6 +1510,36 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 
 // Print-mode media refs must stay held until agy exits, while auxiliary prompt
 // builds (token counting) must not pin the staged files.
+func TestPrintMediaCompatibility(t *testing.T) {
+	const payload = `{"model":"agy/default","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.test/old.mp4"}}]},{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"file-abc"},{"type":"input_video","input_video":{"url":"https://example.test/current.mp4"}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]}]}`
+	var fetched []string
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetched = append(fetched, r.URL.Path)
+		return nil, errors.New("expired reference")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	req, err := decodeChatRequest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	if _, err := buildChatPrompt(req, "", workdir); err != nil || len(fetched) != 0 {
+		t.Fatalf("preview: err=%v fetched=%v", err, fetched)
+	}
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 1 || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+	if len(fetched) != 1 || fetched[0] != "/current.mp4" {
+		t.Fatalf("unexpected downloads: %v", fetched)
+	}
+	if ext := mediaExtension("application/octet-stream", "test.a\nb"); ext != ".bin" {
+		t.Fatalf("unsafe extension: %q", ext)
+	}
+}
+
 func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
 	workdir := t.TempDir()
 	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))

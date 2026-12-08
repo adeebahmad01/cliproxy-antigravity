@@ -1376,7 +1376,13 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, mediaRefs, err := buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
+	var prompt string
+	var mediaRefs []string
+	if applyPromptLimit {
+		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
+	} else {
+		prompt, err = buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	}
 	if err != nil {
 		releaseMediaRefs(mediaRefs)
 		return agyExecution{}, err
