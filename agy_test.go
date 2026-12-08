@@ -722,6 +722,19 @@ func TestClassifyAgyErrorDisabledAccountBanner(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorStructuredToSBannerWithStreamError(t *testing.T) {
+	cfg := currentConfig()
+	t.Cleanup(func() { setConfig(cfg) })
+	enabled := cfg
+	enabled.AutoDisableTOS = true
+	setConfig(enabled)
+	const structured = `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."}`
+	got := asPluginError(classifyAgyError(errors.New("stream failed"), structured))
+	if got.Code != tosViolationCode || got.HTTPStatus != http.StatusForbidden || got.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want tos_violation/403 non-retryable", got.Code, got.HTTPStatus, got.Retryable)
+	}
+}
+
 func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
 	resetAt := time.Now().Add(93*time.Hour + 25*time.Minute).UTC().Truncate(time.Second)
 	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"

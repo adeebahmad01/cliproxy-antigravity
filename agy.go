@@ -1423,8 +1423,12 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
-		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
-			return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
+		case agyTOSViolation(msg) || agyTOSViolation(structured.ShortError) || isAgyTOSReason(structured.Reason):
+			detail := msg
+			if !agyTOSViolation(detail) && agyTOSViolation(structured.ShortError) {
+				detail = structured.ShortError
+			}
+			return agyTOSViolationError(detail, currentConfig().AutoDisableTOS)
 		case agyLicenseUnavailable(msg) || agyLicenseUnavailable(structured.ShortError):
 			detail := msg
 			if !agyLicenseUnavailable(detail) {
