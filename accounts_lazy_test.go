@@ -81,9 +81,19 @@ func TestAccountLimitsRoute(t *testing.T) {
 		t.Fatalf("refresh did not refetch: calls=%d", *calls)
 	}
 
-	for _, bad := range []string{"../secret.json", "note.txt", "missing.json", "codex-other.json"} {
-		if resp := limitsRoute(url.Values{"file": {bad}}); resp.StatusCode < 400 {
-			t.Fatalf("file %q accepted: status=%d body=%s", bad, resp.StatusCode, resp.Body)
+	// A directory with a .json name fails ReadFile even when the test runs as root.
+	if err := os.Mkdir(filepath.Join(authDir, "directory.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]int{
+		"../secret.json":   http.StatusBadRequest,
+		"note.txt":         http.StatusBadRequest,
+		"missing.json":     http.StatusNotFound,
+		"codex-other.json": http.StatusNotFound,
+		"directory.json":   http.StatusInternalServerError,
+	} {
+		if resp := limitsRoute(url.Values{"file": {file}}); resp.StatusCode != want {
+			t.Errorf("file %q: status=%d, want %d; body=%s", file, resp.StatusCode, want, resp.Body)
 		}
 	}
 }

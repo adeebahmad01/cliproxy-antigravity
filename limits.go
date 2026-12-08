@@ -433,8 +433,11 @@ func handleAccountLimits(cfg pluginConfig, authDir, file string, refresh bool) m
 		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid account file"})
 	}
 	raw, err := os.ReadFile(filepath.Join(authDir, name))
-	if err != nil {
+	if os.IsNotExist(err) {
 		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "account file not found"})
+	}
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "could not read account file"})
 	}
 	var meta map[string]any
 	if json.Unmarshal(raw, &meta) != nil {
