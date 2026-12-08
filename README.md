@@ -328,6 +328,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |
 | `acp_oneshot_session_ttl` | `30m` | `mode: acp`: the same for tool-less turns, which are usually single prompts (for example `agy`'s own safety rater). A short value keeps them from filling the session cache. |
 | `acp_session_cache_size` | `256` | `mode: acp`: most sessions kept for reuse; the least recently used is closed first (`16`–`10000`). |
+| `strip_client_metadata` | `false` | Opt-in removal of standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages, applied the same way in `print`, `acp`, and `count_tokens`. User messages and the rest of the system prompt are left as is. |
 | `accounts_dir` | empty | Directory holding one agy home per account. Accounts added from the panel go here (`~/.agy-accounts` when empty). See [Multiple accounts](#multiple-accounts). |
 
 ### Usage limits
@@ -354,6 +355,8 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
   }
   ```
 
+  Add `?file=<auth file name>` (for example `?file=agy-alice.json`) for one account's limits. `GET /v0/management/agy/accounts` lists accounts with only their cached limits; add `?limits=1` to fetch every signed-in account's limits as well (this runs `agy` for each account).
+
 - **Response headers** on every completion, for the requested model's group: `X-AGY-Limit-Group`, `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset`, `X-AGY-Limit-5h-Remaining`, `X-AGY-Limit-5h-Reset`. CLIProxyAPI forwards them to clients only when `requests.passthrough-headers: true` is set (`passthrough-headers: true` in legacy config files).
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
 
@@ -361,7 +364,7 @@ If `agy usage` reports that the account must be verified, quota refresh returns 
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
 
-Antigravity quotas are consumed per account while CLIProxyAPI cools credentials per model. To stop the host from picking the same exhausted account for another model, the plugin also keeps a **per-account cooldown**: a quota or invalid-license error benches the whole account until its reset time, every model returns the retryable `agy_account_cooling` 429 while it lasts, and the account's idle `agy acp` worker is shut down to return its memory. Transient capacity errors stay model-scoped.
+The plugin pauses the whole account only for a retryable invalid-license error and retires its idle ACP worker. Quota errors stay scoped to the affected model or the quota group reported by the usage cache, so another group with available quota remains usable.
 
 Errors use the codes CLIProxyAPI's routing pipeline understands: malformed client payloads are `request_scoped` (HTTP 400, no credential cooldown), and models `agy` does not recognise are `model_not_found` (HTTP 404). Streaming failures are reported through `host.stream.close` with a structured `error_detail`, so they keep their HTTP status instead of collapsing into a generic 500.
 
@@ -371,7 +374,7 @@ agy keeps its login, settings and conversations in `$HOME/.gemini/antigravity-cl
 
 #### Adding accounts from the CLIProxyAPI panel
 
-The plugin adds an **Antigravity accounts** entry to the management panel's sidebar. It lists every account with its usage limits and lets you add, disable and remove accounts:
+The plugin adds an **Antigravity accounts** entry to the management panel's sidebar. It lists accounts a page at a time (filterable by email) and lets you add, disable and remove accounts. Usage limits load per account on demand (**Show limits**) instead of probing every account when the page opens:
 
 1. Click **Add account**, then copy the Google sign-in URL (for example to open it in another browser profile) or click **Open Google sign-in**, and sign in with the account to add.
 2. Google then shows an authorization code. Copy it and paste it into the panel.

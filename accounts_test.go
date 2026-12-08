@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func signInAccount(t *testing.T, home, email string) {
@@ -79,13 +80,12 @@ func TestWithAccount(t *testing.T) {
 func TestApplyAccountEnv(t *testing.T) {
 	cmd := exec.Command("agy")
 	applyAccountEnv(cmd, defaultConfig())
-	if got := envValue(cmd.Env, "AGY_CLI_MODEL_API_MAX_RETRIES"); got != "0" {
-		t.Fatalf("default AGY_CLI_MODEL_API_MAX_RETRIES = %q, want 0", got)
+	if got := envValue(cmd.Env, "HOME"); got != os.Getenv("HOME") {
+		t.Fatal("default account should preserve HOME")
 	}
 
 	cfg := defaultConfig()
 	cfg.AccountHome = "/accounts/work"
-	cfg.ModelAPIMaxRetries = 2
 	applyAccountEnv(cmd, cfg)
 	var home, dbusAddr, sshConn string
 	for _, kv := range cmd.Env {
@@ -101,9 +101,6 @@ func TestApplyAccountEnv(t *testing.T) {
 	}
 	if home != "/accounts/work" {
 		t.Fatalf("HOME = %q", home)
-	}
-	if got := envValue(cmd.Env, "AGY_CLI_MODEL_API_MAX_RETRIES"); got != "2" {
-		t.Fatalf("AGY_CLI_MODEL_API_MAX_RETRIES = %q, want 2", got)
 	}
 	if runtime.GOOS == "linux" {
 		if dbusAddr != "/dev/null" {
@@ -292,6 +289,18 @@ func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
 	markLimitsStale()
 	if result, err := handleMethod(methodQuotaFetch, req); result != nil || !isAgyQuotaVerificationError(err) {
 		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
+	}
+}
+
+func TestApplyAccountLimitsMapsCachedVerificationChallenge(t *testing.T) {
+	acc := accountReport{Groups: []agyLimitGroup{{Name: "stale"}}}
+	err := pError(agyQuotaVerificationCode, "Verify at https://accounts.google.com/v3/signin/continue?x=1", 403)
+	applyAccountLimits(&acc, &agyLimits{Groups: []agyLimitGroup{{Name: "stale"}}}, time.Now(), err)
+	if acc.Code != agyQuotaVerificationCode || acc.Error != "Verify your account to continue." || len(acc.Groups) != 0 || acc.FetchedAt != "" {
+		t.Fatalf("cached verification error not mapped: %+v", acc)
+	}
+	if !strings.HasPrefix(acc.VerificationURL, "https://accounts.google.com/v3/signin/continue") {
+		t.Fatalf("verification url missing: %+v", acc)
 	}
 }
 

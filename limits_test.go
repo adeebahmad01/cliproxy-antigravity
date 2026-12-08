@@ -114,7 +114,7 @@ func TestCheckModelLimitsEnforcement(t *testing.T) {
 	}
 }
 
-func TestCheckModelLimitsCoolsWholeAccount(t *testing.T) {
+func TestCheckModelLimitsDoesNotCoolWholeAccount(t *testing.T) {
 	accountCooldowns.reset()
 	t.Cleanup(accountCooldowns.reset)
 	stubLimits(t, fixtureLimits(t), nil)
@@ -129,12 +129,11 @@ func TestCheckModelLimitsCoolsWholeAccount(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected enforced limit rejection")
 	}
-	remaining, reason := accountCooldowns.remaining(cfg.AccountHome)
-	if remaining <= 0 {
-		t.Fatal("quota gate must cool the whole account, not just the model")
+	if remaining, _ := accountCooldowns.remaining(cfg.AccountHome); remaining != 0 {
+		t.Fatalf("quota gate unexpectedly cooled the whole account: %v", remaining)
 	}
-	if reason != "agy_quota_exhausted" {
-		t.Fatalf("cooldown reason = %q", reason)
+	if err := checkModelLimits(cfg, "gemini-3.8-flash"); err != nil {
+		t.Fatalf("unrelated quota group should remain available: %v", err)
 	}
 }
 

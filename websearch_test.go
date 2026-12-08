@@ -47,21 +47,21 @@ func TestDecodeExecutorChatRequestReadsSearchFromOriginalRequest(t *testing.T) {
 	searched, err := decodeExecutorChatRequest(rpcExecutorRequest{
 		Payload:         payload,
 		OriginalRequest: []byte(`{"contents":[{"role":"user","parts":[{"text":"news today?"}]}],"tools":[{"googleSearch":{}}]}`),
-	})
+	}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !searched.WebSearch {
 		t.Fatal("googleSearch in the original Gemini request must enable web search")
 	}
-	plain, err := decodeExecutorChatRequest(rpcExecutorRequest{Payload: payload, OriginalRequest: payload})
+	plain, err := decodeExecutorChatRequest(rpcExecutorRequest{Payload: payload, OriginalRequest: payload}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if plain.WebSearch {
 		t.Fatal("a request without googleSearch must keep web search off")
 	}
-	if _, err := decodeExecutorChatRequest(rpcExecutorRequest{Payload: []byte(`{"messages":[]}`), OriginalRequest: []byte(`{"tools":[{"googleSearch":{}}]}`)}); err == nil {
+	if _, err := decodeExecutorChatRequest(rpcExecutorRequest{Payload: []byte(`{"messages":[]}`), OriginalRequest: []byte(`{"tools":[{"googleSearch":{}}]}`)}, false); err == nil {
 		t.Fatal("an invalid chat payload must still be rejected")
 	}
 }

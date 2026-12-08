@@ -275,10 +275,19 @@ stream_keepalive_interval: 15s
 		"stream_keepalive_interval: 10s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
+		"strip_client_metadata: not-a-bool\n",
 	} {
 		if _, err := parsePluginConfig([]byte(bad)); err == nil {
 			t.Fatalf("expected error for config %q", bad)
 		}
+	}
+
+	stripped, err := parsePluginConfig([]byte("strip_client_metadata: true\n"))
+	if err != nil || !stripped.StripClientMetadata {
+		t.Fatalf("expected strip_client_metadata: true to parse, got cfg=%+v err=%v", stripped, err)
+	}
+	if defaultConfig().StripClientMetadata {
+		t.Fatal("strip_client_metadata must default to false")
 	}
 }
 

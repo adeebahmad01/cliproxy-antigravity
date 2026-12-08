@@ -33,11 +33,10 @@ type pluginConfig struct {
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
 	Mode                    string
-	// ACPMaxWorkers, when > 0, caps resident `agy acp` processes. Idle workers
-	// are evicted least-recently-used first; busy workers are never killed. 0
-	// keeps one resident per account (the historical behavior).
-	ACPMaxWorkers int
-	ConvDebugFile string
+	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
+	ACPMaxWorkers       int
+	ConvDebugFile       string
+	StripClientMetadata bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
 	// are usually single prompts. ACPSessionCacheSize caps the stored sessions.
@@ -470,6 +469,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
+		case "strip_client_metadata":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: strip_client_metadata must be true or false", lineNo+1)
+			}
+			cfg.StripClientMetadata = parsed
 		case "acp_session_idle_ttl", "acp_oneshot_session_ttl":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < minACPSessionTTL || d > maxACPSessionTTL {

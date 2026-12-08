@@ -4,6 +4,21 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
+### Added
+
+- `strip_client_metadata` (default `false`): removes standalone `x-anthropic-billing-header:`, `anthropic-version:` and `anthropic-beta:` lines from `system` and `developer` messages before they reach `agy`, in `print`, `acp` and `count_tokens` alike. String content and text parts (`text`, `input_text`, `output_text`, untyped) are both handled; user, assistant and tool messages are never changed (#75).
+- Accounts page: accounts are paginated and can be filtered by email. Usage limits load per account on demand instead of probing every account when the page opens. `GET /v0/management/agy/limits?file=<auth file>` returns one account's limits (#63, by @ivanarifin).
+
+### Changed
+
+- `GET /v0/management/agy/accounts` returns only cached limits by default; add `?limits=1` for the previous behaviour of fetching every signed-in account's limits (#63).
+
+### Fixed
+
+- When `agy usage` reports that an account must be verified, quota refresh returns the non-retryable `agy_validation_required` error, with the Google verification link when one is available, instead of stale quota. The accounts page shows the link, including for cached results (#73, #63, by @ivanarifin).
+
 ## [0.10.0] - 2026-12-07
 
 ### Added

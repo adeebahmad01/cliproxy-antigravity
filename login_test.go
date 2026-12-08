@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,11 +152,17 @@ func TestAccountsManagementRoutes(t *testing.T) {
 	if err := json.Unmarshal(resp.Body, &report); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("status=%d err=%v body=%s", resp.StatusCode, err, resp.Body)
 	}
-	if len(report.Accounts) != 1 || !report.Accounts[0].SignedIn || len(report.Accounts[0].Groups) != 2 {
-		t.Fatalf("report = %#v", report)
+	if len(report.Accounts) != 1 || !report.Accounts[0].SignedIn || len(report.Accounts[0].Groups) != 0 {
+		t.Fatalf("lazy report = %#v", report)
 	}
 	if resp.Headers.Get("Cache-Control") != "no-store" {
 		t.Fatal("account details must not be stored by HTTP caches")
+	}
+
+	eager := handleManagement(managementRequest{Method: "GET", Path: "/v0/management/agy/accounts", Query: url.Values{"limits": {"1"}}})
+	report = accountsReport{}
+	if err := json.Unmarshal(eager.Body, &report); err != nil || eager.StatusCode != http.StatusOK || len(report.Accounts) != 1 || len(report.Accounts[0].Groups) != 2 {
+		t.Fatalf("eager status=%d err=%v body=%s", eager.StatusCode, err, eager.Body)
 	}
 
 	page := handleManagement(managementRequest{Method: "GET", Path: "/v0/resource/plugins/cliproxy-antigravity/accounts"})

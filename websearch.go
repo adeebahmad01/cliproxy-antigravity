@@ -9,10 +9,15 @@ var geminiSearchToolKeys = []string{"googleSearch", "google_search", "googleSear
 // decodeExecutorChatRequest decodes the chat-completions payload and records whether the
 // client asked for Google Search. CLIProxyAPI drops Gemini built-in tools when it translates
 // a Gemini request to chat-completions, so the flag is read from the untranslated request.
-func decodeExecutorChatRequest(req rpcExecutorRequest) (chatCompletionRequest, error) {
+// With stripMeta (strip_client_metadata), transport header lines are dropped from system
+// and developer messages here, so print, acp and count_tokens all see the same messages.
+func decodeExecutorChatRequest(req rpcExecutorRequest, stripMeta bool) (chatCompletionRequest, error) {
 	chatReq, err := decodeChatRequest(req.Payload)
 	if err != nil {
 		return chatReq, err
+	}
+	if stripMeta {
+		stripClientMetadata(chatReq.Messages)
 	}
 	chatReq.WebSearch = requestsGoogleSearch(req.OriginalRequest)
 	return chatReq, nil
