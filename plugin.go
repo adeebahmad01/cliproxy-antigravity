@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.10.0"
+var pluginVersion = "0.11.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -581,6 +581,7 @@ func pluginRegistration() registration {
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_oneshot_session_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a tool-less turn stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
+				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 			},
 		},
@@ -619,7 +620,7 @@ func mustErrorEnvelope(pe *pluginError) []byte {
 // without staged handoff wrapping or native-resume history trimming.
 func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.opts.ConversationID != "" {
-		if chatReq, err := decodeExecutorChatRequest(req); err == nil {
+		if chatReq, err := decodeExecutorChatRequest(req, run.cfg.StripClientMetadata); err == nil {
 			if full, err := buildChatPrompt(chatReq, "", run.cfg.Workdir); err == nil {
 				return full
 			}
@@ -631,7 +632,7 @@ func promptForTokenCount(req rpcExecutorRequest, run agyExecution) string {
 	if run.stagedBytes == 0 {
 		return run.prompt
 	}
-	chatReq, err := decodeExecutorChatRequest(req)
+	chatReq, err := decodeExecutorChatRequest(req, run.cfg.StripClientMetadata)
 	if err != nil {
 		return run.prompt
 	}

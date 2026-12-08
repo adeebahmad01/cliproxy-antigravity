@@ -247,7 +247,7 @@ func convScope(cfg pluginConfig, opts agyOptions) string {
 }
 
 func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPlan, error) {
-	chatReq, err := decodeExecutorChatRequest(req)
+	chatReq, err := decodeExecutorChatRequest(req, cfg.StripClientMetadata)
 	if err != nil {
 		return nil, err
 	}

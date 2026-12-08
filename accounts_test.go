@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func signInAccount(t *testing.T, home, email string) {
@@ -288,5 +289,17 @@ func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
 	markLimitsStale()
 	if result, err := handleMethod(methodQuotaFetch, req); result != nil || !isAgyQuotaVerificationError(err) {
 		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
+	}
+}
+
+func TestApplyAccountLimitsMapsCachedVerificationChallenge(t *testing.T) {
+	acc := accountReport{Groups: []agyLimitGroup{{Name: "stale"}}}
+	err := pError(agyQuotaVerificationCode, "Verify at https://accounts.google.com/v3/signin/continue?x=1", 403)
+	applyAccountLimits(&acc, &agyLimits{Groups: []agyLimitGroup{{Name: "stale"}}}, time.Now(), err)
+	if acc.Code != agyQuotaVerificationCode || acc.Error != "Verify your account to continue." || len(acc.Groups) != 0 || acc.FetchedAt != "" {
+		t.Fatalf("cached verification error not mapped: %+v", acc)
+	}
+	if !strings.HasPrefix(acc.VerificationURL, "https://accounts.google.com/v3/signin/continue") {
+		t.Fatalf("verification url missing: %+v", acc)
 	}
 }
