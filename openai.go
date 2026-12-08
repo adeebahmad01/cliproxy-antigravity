@@ -46,7 +46,7 @@ type chatMessage struct {
 }
 
 type openAIToolCall struct {
-	Index    int                    `json:"index,omitempty"`
+	Index    int                    `json:"index"`
 	ID       string                 `json:"id"`
 	Type     string                 `json:"type"`
 	Function openAIFunctionCallDesc `json:"function"`
