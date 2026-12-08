@@ -53,6 +53,10 @@
   .bar { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; }
   .bar > span { display: block; height: 100%; background: var(--ok); }
   .bar > span.low { background: var(--warn); } .bar > span.empty { background: var(--danger); }
+  .pager { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+  .pager .meta { margin: 0; }
+  .pager select { font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  .account .meta button { margin-left: 8px; }
   .msg { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; border: 1px solid var(--border); }
   .msg.error { color: var(--danger); border-color: var(--danger); }
   .msg.ok { color: var(--ok); border-color: var(--ok); }
@@ -74,7 +78,7 @@
 <main>
   <div class="toolbar">
     <button id="addBtn" class="primary" disabled>Add account</button>
-    <button id="refreshBtn" disabled>Refresh limits</button>
+    <button id="refreshBtn" disabled>Refresh accounts</button>
     <label class="privacy"><input id="privacyToggle" type="checkbox"> Hide email addresses</label>
   </div>
 
@@ -106,8 +110,12 @@
     <div id="addStatus" class="meta" role="status" style="margin-top:8px"></div>
   </div>
 
+  <div id="emailSearchRow" class="row hidden">
+    <input id="emailSearch" type="search" aria-label="Search accounts by email" placeholder="Search by email" autocomplete="off" spellcheck="false">
+  </div>
   <p id="summary" class="summary" role="status"></p>
   <div id="accounts" class="accounts"></div>
+  <div id="pager" class="pager hidden" role="navigation" aria-label="Account pages"></div>
 
   <dialog id="removeDialog" class="panel" aria-labelledby="removeTitle" aria-describedby="removeHelp">
     <h2 id="removeTitle">Remove account?</h2>
@@ -142,9 +150,14 @@
   let message = null;
   let pendingRemoval = null;
   let loading = false;
+  let reloadAfterLoad = false;
   let mutating = false;
   let disconnected = false;
   let hideEmail = false;
+  let page = 1;
+  let pageSize = 20;
+  const PAGE_SIZES = [20, 50, 100];
+  const limitState = new Map();
   try { hideEmail = localStorage.getItem(PRIVACY_STORE) === '1'; } catch (_) {}
   $('privacyToggle').checked = hideEmail;
 
@@ -232,7 +245,9 @@
     // Legacy panel fallback. Account mutations still use the host's protected APIs.
     switch (action) {
       case 'list':
-        return directRequest('GET', '/v0/management/agy/accounts' + (params.refresh ? '?refresh=1' : ''));
+        return directRequest('GET', '/v0/management/agy/accounts');
+      case 'limits':
+        return directRequest('GET', '/v0/management/agy/limits?file=' + encodeURIComponent(params.file) + (params.refresh ? '&refresh=1' : ''));
       case 'set-disabled':
         return directRequest('PATCH', '/v8/management/credentials/status', { name: params.file, disabled: params.disabled });
       case 'remove':
@@ -315,64 +330,182 @@
     const action = acc.disabled ? 'Enable' : 'Disable';
     const toggle = el('button', { 'aria-label': `${action} ${who}`, onclick: () => setDisabled(acc, !acc.disabled) }, action);
     const remove = el('button', { class: 'danger', 'aria-label': `Remove ${who}`, onclick: () => askToRemove(acc, index) }, 'Remove');
+    const state = limitState.get(acc.file);
+    const open = Boolean(state?.open);
+    const limits = el('button', { 'aria-expanded': String(open), 'aria-label': `Usage limits for ${who}`, onclick: () => toggleLimits(acc) }, open ? 'Hide limits' : 'Show limits');
     toggle.disabled = remove.disabled = loading || mutating;
-    const groups = el('div', { class: 'groups' });
-    for (const g of acc.groups || []) {
-      groups.append(el('div', { class: 'group' }, el('div', { class: 'name' }, quotaLabel(g.name)), ...(g.buckets || []).map(bucketRow)));
+    limits.disabled = loading || mutating || !report?.tracking;
+    let details = null;
+    if (open && state) {
+      if (state.status === 'loading') {
+        details = el('div', { class: 'meta', style: 'margin-top:12px' }, 'Loading limits…');
+      } else if (state.status === 'error') {
+        details = el('div', { class: 'err' }, 'Could not load limits. ' + (hideEmail ? '' : state.error));
+        details.append(el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Retry'));
+      } else if (state.status === 'verification') {
+        details = el('div', { class: 'err' }, 'Verify your account to continue. ',
+          !hideEmail && state.verificationURL ? el('a', { href: state.verificationURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null,
+          el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits'));
+      } else if (state.status === 'ready') {
+        const groups = el('div', { class: 'groups' });
+        for (const g of state.groups || []) {
+          groups.append(el('div', { class: 'group' }, el('div', { class: 'name' }, quotaLabel(g.name)), ...(g.buckets || []).map(bucketRow)));
+        }
+        details = el('div', {},
+          groups.children.length ? groups : el('div', { class: 'meta', style: 'margin-top:12px' }, 'No usage limits reported for this account.'),
+          el('div', { class: 'meta', style: 'margin-top:8px' },
+            state.fetchedAt ? 'Limits checked ' + new Date(state.fetchedAt).toLocaleString() : '',
+            el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits')));
+        if (state.error) {
+          const message = state.fetchedAt ? 'Could not refresh limits. Showing previous values.' : 'Could not load limits.';
+          details.append(el('div', { class: 'err' }, message + (hideEmail ? '' : ' ' + state.error)));
+        }
+      }
     }
     return el('div', { class: 'account' },
       el('header', {},
         el('div', {},
           el('div', { class: 'who' }, el('span', {}, who), status),
           hideEmail ? null : el('div', { class: 'meta' }, acc.home ? 'Home: ' + acc.home : 'Home: CLIProxyAPI user home', ' · ', acc.file)),
-        el('div', { class: 'row' }, toggle, remove)),
-      groups.children.length ? groups : null,
-      acc.fetched_at && !acc.error ? el('div', { class: 'meta' }, 'Limits checked ' + new Date(acc.fetched_at).toLocaleString()) : null,
-      acc.code === 'agy_validation_required' ? el('div', { class: 'err' },
-        'Verify your account to continue. ',
-        !hideEmail && acc.verification_url ? el('a', { href: acc.verification_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null)
-      : acc.error ? el('div', { class: 'err' },
-        groups.children.length ? 'Could not refresh limits. Showing previous values. ' : 'Account details unavailable. ',
+        el('div', { class: 'row' }, toggle, remove, limits)),
+      details,
+      acc.error ? el('div', { class: 'err' },
+        'Account details unavailable. ',
         hideEmail ? '' : acc.error) : null);
   }
 
   function render() {
     const list = $('accounts');
+    $('emailSearchRow').classList.toggle('hidden', hideEmail || disconnected || !report);
     $('accessNote').classList.toggle('hidden', !disconnected);
-    $('addBtn').disabled = disconnected || !report || loading || mutating || Boolean(login);
+    $('addBtn').disabled = disconnected || mutating || Boolean(login);
     $('refreshBtn').disabled = disconnected || loading || mutating;
-    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh limits';
+    $('refreshBtn').textContent = loading ? 'Refreshing…' : 'Refresh accounts';
     list.setAttribute('aria-busy', String(loading));
     if (!report) {
       $('summary').textContent = loading && !disconnected ? 'Loading accounts…' : '';
+      $('pager').replaceChildren();
+      $('pager').classList.add('hidden');
       list.replaceChildren();
       return;
     }
-    const { accounts, tracking } = report;
+    const { accounts: allAccounts, tracking } = report;
+    const query = hideEmail ? '' : $('emailSearch').value.trim().toLowerCase();
+    const accounts = query ? allAccounts.filter((account) => (account.email || '').toLowerCase().includes(query)) : allAccounts;
     const disabled = accounts.filter((account) => account.disabled).length;
     const enabled = accounts.filter((account) => !account.disabled && account.signed_in).length;
+    const totalPages = Math.max(1, Math.ceil(accounts.length / pageSize));
+    if (page > totalPages) page = totalPages;
+    if (page < 1) page = 1;
+    const start = (page - 1) * pageSize;
+    const visible = accounts.slice(start, start + pageSize);
     $('summary').textContent = accounts.length
       ? `${enabled} enabled · ${disabled} disabled · ${accounts.length - disabled - enabled} not signed in` +
+        ` · Showing ${start + 1}–${Math.min(start + pageSize, accounts.length)} of ${accounts.length}` +
         (tracking ? '' : ' · Usage tracking is off')
       : '';
     list.replaceChildren(...(accounts.length
-      ? accounts.map(accountCard)
-      : [el('div', { class: 'empty-state' }, 'No Antigravity accounts yet. Click “Add account” to sign one in.')]));
+      ? visible.map((acc, index) => accountCard(acc, start + index))
+      : [el('div', { class: 'empty-state' }, query ? 'No accounts match that email.' : 'No Antigravity accounts yet. Click “Add account” to sign one in.')]));
+    renderPager(accounts.length, totalPages);
   }
 
-  async function load(refresh) {
+  function renderPager(total, totalPages) {
+    const pager = $('pager');
+    pager.replaceChildren();
+    if (!report || total <= PAGE_SIZES[0]) {
+      pager.classList.add('hidden');
+      return;
+    }
+    pager.classList.remove('hidden');
+    const previous = el('button', { type: 'button', onclick: () => { page = Math.max(1, page - 1); render(); } }, 'Previous');
+    const next = el('button', { type: 'button', onclick: () => { page = Math.min(totalPages, page + 1); render(); } }, 'Next');
+    previous.disabled = page <= 1 || loading;
+    next.disabled = page >= totalPages || loading;
+    const size = el('select', { 'aria-label': 'Accounts per page', onchange: (event) => { pageSize = Number(event.target.value) || 20; page = 1; render(); } });
+    for (const value of PAGE_SIZES) {
+      const option = el('option', { value: String(value) }, String(value) + ' per page');
+      if (value === pageSize) option.selected = true;
+      size.append(option);
+    }
+    if (totalPages > 1) pager.append(previous, el('span', { class: 'meta' }, `Page ${page} of ${totalPages}`), next);
+    pager.append(size);
+  }
+
+  function toggleLimits(acc) {
+    if (loading || mutating || !report?.tracking) return;
+    const state = limitState.get(acc.file) || { status: 'idle', open: false, groups: [], fetchedAt: '', error: '' };
+    if (state.open) {
+      state.open = false;
+      limitState.set(acc.file, state);
+      render();
+      return;
+    }
+    state.open = true;
+    limitState.set(acc.file, state);
+    if (state.status === 'ready' || state.status === 'loading') {
+      render();
+      return;
+    }
+    void loadLimits(acc, false);
+  }
+
+  async function loadLimits(acc, refresh) {
+    const state = limitState.get(acc.file) || { status: 'idle', open: true, groups: [], fetchedAt: '', error: '' };
+    if (state.status === 'loading') return;
+    state.open = true;
+    state.status = 'loading';
+    state.error = '';
+    limitState.set(acc.file, state);
+    render();
+    try {
+      const data = await request('limits', { file: acc.file, refresh: refresh ? 1 : 0 });
+      if (limitState.get(acc.file) !== state) return;
+      if (!Array.isArray(data?.groups)) throw new Error('Unexpected response from CLIProxyAPI.');
+      const challenge = data.code === 'agy_validation_required';
+      state.status = challenge ? 'verification' : 'ready';
+      state.verificationURL = challenge ? data.verification_url || '' : '';
+      state.groups = data.groups;
+      state.fetchedAt = data.fetched_at || '';
+      state.error = data.error || '';
+      limitState.set(acc.file, state);
+    } catch (error) {
+      if (limitState.get(acc.file) !== state) return;
+      if (error.auth) {
+        limitState.delete(acc.file);
+        disconnect();
+        return;
+      }
+      state.status = 'error';
+      state.error = error.message;
+      limitState.set(acc.file, state);
+    }
+    render();
+  }
+
+  async function load() {
     if (loading || disconnected) return;
     loading = true;
     render();
     try {
-      const nextReport = await request('list', { refresh });
+      const nextReport = await request('list');
       if (!Array.isArray(nextReport?.accounts)) throw new Error('Unexpected response from CLIProxyAPI.');
-      if (!disconnected) report = nextReport;
+      if (!disconnected) {
+        report = nextReport;
+        const files = new Set(report.accounts.map((account) => account.file));
+        for (const file of [...limitState.keys()]) {
+          if (!files.has(file)) limitState.delete(file);
+        }
+      }
     } catch (error) {
       reportError('Could not load accounts.', error);
     } finally {
       loading = false;
       render();
+      if (reloadAfterLoad) {
+        reloadAfterLoad = false;
+        void load();
+      }
     }
   }
 
@@ -385,7 +518,7 @@
       if (disconnected) return;
       update();
       showMessage(success, 'ok');
-      await load(false);
+      await load();
     } catch (error) {
       reportError(failure, error);
     } finally {
@@ -398,7 +531,7 @@
     return mutate('set-disabled', { file: acc.file, disabled },
       disabled ? 'Account disabled.' : 'Account enabled.', 'Could not change account status.', () => {
         acc.disabled = disabled;
-        if (disabled) { acc.groups = []; acc.fetched_at = ''; }
+        if (disabled) limitState.delete(acc.file);
       });
   }
 
@@ -416,11 +549,12 @@
     if (!acc || $('removeDialog').returnValue !== 'remove') return;
     return mutate('remove', { file: acc.file }, 'Account removed.', 'Could not remove the account.', () => {
       report.accounts = report.accounts.filter((account) => account !== acc);
+      limitState.delete(acc.file);
     });
   }
 
   async function startLogin() {
-    if (login || !report || loading || mutating || disconnected) return;
+    if (login || mutating || disconnected) return;
     const attempt = { state: '', timer: null };
     login = attempt;
     showMessage('');
@@ -480,7 +614,11 @@
       if (data.status === 'ok') {
         endLogin();
         showMessage('Account added.', 'ok');
-        return load(false);
+        if (loading) {
+          reloadAfterLoad = true;
+          return;
+        }
+        return load();
       }
       if (data.status === 'error') {
         endLogin();
@@ -549,8 +687,16 @@
     }
   }
 
+  $('emailSearch').addEventListener('input', () => {
+    page = 1;
+    render();
+  });
   $('privacyToggle').addEventListener('change', () => {
     hideEmail = $('privacyToggle').checked;
+    if (hideEmail) {
+      $('emailSearch').value = '';
+      page = 1;
+    }
     try { localStorage.setItem(PRIVACY_STORE, hideEmail ? '1' : '0'); } catch (_) {}
     renderMessage();
     render();
@@ -558,7 +704,7 @@
   $('addBtn').addEventListener('click', startLogin);
   $('copyLoginUrlBtn').addEventListener('click', copyLoginUrl);
   $('loginUrlInput').addEventListener('click', () => $('loginUrlInput').select());
-  $('refreshBtn').addEventListener('click', () => { showMessage(''); void load(true); });
+  $('refreshBtn').addEventListener('click', () => { showMessage(''); void load(); });
   $('codeForm').addEventListener('submit', submitCode);
   $('removeDialog').addEventListener('close', confirmRemoval);
   $('cancelBtn').addEventListener('click', async () => {
@@ -567,7 +713,7 @@
     await cancelSession(state);
   });
   try { sessionStorage.removeItem('agy-accounts-key'); } catch (_) {}
-  if (parentOrigin || panelKey()) void load(false);
+  if (parentOrigin || panelKey()) void load();
   else disconnect();
 })();
 </script>

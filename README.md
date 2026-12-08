@@ -348,6 +348,8 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
   }
   ```
 
+  Add `?file=<auth file name>` (for example `?file=agy-alice.json`) for one account's limits. `GET /v0/management/agy/accounts` lists accounts with only their cached limits; add `?limits=1` to fetch every signed-in account's limits as well (this runs `agy` for each account).
+
 - **Response headers** on every completion, for the requested model's group: `X-AGY-Limit-Group`, `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset`, `X-AGY-Limit-5h-Remaining`, `X-AGY-Limit-5h-Reset`. CLIProxyAPI forwards them to clients only when `requests.passthrough-headers: true` is set (`passthrough-headers: true` in legacy config files).
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
 
@@ -363,7 +365,7 @@ agy keeps its login, settings and conversations in `$HOME/.gemini/antigravity-cl
 
 #### Adding accounts from the CLIProxyAPI panel
 
-The plugin adds an **Antigravity accounts** entry to the management panel's sidebar. It lists every account with its usage limits and lets you add, disable and remove accounts:
+The plugin adds an **Antigravity accounts** entry to the management panel's sidebar. It lists accounts a page at a time (filterable by email) and lets you add, disable and remove accounts. Usage limits load per account on demand (**Show limits**) instead of probing every account when the page opens:
 
 1. Click **Add account**, then copy the Google sign-in URL (for example to open it in another browser profile) or click **Open Google sign-in**, and sign in with the account to add.
 2. Google then shows an authorization code. Copy it and paste it into the panel.
