@@ -1386,10 +1386,9 @@ func agyAccountNotEligible(msg string) bool {
 
 // agyAccountNotEligibleError builds the credential error for an ineligible
 // account under the shared auto-disable policy.
-func agyAccountNotEligibleError(msg string, autoDisable bool) error {
+func agyAccountNotEligibleError(msg string) error {
 	const fallback = "Antigravity account is not eligible; verify the account in the browser"
-	return agyAutoDisableError(msg, fallback, autoDisable,
-		pError("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden))
+	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
 }
 
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
@@ -1439,8 +1438,10 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
-		case agyTOSViolation(msg) || isAgyTOSReason(structured.Reason):
-			return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
+		case isAgyTOSReason(structured.Reason):
+			return agyTOSViolationError(nonEmpty(structured.ShortError, msg), currentConfig().AutoDisableTOS)
+		case agyTOSViolation(structured.ShortError):
+			return agyTOSViolationError(structured.ShortError, false)
 		case agyLicenseUnavailable(msg) || agyLicenseUnavailable(structured.ShortError):
 			detail := msg
 			if !agyLicenseUnavailable(detail) {
@@ -1452,7 +1453,7 @@ func classifyAgyError(err error, stderr string) error {
 			if !agyAccountNotEligible(detail) {
 				detail = structured.ShortError
 			}
-			return agyAccountNotEligibleError(detail, currentConfig().AutoDisableTOS)
+			return agyAccountNotEligibleError(detail)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the
 			// retryable flag, but do not force a 120s credential cooldown for
@@ -1485,11 +1486,11 @@ func classifyAgyError(err error, stderr string) error {
 
 	switch {
 	case agyTOSViolation(msg):
-		return agyTOSViolationError(msg, currentConfig().AutoDisableTOS)
+		return agyTOSViolationError(msg, false)
 	case agyLicenseUnavailable(msg):
 		return agyLicenseUnavailableError(msg, currentConfig().AutoDisableInvalidLicense)
 	case agyAccountNotEligible(msg):
-		return agyAccountNotEligibleError(msg, currentConfig().AutoDisableTOS)
+		return agyAccountNotEligibleError(msg)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"):
 		markLimitsStale()
 		// An exhausted individual quota can report days until reset; cool the
@@ -1568,7 +1569,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := decodeExecutorChatRequest(req)
+	chatReq, err := decodeExecutorChatRequest(req, cfg.StripClientMetadata)
 	if err != nil {
 		return agyExecution{}, err
 	}

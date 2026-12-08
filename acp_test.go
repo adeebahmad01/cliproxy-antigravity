@@ -1472,7 +1472,7 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 
 // The accepted TOS wording "for violating the Terms of Service" must classify
 // as a credential error and honor AutoDisableTOS.
-func TestACPTurnResultTOSWordingHonorsAutoDisable(t *testing.T) {
+func TestACPTurnResultTOSWordingDoesNotDisable(t *testing.T) {
 	banner := "⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."
 	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
 	orig := currentConfig()
@@ -1487,9 +1487,6 @@ func TestACPTurnResultTOSWordingHonorsAutoDisable(t *testing.T) {
 		}
 		pe := asPluginError(err)
 		wantCode := "agy_permission_denied"
-		if autoDisable {
-			wantCode = tosViolationCode
-		}
 		if pe.Code != wantCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
 			t.Fatalf("auto-disable=%v: got %s/%d retryable=%v, want %s/403 non-retryable", autoDisable, pe.Code, pe.HTTPStatus, pe.Retryable, wantCode)
 		}

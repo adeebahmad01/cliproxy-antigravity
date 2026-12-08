@@ -691,7 +691,7 @@ func TestClassifyAgyErrorLicenseBannerRequiresItsOwnOptIn(t *testing.T) {
 	}
 }
 
-func TestClassifyAgyErrorEligibilitySharesAutoDisable(t *testing.T) {
+func TestClassifyAgyErrorEligibilityDoesNotDisable(t *testing.T) {
 	msg := "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue."
 	orig := currentConfig()
 	defer setConfig(orig)
@@ -699,30 +699,18 @@ func TestClassifyAgyErrorEligibilitySharesAutoDisable(t *testing.T) {
 	autoDisable := orig
 	autoDisable.AutoDisableTOS = true
 	setConfig(autoDisable)
-	pe := asPluginError(classifyAgyError(errors.New(msg), ""))
-	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
-		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
-	}
-
-	coolDown := orig
-	coolDown.AutoDisableTOS = false
-	setConfig(coolDown)
-	pe = asPluginError(classifyAgyError(errors.New(msg), ""))
-	if pe.Code != "agy_account_not_eligible" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
-		t.Fatalf("auto-disable off: got %s/%d retryable=%v, want agy_account_not_eligible/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
-	}
-
 	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"Eligibility check failed: account is not eligible for Antigravity."}`
-	setConfig(autoDisable)
-	pe = asPluginError(classifyAgyError(errors.New("agent failed"), structured))
-	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
-		t.Fatalf("structured auto-disable on: got %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	for _, err := range []error{classifyAgyError(errors.New(msg), ""), classifyAgyError(errors.New("agent failed"), structured)} {
+		pe := asPluginError(err)
+		if pe.Code != "agy_account_not_eligible" || pe.HTTPStatus != http.StatusForbidden || !pe.Retryable || pe.RetryAfterSeconds != 30 {
+			t.Fatalf("eligibility error = %+v; want retryable 403 without auto-disable", pe)
+		}
 	}
 }
 
 func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
-	resetAt := time.Date(2026, 12, 8, 14, 15, 22, 0, time.UTC)
-	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at 2026-12-08T14:15:22Z (in 93h25m0s)"
+	resetAt := time.Now().UTC().Add(93*time.Hour + 25*time.Minute).Truncate(time.Second)
+	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"
 	structured := `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"` + short + `"}`
 	pe := asPluginError(classifyAgyError(errors.New("agent failed"), structured))
 	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
@@ -820,8 +808,8 @@ func TestClassifyAgyErrorTOSViolationIsCredentialError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		pe := asPluginError(classifyAgyError(tc.err, tc.stderr))
-		if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
-			t.Fatalf("classifyAgyError(%v, %q) = %s/%d retryable=%v, want tos_violation/403 non-retryable", tc.err, tc.stderr, pe.Code, pe.HTTPStatus, pe.Retryable)
+		if pe.Code != "agy_permission_denied" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("classifyAgyError(%v, %q) = %s/%d retryable=%v, want permission denied without disabling by default", tc.err, tc.stderr, pe.Code, pe.HTTPStatus, pe.Retryable)
 		}
 	}
 }
