@@ -1593,3 +1593,31 @@ func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
 		t.Fatalf("auxiliary build left %d refs held, want 0", held)
 	}
 }
+
+// Streaming clients require choices[].delta.tool_calls[].index on every call,
+// including the first one at index 0 (issue #77).
+func TestToolCallsMarshalIndex(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]}`))
+	invoke := func(cmd string) string {
+		return "<invoke name=\"bash\">\n<parameter name=\"command\">" + cmd + "</parameter>\n</invoke>\n"
+	}
+	calls, ok := parseToolCalls("<function_calls>\n"+invoke("ls")+invoke("pwd")+"</function_calls>", tools)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
+	}
+	raw, err := json.Marshal(map[string]any{"tool_calls": calls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		ToolCalls []map[string]any `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for i, call := range decoded.ToolCalls {
+		if got, present := call["index"]; !present || got != float64(i) {
+			t.Fatalf("tool call %d: index = %v (present=%v), want %d in %s", i, got, present, i, raw)
+		}
+	}
+}

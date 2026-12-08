@@ -23,6 +23,10 @@ type pluginConfig struct {
 	LimitsTracking             bool
 	LimitsRefreshInterval      string
 	EnforceLimits              bool
+	AutoDisableTOS             bool
+	AutoDisableInvalidLicense  bool
+	ModelAPIMaxRetries         int
+	ModelAPIMaxRetriesSet      bool
 	AccountsDir                string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error" or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
@@ -46,10 +50,11 @@ type pluginConfig struct {
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		BinaryPath:              "agy",
-		PrintTimeout:            "30m",
-		LimitsTracking:          true,
-		LimitsRefreshInterval:   "1m",
+		BinaryPath:            "agy",
+		PrintTimeout:          "30m",
+		LimitsTracking:        true,
+		LimitsRefreshInterval: "1m",
+
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
@@ -81,7 +86,8 @@ const (
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
-		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries
 }
 
 var configState = struct {
@@ -130,17 +136,26 @@ func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, e
 	return cfg, nil
 }
 
-// applyAccountEnv points agy at the account's home, where it keeps its login and sessions.
+// applyAccountEnv configures the agy child process environment: the account
+// home (where agy keeps its login and sessions) and the model API retry budget.
+// Setting the retry budget from the plugin avoids relying on server-wide env
+// configuration and lets exhausted capacity fail over to another account quickly.
 func applyAccountEnv(cmd *exec.Cmd, cfg pluginConfig) {
-	if cfg.AccountHome == "" {
+	if cfg.AccountHome == "" && !cfg.ModelAPIMaxRetriesSet {
 		return
 	}
 	// Later duplicates win, so these override the inherited values.
-	env := append(os.Environ(), "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
-	if runtime.GOOS == "linux" {
-		// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
-		// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
-		env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+	env := os.Environ()
+	if cfg.ModelAPIMaxRetriesSet {
+		env = append(env, "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(cfg.ModelAPIMaxRetries))
+	}
+	if cfg.AccountHome != "" {
+		env = append(env, "HOME="+cfg.AccountHome, "USERPROFILE="+cfg.AccountHome)
+		if runtime.GOOS == "linux" {
+			// Isolate per-account homes from the user's shared D-Bus/Secret Service keyring
+			// so agy stores and reads tokens from HOME/.gemini/antigravity-cli/.
+			env = append(env, "DBUS_SESSION_BUS_ADDRESS=/dev/null", "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22")
+		}
 	}
 	cmd.Env = env
 }
@@ -407,6 +422,25 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: enforce_limits must be true or false", lineNo+1)
 			}
 			cfg.EnforceLimits = parsed
+		case "auto_disable_tos":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_tos must be true or false", lineNo+1)
+			}
+			cfg.AutoDisableTOS = parsed
+		case "auto_disable_invalid_license":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: auto_disable_invalid_license must be true or false", lineNo+1)
+			}
+			cfg.AutoDisableInvalidLicense = parsed
+		case "model_api_max_retries":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: model_api_max_retries must be a non-negative integer", lineNo+1)
+			}
+			cfg.ModelAPIMaxRetries = parsed
+			cfg.ModelAPIMaxRetriesSet = true
 		case "max_prompt_bytes":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || (parsed != 0 && parsed < 16*1024) {

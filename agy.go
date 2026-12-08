@@ -1257,6 +1257,183 @@ func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
 	return structured, found, strings.Join(text, "\n")
 }
 
+// agyTransientUnavailable reports whether an Antigravity error message is the
+// transient "no capacity" 503 that should cool down the credential and retry
+// instead of being surfaced as a successful empty turn.
+func agyTransientUnavailable(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "no capacity available") ||
+		strings.Contains(lower, "unavailable (code 503)") ||
+		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
+}
+
+// agyCapacityBanner matches the upstream no-capacity banner by its leading
+// wording. agyTransientUnavailable stays deliberately broad for stderr
+// diagnostics, but an assistant answer that merely mentions capacity (say, a
+// Kubernetes cluster with no free nodes) must not be discarded as a 503.
+func agyCapacityBanner(body string) bool {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	if strings.HasPrefix(lower, "no capacity available for model ") {
+		return true
+	}
+	if strings.HasPrefix(lower, "our servers are experiencing high traffic") &&
+		strings.Contains(lower, "try again") {
+		return true
+	}
+	return strings.HasPrefix(lower, "unavailable (code 503)") &&
+		strings.Contains(lower, "no capacity available")
+}
+
+// agyQuotaReset extracts the reset delay from a quota banner. It understands
+// the relative form ("Resets in 98h43m51s.") and the absolute form agy uses
+// for the weekly model limit ("resets at 2026-12-08T14:15:22Z (in 93h25m0s)").
+func agyQuotaReset(msg string) time.Duration {
+	lower := strings.ToLower(msg)
+	const atMarker = "resets at "
+	if idx := strings.Index(lower, atMarker); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len(atMarker):])
+		if cut := strings.IndexAny(rest, " \t\n\r("); cut >= 0 {
+			rest = rest[:cut]
+		}
+		if resetAt, err := time.Parse(time.RFC3339, rest); err == nil {
+			if d := time.Until(resetAt); d > 0 {
+				return d
+			}
+		}
+		// Fall back to the parenthesized duration, e.g. "(in 93h25m0s)".
+		if in := strings.Index(lower[idx:], "(in "); in >= 0 {
+			rest := msg[idx+in+len("(in "):]
+			if cut := strings.Index(rest, ")"); cut >= 0 {
+				rest = rest[:cut]
+			}
+			rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+			if d, err := time.ParseDuration(rest); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	const marker = "resets in "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+len(marker):]
+	if cut := strings.IndexAny(rest, ".\n\r"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+	d, err := time.ParseDuration(rest)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+const tosViolationCode = "tos_violation"
+
+const (
+	agyLicensePrefix     = "you do not have a valid license of this product"
+	agyEligibilityPrefix = "eligibility check failed"
+	agyTOsBannerPrefix   = "this service has been disabled in this account"
+	agyWeeklyLimitPrefix = "antigravity weekly limit for "
+)
+
+func agyWarningBody(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if strings.HasPrefix(msg, "⚠") {
+		msg = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(msg, "⚠"), "\ufe0f"))
+	}
+	return strings.ToLower(msg)
+}
+
+// agyLicenseUnavailable reports the ⚠ license banner that agy emits when its
+// entitlement check fails. The credential cannot serve the request, so this is
+// an account-level rejection rather than assistant content.
+func agyLicenseUnavailable(msg string) bool {
+	return strings.HasPrefix(agyWarningBody(msg), agyLicensePrefix)
+}
+
+// isAgyTOSReason reports whether an upstream policy reason means the account
+// has been deactivated for a Terms of Service violation.
+func isAgyTOSReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "TOS_VIOLATION", "SERVICE_SUSPENDED":
+		return true
+	}
+	return false
+}
+
+// agyTOSViolation reports whether the agent surfaced a Terms of Service
+// violation. This is a credential-level failure: the account has been
+// deactivated upstream and must be taken out of rotation.
+func agyTOSViolation(msg string) bool {
+	lower := agyWarningBody(msg)
+	return isAgyTOSReason(msg) || (strings.HasPrefix(lower, agyTOsBannerPrefix) && strings.Contains(lower, "terms of service"))
+}
+
+// agyAutoDisableError is the shared opt-in policy for the account-level
+// rejections that can disable a credential: Terms of Service violations with a
+// structured reason, and (when explicitly enabled) an invalid license. With
+// auto-disable on, the tos_violation code tells CLIProxyAPI to deactivate the
+// credential. With it off, a cooldown is returned so the host only pauses the
+// credential before retrying. Eligibility failures never use this path.
+func agyAutoDisableError(msg, fallback string, autoDisable bool, cooldown error) error {
+	if autoDisable {
+		return pError(tosViolationCode, nonEmpty(msg, fallback), http.StatusForbidden)
+	}
+	return cooldown
+}
+
+// agyTOSViolationError builds the credential error for a Terms of Service
+// violation under the shared auto-disable policy.
+func agyTOSViolationError(msg string, autoDisable bool) error {
+	const fallback = "Antigravity account has been deactivated for a Terms of Service violation"
+	return agyAutoDisableError(msg, fallback, autoDisable,
+		pError("agy_permission_denied", nonEmpty(msg, fallback), http.StatusForbidden))
+}
+
+// agyLicenseUnavailableError builds the credential error for the invalid
+// license banner under the shared auto-disable policy. With auto-disable off it
+// keeps a brief retryable cooldown because the entitlement check is sometimes
+// transient.
+func agyLicenseUnavailableError(msg string, autoDisable bool) error {
+	const fallback = "Antigravity account does not have a valid license"
+	return agyAutoDisableError(msg, fallback, autoDisable,
+		pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, fallback), http.StatusServiceUnavailable, 30))
+}
+
+// agyAccountNotEligible recognizes the explicit eligibility banner. Browser
+// verification can restore access; this is not a permanent disable signal.
+func agyAccountNotEligible(msg string) bool {
+	lower := agyWarningBody(msg)
+	return strings.HasPrefix(lower, agyEligibilityPrefix+":") && strings.Contains(lower, "not eligible for antigravity")
+}
+
+// agyAccountNotEligibleError is retryable: the browser verification flow can
+// restore access, so eligibility must not permanently disable the credential.
+func agyAccountNotEligibleError(msg string) error {
+	const fallback = "Antigravity account is not eligible; verify the account in the browser"
+	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
+}
+
+// agyErrorBanner reports whether the agent surfaced a terminal upstream error
+// as its assistant message (a leading ⚠ banner) instead of failing the turn.
+// The account-level checks are anchored to the known upstream banner wording so
+// an ordinary answer that merely discusses Terms of Service or licensing is not
+// rejected as an account failure.
+func agyErrorBanner(msg string) bool {
+	t := strings.TrimSpace(msg)
+	if !strings.HasPrefix(t, "⚠") {
+		return false
+	}
+	body := agyWarningBody(t)
+	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
+		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
+		(strings.HasPrefix(body, agyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
+	return agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
+		agyTOSViolation(body) || agyLicenseUnavailable(body)
+}
+
 func classifyAgyError(err error, stderr string) error {
 	structured, hasStructured, stderrText := splitAgyStderr(stderr)
 
@@ -1284,8 +1461,32 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
+		case isAgyTOSReason(structured.Reason):
+			return agyTOSViolationError(nonEmpty(structured.ShortError, msg), currentConfig().AutoDisableTOS)
+		case agyTOSViolation(structured.ShortError):
+			return agyTOSViolationError(structured.ShortError, false)
+		case agyLicenseUnavailable(structured.ShortError):
+			return agyLicenseUnavailableError(structured.ShortError, currentConfig().AutoDisableInvalidLicense)
+		case agyAccountNotEligible(structured.ShortError):
+			return agyAccountNotEligibleError(structured.ShortError)
+		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
+			// Keep recognized capacity failures retryable even if agy omits the
+			// retryable flag, but do not force a 120s credential cooldown for
+			// UNAVAILABLE payloads that agy marks as non-retryable.
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if structured.Retryable || agyTransientUnavailable(detail) {
+				return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
+			}
+			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			markLimitsStale()
+			// Structured quota errors still carry the reset wording; attach it as
+			// the cooldown so the host rests this credential until the quota renews
+			// instead of retrying a dead account on every request.
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if reset := agyQuotaReset(detail); reset > 0 {
+				return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+			}
 			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
@@ -1299,8 +1500,19 @@ func classifyAgyError(err error, stderr string) error {
 	}
 
 	switch {
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
+	case !hasStructured && agyTOSViolation(msg):
+		return agyTOSViolationError(msg, false)
+	case !hasStructured && agyLicenseUnavailable(msg):
+		return agyLicenseUnavailableError(msg, currentConfig().AutoDisableInvalidLicense)
+	case !hasStructured && agyAccountNotEligible(msg):
+		return agyAccountNotEligibleError(msg)
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"):
 		markLimitsStale()
+		// An exhausted individual quota can report days until reset; cool the
+		// credential until then so every request does not retry a dead account.
+		if reset := agyQuotaReset(msg); reset > 0 {
+			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+		}
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pError(errorCodeRequestScoped, nonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
@@ -1308,6 +1520,11 @@ func classifyAgyError(err error, stderr string) error {
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
 		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case agyTransientUnavailable(msg):
+		// Check capacity after the more specific quota, request, and credential
+		// classes so an unrelated error that merely quotes capacity wording does
+		// not get misclassified as a retryable 503.
+		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	default:
 		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}
