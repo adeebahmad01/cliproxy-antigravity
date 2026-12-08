@@ -50,9 +50,17 @@ func (r *accountCooldownRegistry) set(home string, d time.Duration, reason strin
 		return
 	}
 	key := accountCooldownKeyForHome(home)
-	until := time.Now().Add(d)
+	now := time.Now()
+	until := now.Add(d)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Prune expired entries so a long-lived process does not retain an entry
+	// for every account it has ever cooled.
+	for k, note := range r.entries {
+		if !note.until.After(now) {
+			delete(r.entries, k)
+		}
+	}
 	if existing, ok := r.entries[key]; ok && existing.until.After(until) {
 		return
 	}

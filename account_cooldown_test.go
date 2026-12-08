@@ -42,6 +42,23 @@ func TestAccountCooldownBlocksAccountUntilExpiry(t *testing.T) {
 	}
 }
 
+func TestAccountCooldownSetPrunesExpiredEntries(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+
+	expired := t.TempDir()
+	accountCooldowns.set(expired, time.Millisecond, "agy_license_unavailable")
+	time.Sleep(5 * time.Millisecond)
+	accountCooldowns.set(t.TempDir(), time.Minute, "agy_license_unavailable")
+
+	accountCooldowns.mu.Lock()
+	_, retained := accountCooldowns.entries[accountCooldownKeyForHome(expired)]
+	accountCooldowns.mu.Unlock()
+	if retained {
+		t.Fatal("expired entry was not pruned when a new cooldown was stored")
+	}
+}
+
 func TestAccountCooldownExpires(t *testing.T) {
 	accountCooldowns.reset()
 	t.Cleanup(accountCooldowns.reset)
