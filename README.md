@@ -132,7 +132,7 @@ plugins:
       limits_tracking: true # track Antigravity usage limits via agy usage --json
       limits_refresh_interval: "1m"
       enforce_limits: false # reject requests with 429 when the model's quota group is exhausted
-      auto_disable_tos: true # disable accounts that Antigravity rejects for a Terms of Service violation, an invalid license, or an eligibility failure
+      auto_disable_tos: false # opt in to disabling an account only for a structured Terms of Service reason
       model_api_max_retries: 0 # fail over immediately instead of retrying inside agy for minutes
 ```
 
