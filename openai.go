@@ -198,7 +198,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 
 	// For a single user message in a resumed conversation without tools, pass the content directly.
 	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, imagePaths...)
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, true, imagePaths...)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
 		}
@@ -212,6 +212,16 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 			}
 		}
 		return content, nil
+	}
+
+	// Only messages after the most recent assistant reply are part of the turn
+	// being answered. In print mode historical media blocks are skipped so an
+	// expired or huge reference from an old turn cannot break later requests.
+	lastAssistantIdx := -1
+	for i, msg := range messages {
+		if strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
+			lastAssistantIdx = i
+		}
 	}
 
 	var b strings.Builder
@@ -243,7 +253,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, imagePaths...)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, i > lastAssistantIdx, imagePaths...)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -581,10 +591,13 @@ func stageImage(dataURLOrPath string, workdir string) (string, error) {
 }
 
 func messageContentText(raw json.RawMessage, workdir string) (string, error) {
-	return messageContent(raw, workdir, nil, nil)
+	return messageContent(raw, workdir, nil, nil, false)
 }
 
-func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, imagePaths ...*[]string) (string, error) {
+// messageContent converts an OpenAI message to prompt text. In print mode
+// (attachments == nil) media is only staged for the current turn; historical
+// blocks are skipped so each later turn does not re-download old references.
+func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, allowMedia bool, imagePaths ...*[]string) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -609,6 +622,9 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				parts = append(parts, text)
 			}
 		case "image_url", "input_image", "image":
+			if attachments == nil && !allowMedia {
+				continue
+			}
 			imgURL := ""
 			if imgMap, ok := block["image_url"].(map[string]any); ok {
 				imgURL, _ = imgMap["url"].(string)
@@ -650,7 +666,7 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
 			if attachments == nil {
-				if mediaRefs == nil {
+				if mediaRefs == nil || !allowMedia {
 					continue
 				}
 				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
@@ -658,7 +674,11 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					continue // Unresolvable file IDs were historically ignored in print mode.
 				}
 				if err != nil {
-					return "", fmt.Errorf("could not stage %s attachment", block["type"])
+					// Print historically ignored these blocks. Keep text and usable
+					// attachments even if a reference (including history) is unavailable.
+					// Do not include the underlying error or a potentially signed URL.
+					parts = append(parts, "[Attachment unavailable]")
+					continue
 				}
 				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue

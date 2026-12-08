@@ -1511,11 +1511,14 @@ func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
 // Print-mode media refs must stay held until agy exits, while auxiliary prompt
 // builds (token counting) must not pin the staged files.
 func TestPrintMediaCompatibility(t *testing.T) {
-	const payload = `{"model":"agy/default","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.test/old.mp4"}}]},{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"file-abc"},{"type":"input_video","input_video":{"url":"https://example.test/current.mp4"}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]}]}`
+	const payload = `{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"keep history"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4?signature=private"}}]},{"role":"assistant","content":"previous answer"},{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"file-abc"},{"type":"input_video","input_video":{"url":"https://example.test/current.mp4"}},{"type":"video_url","video_url":{"url":"https://example.test/broken.mp4?signature=private"}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]}]}`
 	var fetched []string
 	previous := remoteFetchClientOverride
 	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		fetched = append(fetched, r.URL.Path)
+		if r.URL.Path != "/current.mp4" {
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("expired"))}, nil
+		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"video/mp4"}}, Body: io.NopCloser(strings.NewReader("test video"))}, nil
 	})}
 	t.Cleanup(func() { remoteFetchClientOverride = previous })
@@ -1529,11 +1532,16 @@ func TestPrintMediaCompatibility(t *testing.T) {
 	}
 	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
 	defer releaseMediaRefs(refs)
-	if err != nil || len(refs) != 3 || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") {
+	if err != nil || len(refs) != 2 || !strings.Contains(prompt, "keep history") || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "[Attached video]") || strings.Count(prompt, "[Attachment unavailable]") != 1 || strings.Contains(prompt, "signature=") {
 		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
-	if len(fetched) != 2 || fetched[0] != "/old.mp4" || fetched[1] != "/current.mp4" {
+	if len(fetched) != 2 || fetched[0] != "/current.mp4" || fetched[1] != "/broken.mp4" {
 		t.Fatalf("unexpected downloads: %v", fetched)
+	}
+	for _, path := range fetched {
+		if path == "/old.mp4" {
+			t.Fatal("historical media was downloaded again")
+		}
 	}
 	if ext := mediaExtension("application/octet-stream", "test.a\nb"); ext != ".bin" {
 		t.Fatalf("unsafe extension: %q", ext)
