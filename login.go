@@ -480,14 +480,16 @@ const accountsManagementPath = "/agy/accounts"
 const accountsResourcePath = "/accounts"
 
 type accountReport struct {
-	File      string          `json:"file"`
-	Email     string          `json:"email"`
-	Home      string          `json:"home,omitempty"`
-	Disabled  bool            `json:"disabled"`
-	SignedIn  bool            `json:"signed_in"`
-	FetchedAt string          `json:"fetched_at,omitempty"`
-	Groups    []agyLimitGroup `json:"groups"`
-	Error     string          `json:"error,omitempty"`
+	File            string          `json:"file"`
+	Email           string          `json:"email"`
+	Home            string          `json:"home,omitempty"`
+	Disabled        bool            `json:"disabled"`
+	SignedIn        bool            `json:"signed_in"`
+	FetchedAt       string          `json:"fetched_at,omitempty"`
+	Groups          []agyLimitGroup `json:"groups"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	VerificationURL string          `json:"verification_url,omitempty"`
 }
 
 type accountsReport struct {
@@ -559,6 +561,13 @@ func listAccounts(cfg pluginConfig, authDir string, refresh bool) accountsReport
 			}
 			if err != nil {
 				acc.Error = err.Error()
+				if isAgyQuotaVerificationError(err) {
+					acc.Code = agyQuotaVerificationCode
+					acc.VerificationURL = agyQuotaVerificationURL(acc.Error)
+					acc.Error = "Verify your account to continue."
+					acc.Groups = []agyLimitGroup{}
+					acc.FetchedAt = ""
+				}
 			}
 		}()
 	}
