@@ -111,8 +111,9 @@ func accountCoolingError(cfg pluginConfig) error {
 	return pRetryableErrorAfter("agy_account_cooling", message, http.StatusTooManyRequests, seconds)
 }
 
-// classifyAgyErrorForAccount classifies an execution error and records any
-// quota window against the account that produced it.
+// classifyAgyErrorForAccount classifies an execution error and applies any
+// account-wide policy that follows from it. Quota and rate-limit results stay
+// scoped to their model/quota group and never reach the account registry.
 func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) error {
 	classified := classifyAgyError(err, stderr)
 	classified = handleTOSFailover(cfg.AccountHome, classified)
@@ -120,9 +121,8 @@ func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) erro
 	return classified
 }
 
-<<<<<<< HEAD
-// handleTOSFailover keeps a terminal license/TOS rejection from aborting the
-// client request. The host treats tos_violation as terminal: it disables the
+// handleTOSFailover keeps a terminal ToS rejection from aborting the client
+// request. The host treats tos_violation as terminal: it disables the
 // credential and returns 403, which forces clients such as Zed to retry by
 // hand. Instead the plugin disables the auth file itself and returns a normal
 // retryable 503 so the host rotates to the next credential within the same
