@@ -1528,3 +1528,16 @@ func TestStreamHeldForLeadingBanner(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
+	banner := "individual quota reached: please upgrade your subscription. resets in 1h."
+	if !agyErrorBanner("⚠ Individual quota reached: Please upgrade your subscription. Resets in 1h.") {
+		t.Fatal("classifier should accept the colon form")
+	}
+	if !streamCouldBeErrorBanner(banner) {
+		t.Fatal("stream guard must hold text the classifier accepts")
+	}
+	if streamCouldBeErrorBanner("individual quota reached is a dashboard metric") {
+		t.Fatal("ordinary prose should still stream")
+	}
+}
