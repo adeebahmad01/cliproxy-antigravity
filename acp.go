@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,13 +119,14 @@ func (m acpModelSet) has(id string) bool {
 }
 
 type acpClient struct {
-	key     string
-	home    string
-	busy    atomic.Int64
-	cmd     *exec.Cmd
-	in      io.WriteCloser
-	writeCh chan acpWriteReq
-	next    atomic.Int64
+	key      string
+	home     string
+	busy     atomic.Int64
+	lastUsed atomic.Int64 // unix nanos of the last acquire, for LRU eviction
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	writeCh  chan acpWriteReq
+	next     atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan acpReply
@@ -161,10 +163,11 @@ func (t *tailBuffer) String() string {
 }
 
 type acpStart struct {
-	home   string
-	done   chan struct{}
-	client *acpClient
-	err    error
+	home    string
+	done    chan struct{}
+	client  *acpClient
+	err     error
+	waiters int // acquires blocked on done; each holds a reservation
 }
 
 var acpPool = struct {
@@ -255,16 +258,25 @@ func resolveSessionWorkdir(workdir string) string {
 // acquireACP returns the live resident client for cfg's account, starting one when needed.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	key := acpPoolKey(cfg)
+	// Read the cap before taking acpPool: setConfig holds configState while it
+	// detaches pool generations, so the reverse order would deadlock.
+	maxWorkers := currentConfig().ACPMaxWorkers
 	acpPool.Lock()
 	if acpPool.retired {
 		acpPool.Unlock()
 		return nil, pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
 	}
+	if err := accountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
+		return nil, err
+	}
 	if c := acpPool.clients[key]; c != nil && c.alive() {
+		reserveACPClientLocked(c)
 		acpPool.Unlock()
 		return c, nil
 	}
 	if pending := acpPool.starting[key]; pending != nil {
+		pending.waiters++
 		acpPool.Unlock()
 		<-pending.done
 		return pending.client, pending.err
@@ -276,6 +288,7 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 
 	client, err := startACP(cfg, key, false)
 
+	var evicted []*acpClient
 	acpPool.Lock()
 	delete(acpPool.temps, client)
 	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
@@ -291,11 +304,161 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	}
 	if err == nil && stillValid {
 		acpPool.clients[key] = client
+		// Reserve one slot for this caller and one for every acquire that
+		// joined while the worker was starting. This must happen under the
+		// pool lock: once it is unlocked an idle worker is evictable and the
+		// caller has no safe window to increment busy itself.
+		for i := 0; i <= pending.waiters; i++ {
+			reserveACPClientLocked(client)
+		}
+		evicted = evictIdleACPLocked(key, maxWorkers)
 	}
 	pending.client, pending.err = client, err
 	acpPool.Unlock()
+	for _, c := range evicted {
+		c := c
+		safeGo("evictACP", func() {
+			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+		})
+	}
 	close(pending.done)
 	return pending.client, pending.err
+}
+
+// reserveACPClientLocked marks c as in use. The caller must hold acpPool.
+func reserveACPClientLocked(c *acpClient) {
+	c.lastUsed.Store(time.Now().UnixNano())
+	c.busy.Add(1)
+}
+
+// reserveACPClient reserves the pooled resident backing a stored session.
+// Session reuse reads the client from the conversation record, so it must
+// revalidate residency under the pool lock before touching it: an LRU eviction
+// or a generation reload may already be shutting the worker down.
+func reserveACPClient(c *acpClient) bool {
+	if c == nil {
+		return false
+	}
+	acpPool.Lock()
+	defer acpPool.Unlock()
+	if acpPool.retired || acpPool.clients[c.key] != c || !c.alive() {
+		return false
+	}
+	reserveACPClientLocked(c)
+	return true
+}
+
+// evictIdleACPLocked removes idle residents beyond max workers, oldest first.
+// Busy workers and the resident that is about to serve the current request are
+// never candidates, so the cap is soft: a burst across more accounts than max
+// still runs, and the surplus is reclaimed as soon as the turns finish.
+// The caller must hold acpPool and shut the returned clients down after unlock.
+func evictIdleACPLocked(keep string, max int) []*acpClient {
+	if max <= 0 {
+		return nil
+	}
+	var evicted []*acpClient
+	for key, c := range acpPool.clients {
+		if !c.alive() {
+			delete(acpPool.clients, key)
+			evicted = append(evicted, c)
+		}
+	}
+	overflow := len(acpPool.clients) - max
+	if overflow <= 0 {
+		return evicted
+	}
+	candidates := make([]*acpClient, 0, len(acpPool.clients))
+	for key, c := range acpPool.clients {
+		if key == keep || c.busy.Load() > 0 || !c.alive() {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastUsed.Load() < candidates[j].lastUsed.Load()
+	})
+	if overflow > len(candidates) {
+		overflow = len(candidates)
+	}
+	for _, c := range candidates[:overflow] {
+		delete(acpPool.clients, c.key)
+		evicted = append(evicted, c)
+	}
+	return evicted
+}
+
+// trimACPIdle evicts idle workers beyond max, oldest first. It is safe to call
+// while the pool is empty or within cap.
+func trimACPIdle(max int) {
+	if max <= 0 {
+		return
+	}
+	acpPool.Lock()
+	var evicted []*acpClient
+	if len(acpPool.clients) > max {
+		evicted = evictIdleACPLocked("", max)
+	}
+	acpPool.Unlock()
+	for _, c := range evicted {
+		c := c
+		safeGo("trimACP", func() {
+			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+		})
+	}
+}
+
+// trimACPAfterWork applies the cap once a turn (or model discovery) releases
+// its worker. Reading the config first avoids touching the pool at all when the
+// cap is disabled.
+func trimACPAfterWork() {
+	if currentConfig().ACPMaxWorkers <= 0 {
+		return
+	}
+	safeGo("trimACPAfterWork", func() {
+		trimACPIdle(currentConfig().ACPMaxWorkers)
+	})
+}
+
+// retireACPAccount closes the resident of one account once its turns finish.
+// It backs the invalid-license account cooldown: that credential cannot serve
+// until it is revalidated, so its worker is retired instead of waiting for LRU
+// eviction. Quota and rate-limit errors never call this.
+func retireACPAccount(home, reason string) {
+	key := accountCooldownKeyForHome(home)
+	var retired []*acpClient
+	acpPool.Lock()
+	for poolKey, pending := range acpPool.starting {
+		if accountCooldownKeyForHome(pending.home) == key {
+			delete(acpPool.starting, poolKey)
+		}
+	}
+	var temporary []*acpClient
+	for c := range acpPool.temps {
+		if accountCooldownKeyForHome(c.home) == key {
+			delete(acpPool.temps, c)
+			temporary = append(temporary, c)
+		}
+	}
+	for poolKey, c := range acpPool.clients {
+		if accountCooldownKeyForHome(c.home) == key {
+			delete(acpPool.clients, poolKey)
+			retired = append(retired, c)
+		}
+	}
+	acpPool.Unlock()
+	for _, c := range temporary {
+		c.shutdown(errors.New(reason))
+	}
+	for _, c := range retired {
+		c := c
+		safeGo("retireACPAccount", func() {
+			for c.busy.Load() > 0 {
+				time.Sleep(time.Second)
+			}
+			c.shutdown(errors.New(reason))
+		})
+	}
 }
 
 // retireACPExcept closes the residents of homes outside keep once their turns finish.
@@ -333,6 +496,7 @@ func livePooledACP(cfg pluginConfig) *acpClient {
 		return nil
 	}
 	if c := acpPool.clients[acpPoolKey(cfg)]; c != nil && c.alive() {
+		reserveACPClientLocked(c)
 		return c
 	}
 	return nil
@@ -434,6 +598,11 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 	if acpPool.retired {
 		acpPool.Unlock()
 		err := pRetryableError("plugin_quiescing", "cliproxy-antigravity plugin is shutting down", http.StatusServiceUnavailable)
+		c.shutdown(err)
+		return nil, err
+	}
+	if err := accountCoolingError(cfg); err != nil {
+		acpPool.Unlock()
 		c.shutdown(err)
 		return nil, err
 	}
@@ -723,6 +892,12 @@ func (c *acpClient) unregister(sessionID string) {
 }
 
 func (c *acpClient) wrapErr(err error) error {
+	classified := c.classifyErr(err)
+	noteAccountCooldownFromError(c.home, classified)
+	return classified
+}
+
+func (c *acpClient) classifyErr(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -963,18 +1138,16 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	var sessionID string
 	if reuse != nil {
 		c, sessionID = reuse.client, reuse.sessionID
-		c.busy.Add(1)
-		defer c.busy.Add(-1)
-		if !c.alive() {
+		if !reserveACPClient(c) {
 			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 		}
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	} else {
 		var err error
 		if c, err = acquireACP(cfg); err != nil {
 			return agyResult{}, nil, err, false
 		}
-		c.busy.Add(1)
-		defer c.busy.Add(-1)
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 		info, err := c.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 		if err != nil {
 			return agyResult{}, nil, c.wrapErr(err), !c.alive()
@@ -1085,6 +1258,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			usage := acpUsageToAgy(res.Usage)
 			result, err := acpTurnResult(sessionID, text.String(), usage)
+			noteAccountCooldownFromError(c.home, err)
 			return result, err, false
 		case <-ctx.Done():
 			cancelTurn()

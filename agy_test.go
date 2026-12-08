@@ -708,6 +708,38 @@ func TestClassifyAgyErrorEligibilityDoesNotDisable(t *testing.T) {
 	}
 }
 
+func TestClassifyAgyErrorDisabledAccountBanner(t *testing.T) {
+	cfg := currentConfig()
+	t.Cleanup(func() { setConfig(cfg) })
+	disabled := cfg
+	disabled.AutoDisableTOS = false
+	setConfig(disabled)
+
+	const banner = "⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal."
+	if !agyErrorBanner(banner) {
+		t.Fatal("expected a leading account banner")
+	}
+	if got := asPluginError(classifyAgyError(nil, banner)); got.Code != "agy_permission_denied" || got.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("got %s/%d, want agy_permission_denied/403 without auto-disable", got.Code, got.HTTPStatus)
+	}
+	if agyErrorBanner("⚠ This service has been disabled in this account.") {
+		t.Fatal("an abbreviated banner without the ToS wording must not be treated as an account failure")
+	}
+}
+
+func TestClassifyAgyErrorStructuredToSBannerWithStreamError(t *testing.T) {
+	cfg := currentConfig()
+	t.Cleanup(func() { setConfig(cfg) })
+	enabled := cfg
+	enabled.AutoDisableTOS = true
+	setConfig(enabled)
+	const structured = `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"reason":"TOS_VIOLATION","short_error":"⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."}`
+	got := asPluginError(classifyAgyError(errors.New("stream failed"), structured))
+	if got.Code != tosViolationCode || got.HTTPStatus != http.StatusForbidden || got.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want tos_violation/403 non-retryable", got.Code, got.HTTPStatus, got.Retryable)
+	}
+}
+
 func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
 	resetAt := time.Now().UTC().Add(93*time.Hour + 25*time.Minute).Truncate(time.Second)
 	short := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"

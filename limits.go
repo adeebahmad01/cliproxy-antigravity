@@ -381,7 +381,8 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
 			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
 		}
-		return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		err := &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		return err
 	}
 	return nil
 }
