@@ -194,7 +194,7 @@ The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cac
 
 ### Audio, Video, and File Attachments
 
-ACP only advertises image prompts, so requests carrying `input_audio`, `video_url`, `input_video`, `file`, or `input_file` blocks are executed in `print` mode instead. The plugin stages each attachment under `<workdir>/.cliproxy_media/` and references it with an `@path` mention; `agy` reads it with its own file tool, so no ffmpeg, whisper, or other external dependency is required.
+ACP only advertises image prompts, so requests carrying `input_audio`, `video_url`, `input_video`, `file`, or `input_file` blocks are executed in `print` mode instead. The plugin stages each attachment under `<workdir>/.cliproxy_media/` and references it with an `@path` mention; `agy` reads it with its own file tool, so no ffmpeg, whisper, or other external dependency is required. Only media from the turn being answered is staged: media blocks from earlier messages are skipped so an expired or oversized historical reference cannot break a later turn, and a current attachment that cannot be staged leaves a neutral placeholder while the text and other attachments continue.
 
 ```json
 {
