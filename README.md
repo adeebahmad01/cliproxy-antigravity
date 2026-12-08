@@ -321,6 +321,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |
 | `acp_oneshot_session_ttl` | `30m` | `mode: acp`: the same for tool-less turns, which are usually single prompts (for example `agy`'s own safety rater). A short value keeps them from filling the session cache. |
 | `acp_session_cache_size` | `256` | `mode: acp`: most sessions kept for reuse; the least recently used is closed first (`16`–`10000`). |
+| `strip_client_metadata` | `false` | Opt-in removal of standalone `x-anthropic-billing-header:`, `anthropic-version:`, and `anthropic-beta:` lines from `system` and `developer` messages, applied the same way in `print`, `acp`, and `count_tokens`. User messages and the rest of the system prompt are left as is. |
 | `accounts_dir` | empty | Directory holding one agy home per account. Accounts added from the panel go here (`~/.agy-accounts` when empty). See [Multiple accounts](#multiple-accounts). |
 
 ### Usage limits
