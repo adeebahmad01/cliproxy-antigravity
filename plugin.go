@@ -486,6 +486,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return nil, pError("limits_tracking_disabled", "limits tracking is disabled in the cliproxy-antigravity configuration", http.StatusServiceUnavailable)
 		}
 		limits, _, err := currentLimits(cfg)
+		// A verification challenge supersedes any previously cached quota for this fetch.
+		if isAgyQuotaVerificationError(err) {
+			return nil, err
+		}
 		if limits == nil {
 			if err == nil {
 				err = fmt.Errorf("Antigravity usage limits are unavailable")
