@@ -737,7 +737,8 @@ func (c *acpClient) wrapErr(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return classifyAgyError(err, "")
 	}
-	return classifyAgyError(err, c.stderr.String())
+	// A resident worker's stderr spans turns and cannot identify this failure.
+	return classifyAgyError(err, "")
 }
 
 func isACPModelRejection(err *acpRPCError) bool {
@@ -1005,6 +1006,21 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
 }
 
+// acpTurnResult converts a completed ACP turn into a plugin result. A leading
+// ⚠ error banner is an upstream failure even when the failed turn reports
+// usage, so it must never leak to the client as assistant content.
+func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
+	if agyErrorBanner(text) {
+		return agyResult{}, classifyAgyError(errors.New(strings.TrimSpace(text)), "")
+	}
+	return agyResult{
+		ConversationID: sessionID,
+		Status:         "SUCCESS",
+		Response:       text,
+		Usage:          usage,
+	}, nil
+}
+
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
 func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
 	done := make(chan acpPromptOutcome, 1)
@@ -1067,12 +1083,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			if res.StopReason == "refusal" {
 				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
-			return agyResult{
-				ConversationID: sessionID,
-				Status:         "SUCCESS",
-				Response:       text.String(),
-				Usage:          acpUsageToAgy(res.Usage),
-			}, nil, false
+			usage := acpUsageToAgy(res.Usage)
+			result, err := acpTurnResult(sessionID, text.String(), usage)
+			return result, err, false
 		case <-ctx.Done():
 			cancelTurn()
 			waitPrompt(done)

@@ -303,3 +303,13 @@ func TestApplyAccountLimitsMapsCachedVerificationChallenge(t *testing.T) {
 		t.Fatalf("verification url missing: %+v", acc)
 	}
 }
+
+func envValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, key+"="); ok {
+			value = v
+		}
+	}
+	return value
+}

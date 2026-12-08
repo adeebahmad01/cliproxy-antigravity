@@ -129,6 +129,42 @@ enforce_limits: null
 	}
 }
 
+func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
+	cfg, err := parsePluginConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should default to false")
+	}
+	if cfg.AutoDisableInvalidLicense {
+		t.Fatal("auto_disable_invalid_license must default to false")
+	}
+	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\nauto_disable_invalid_license: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS || !cfg.AutoDisableInvalidLicense {
+		t.Fatal("ToS and invalid-license policies must be independently configurable")
+	}
+	if _, err := parsePluginConfig([]byte("auto_disable_invalid_license: sometimes\n")); err == nil {
+		t.Fatal("invalid license setting must reject non-boolean values")
+	}
+	if cfg.ModelAPIMaxRetries != 0 {
+		t.Fatalf("model_api_max_retries should default to 0, got %d", cfg.ModelAPIMaxRetries)
+	}
+	cfg, err = parsePluginConfig([]byte("model_api_max_retries: 3\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelAPIMaxRetries != 3 {
+		t.Fatalf("model_api_max_retries = %d, want 3", cfg.ModelAPIMaxRetries)
+	}
+	if _, err = parsePluginConfig([]byte("model_api_max_retries: -1\n")); err == nil {
+		t.Fatal("negative model_api_max_retries should be rejected")
+	}
+}
+
 func TestExpandHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -258,6 +294,18 @@ stream_keepalive_interval: 15s
 	}
 	if defaultConfig().StripClientMetadata {
 		t.Fatal("strip_client_metadata must default to false")
+	}
+}
+
+func TestACPSettingsChangedIncludesRetryBudget(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ModelAPIMaxRetries = base.ModelAPIMaxRetries + 1
+	if !acpSettingsChanged(base, changed) {
+		t.Fatal("expected ModelAPIMaxRetries change to retire resident agy processes")
+	}
+	if acpSettingsChanged(base, base) {
+		t.Fatal("identical config must not be reported as changed")
 	}
 }
 
