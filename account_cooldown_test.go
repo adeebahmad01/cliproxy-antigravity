@@ -18,7 +18,7 @@ func TestAccountCooldownBlocksAccountUntilExpiry(t *testing.T) {
 		t.Fatalf("fresh account reported cooling: %v", err)
 	}
 
-	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_rate_limit", "weekly limit", http.StatusTooManyRequests, 120))
+	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_license_unavailable", "weekly limit", http.StatusTooManyRequests, 120))
 
 	cooling := accountCoolingError(cfg)
 	if cooling == nil {
@@ -60,6 +60,8 @@ func TestAccountCooldownIgnoresTransientErrors(t *testing.T) {
 
 	home := t.TempDir()
 	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_upstream_unavailable", "no capacity", http.StatusServiceUnavailable, 120))
+	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_quota_exhausted", "Gemini quota", http.StatusTooManyRequests, 120))
+	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_rate_limit", "model rate limit", http.StatusTooManyRequests, 120))
 	if err := accountCoolingError(pluginConfig{AccountHome: home}); err != nil {
 		t.Fatalf("transient capacity error cooled the account: %v", err)
 	}
@@ -70,8 +72,8 @@ func TestAccountCooldownKeepsLongestWindow(t *testing.T) {
 	t.Cleanup(accountCooldowns.reset)
 
 	home := t.TempDir()
-	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_rate_limit", "short", http.StatusTooManyRequests, 600))
-	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_rate_limit", "long", http.StatusTooManyRequests, 30))
+	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_license_unavailable", "short", http.StatusTooManyRequests, 600))
+	noteAccountCooldownFromError(home, pRetryableErrorAfter("agy_license_unavailable", "long", http.StatusTooManyRequests, 30))
 	remaining, _ := accountCooldowns.remaining(home)
 	if remaining < 9*time.Minute {
 		t.Fatalf("short window replaced the long one: %v", remaining)

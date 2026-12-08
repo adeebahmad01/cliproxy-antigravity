@@ -364,7 +364,7 @@ If `agy usage` reports that the account must be verified, quota refresh returns 
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
 
-Antigravity quotas are consumed per account while CLIProxyAPI cools credentials per model. To stop the host from picking the same exhausted account for another model, the plugin also keeps a **per-account cooldown**: a quota or invalid-license error benches the whole account until its reset time, every model returns the retryable `agy_account_cooling` 429 while it lasts, and the account's idle `agy acp` worker is shut down to return its memory. Transient capacity errors stay model-scoped.
+The plugin pauses the whole account only for a retryable invalid-license error and retires its idle ACP worker. Quota errors stay scoped to the affected model or the quota group reported by the usage cache, so another group with available quota remains usable.
 
 Errors use the codes CLIProxyAPI's routing pipeline understands: malformed client payloads are `request_scoped` (HTTP 400, no credential cooldown), and models `agy` does not recognise are `model_not_found` (HTTP 404). Streaming failures are reported through `host.stream.close` with a structured `error_detail`, so they keep their HTTP status instead of collapsing into a generic 500.
 

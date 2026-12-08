@@ -13,12 +13,8 @@ import (
 	"time"
 )
 
-// accountCooldownNote keeps an Antigravity account out of rotation until its
-// quota resets. CLIProxyAPI cools a credential per model, but Antigravity
-// consumes quota per account: picking the same account for another model after
-// an exhausted 429 burns a request and can extend the limit. The registry below
-// is deliberately account-scoped (not model-scoped), so every model skips the
-// account until the reset time.
+// accountCooldownNote temporarily pauses an account for account-wide failures.
+// Quota errors stay scoped to the host's model or the usage cache's quota group.
 type accountCooldownNote struct {
 	until  time.Time
 	reason string
@@ -124,6 +120,7 @@ func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) erro
 	return classified
 }
 
+<<<<<<< HEAD
 // handleTOSFailover keeps a terminal license/TOS rejection from aborting the
 // client request. The host treats tos_violation as terminal: it disables the
 // credential and returns 403, which forces clients such as Zed to retry by
@@ -156,10 +153,10 @@ func handleTOSFailover(home string, err error) error {
 	return pRetryableErrorAfter("agy_tos_disabled", pe.Message, http.StatusServiceUnavailable, 1)
 }
 
-// noteAccountCooldownFromError records the account cooldown when a classified
-// error carries a reset window. Capacity and other transient failures stay with
-// the host's model-scoped cooldown; quota and license failures bench the whole
-// account because they cannot be fixed by switching models.
+// noteAccountCooldownFromError applies only account-wide policy. Quota and
+// rate-limit errors are model/group scoped, so they must never rest every model
+// on the account or retire its worker. Only an invalid-license rejection is
+// treated as account-wide here.
 func noteAccountCooldownFromError(home string, err error) {
 	if err == nil {
 		return
@@ -169,7 +166,7 @@ func noteAccountCooldownFromError(home string, err error) {
 		return
 	}
 	switch pe.Code {
-	case "agy_rate_limit", "agy_quota_exhausted", "agy_license_unavailable":
+	case "agy_license_unavailable":
 	default:
 		return
 	}
