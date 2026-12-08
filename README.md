@@ -124,7 +124,7 @@ plugins:
       binary_path: "agy"
       workdir: "/absolute/path/to/your/project"
       mode: "print" # print (default) or acp
-      acp_max_workers: 0 # cap resident acp workers; idle LRU are evicted (0 = unlimited)
+      acp_max_workers: 0 # 0 = one resident per account (no cap)
       print_timeout: "30m"
       dangerously_skip_permissions: false
       sandbox: false

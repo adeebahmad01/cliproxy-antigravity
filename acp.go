@@ -421,9 +421,9 @@ func trimACPAfterWork() {
 }
 
 // retireACPAccount closes the resident of one account once its turns finish.
-// It backs the account cooldown: an account that cannot serve quota cannot use
-// its worker either, so the memory is returned immediately instead of waiting
-// for LRU eviction.
+// It backs the invalid-license account cooldown: that credential cannot serve
+// until it is revalidated, so its worker is retired instead of waiting for LRU
+// eviction. Quota and rate-limit errors never call this.
 func retireACPAccount(home, reason string) {
 	key := accountCooldownKeyForHome(home)
 	var retired []*acpClient
