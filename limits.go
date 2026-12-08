@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,10 +173,55 @@ func runAgyUsage(ctx context.Context, cfg pluginConfig, legacy bool) (agyLimits,
 		return agyLimits{}, fmt.Errorf("agy usage: %w", ctx.Err()), false
 	}
 	if errWait != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
+		}
 		return agyLimits{}, classifyAgyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
 	}
 	limits, err := parseAgyUsageOutput(stdout.Bytes())
+	if err != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
+		}
+	}
 	return limits, err, false
+}
+
+const agyQuotaVerificationCode = "agy_validation_required"
+
+var agyQuotaVerificationMarker = regexp.MustCompile(`(?i)\b(?:VALIDATION_REQUIRED|verify your account to continue|please verify your account in your browser to continue)\b`)
+var agyQuotaVerificationCandidate = regexp.MustCompile(`(?i)https://[^\s<>"'\\]+`)
+
+// Detect the challenge only for the usage command. Verification is not a generic
+// permission failure, rate limit, or a signal to change an account's state.
+func agyQuotaVerificationError(stderr string) error {
+	structured, _, text := splitAgyStderr(stderr)
+	if !strings.EqualFold(structured.Reason, "VALIDATION_REQUIRED") &&
+		!agyQuotaVerificationMarker.MatchString(text) && !agyQuotaVerificationMarker.MatchString(structured.ShortError) {
+		return nil
+	}
+	message := "Verify your account to continue"
+	if link := agyQuotaVerificationURL(text + "\n" + structured.ShortError); link != "" {
+		message += ": " + link
+	}
+	return pError(agyQuotaVerificationCode, message, http.StatusForbidden)
+}
+
+func agyQuotaVerificationURL(text string) string {
+	text = strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(text)
+	for _, candidate := range agyQuotaVerificationCandidate.FindAllString(text, -1) {
+		link, err := url.Parse(candidate)
+		if err == nil && link.Scheme == "https" && strings.EqualFold(link.Host, "accounts.google.com") &&
+			link.User == nil && link.EscapedPath() == "/v3/signin/continue" && link.RawQuery != "" && link.Fragment == "" {
+			return link.String()
+		}
+	}
+	return ""
+}
+
+func isAgyQuotaVerificationError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == agyQuotaVerificationCode
 }
 
 func unsupportedAgyUsage(stderr string) bool {
@@ -416,12 +464,14 @@ type managementResponse struct {
 }
 
 type limitsReport struct {
-	Provider    string          `json:"provider"`
-	Tracking    bool            `json:"tracking"`
-	FetchedAt   string          `json:"fetched_at,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Groups      []agyLimitGroup `json:"groups"`
-	Error       string          `json:"error,omitempty"`
+	Provider        string          `json:"provider"`
+	Tracking        bool            `json:"tracking"`
+	FetchedAt       string          `json:"fetched_at,omitempty"`
+	Description     string          `json:"description,omitempty"`
+	Groups          []agyLimitGroup `json:"groups"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	VerificationURL string          `json:"verification_url,omitempty"`
 }
 
 // handleAccountLimits returns the usage limits for one auth file. The accounts
@@ -476,7 +526,14 @@ func handleAccountLimits(cfg pluginConfig, authDir, file string, refresh bool) m
 	status := http.StatusOK
 	if limitErr != nil {
 		report.Error = limitErr.Error()
-		if limits == nil {
+		if isAgyQuotaVerificationError(limitErr) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
 			status = http.StatusBadGateway
 		}
 	}
@@ -538,7 +595,14 @@ func handleManagement(req managementRequest) managementResponse {
 	status := http.StatusOK
 	if err != nil {
 		report.Error = err.Error()
-		if limits == nil {
+		if isAgyQuotaVerificationError(err) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
 			status = http.StatusBadGateway
 		}
 	}

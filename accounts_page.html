@@ -342,6 +342,10 @@
       } else if (state.status === 'error') {
         details = el('div', { class: 'err' }, 'Could not load limits. ' + (hideEmail ? '' : state.error));
         details.append(el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Retry'));
+      } else if (state.status === 'verification') {
+        details = el('div', { class: 'err' }, 'Verify your account to continue. ',
+          !hideEmail && state.verificationURL ? el('a', { href: state.verificationURL, target: '_blank', rel: 'noopener noreferrer' }, 'Open verification link') : null,
+          el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits'));
       } else if (state.status === 'ready') {
         const groups = el('div', { class: 'groups' });
         for (const g of state.groups || []) {
@@ -458,7 +462,9 @@
       const data = await request('limits', { file: acc.file, refresh: refresh ? 1 : 0 });
       if (limitState.get(acc.file) !== state) return;
       if (!Array.isArray(data?.groups)) throw new Error('Unexpected response from CLIProxyAPI.');
-      state.status = 'ready';
+      const challenge = data.code === 'agy_validation_required';
+      state.status = challenge ? 'verification' : 'ready';
+      state.verificationURL = challenge ? data.verification_url || '' : '';
       state.groups = data.groups;
       state.fetchedAt = data.fetched_at || '';
       state.error = data.error || '';
