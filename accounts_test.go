@@ -80,8 +80,8 @@ func TestWithAccount(t *testing.T) {
 func TestApplyAccountEnv(t *testing.T) {
 	cmd := exec.Command("agy")
 	applyAccountEnv(cmd, defaultConfig())
-	if got := envValue(cmd.Environ(), "HOME"); got != os.Getenv("HOME") {
-		t.Fatal("default account should inherit HOME")
+	if cmd.Env != nil {
+		t.Fatalf("default account should inherit the environment, got %v", cmd.Env)
 	}
 
 	cfg := defaultConfig()

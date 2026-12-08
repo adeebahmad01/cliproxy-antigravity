@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -279,16 +281,58 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	return result, plan.stagedBytes, nil
 }
 
-// streamHeldForLeadingBanner reports whether the un-emitted stream prefix is
-// still undecided: whitespace only, or whitespace followed by a leading ⚠
-// banner. Holding the leading whitespace prevents a later banner chunk from
-// being emitted as ordinary mid-stream content.
+// Hold only unresolved prefixes of known banners; ordinary warning-led
+// assistant output should start streaming as soon as it diverges. Leading
+// whitespace is held so a banner split after it is still seen at position 0.
 func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 	if emittedLen != 0 {
 		return false
 	}
-	trimmed := strings.TrimLeft(streamed, " \t\r\n")
-	return trimmed == "" || strings.HasPrefix(trimmed, "⚠")
+	trimmed := strings.TrimLeftFunc(streamed, unicode.IsSpace)
+	if trimmed == "" || !utf8.FullRuneInString(trimmed) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(trimmed, "⚠")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimLeftFunc(strings.TrimPrefix(rest, "\ufe0f"), unicode.IsSpace)
+	if !utf8.FullRuneInString(rest) {
+		return true
+	}
+	return streamCouldBeErrorBanner(strings.ToLower(rest))
+}
+
+// streamCouldBeErrorBanner reports whether the text after a leading ⚠ is still
+// compatible with a known banner. Once the wording diverges from every banner
+// starter, ordinary warning-led output can stream immediately instead of being
+// held until the turn completes.
+func streamCouldBeErrorBanner(lower string) bool {
+	for _, prefix := range [...]string{
+		"no capacity available for model ",
+		"our servers are experiencing high traffic",
+		"unavailable (code 503)",
+		agyLicensePrefix,
+		agyEligibilityPrefix,
+		agyTOsBannerPrefix,
+		agyWeeklyLimitPrefix,
+	} {
+		if strings.HasPrefix(prefix, lower) || strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	const quotaAnchor = "individual quota reached"
+	if strings.HasPrefix(quotaAnchor, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, quotaAnchor); ok {
+		// Only the structured "reached. Please upgrade…" / "reached. … Resets
+		// in…" banner qualifies; "reached is a dashboard metric" is a normal
+		// answer and should stream.
+		after = strings.TrimLeft(after, " \t")
+		return after == "" || strings.HasPrefix(after, ".") || strings.HasPrefix(after, "-")
+	}
+	return false
 }
 
 // executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates;

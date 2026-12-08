@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and account cooldowns retire the worker of an exhausted account
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`, plus `agent_thought_chunk` reasoning summaries as `reasoning_content`; print mode has no thought text)
@@ -59,7 +59,7 @@ Requests are served through an enabled `agy` auth file in CLIProxyAPI's `auth-di
 ## Requirements & Platform Support
 
 - CLIProxyAPI v8 with dynamic-library plugin support (tested against v8.0.72)
-- The official Antigravity CLI installed and available as `agy` (or `agy.exe` on Windows), or configured via `binary_path`
+- The official Antigravity CLI installed and available as `agy` (or `agy.exe` on Windows), or configured via `binary_path`. The banner and model retry behavior target `agy` 1.5.25; check with `agy --version`.
 - An authenticated Antigravity CLI session (`agy` should work normally before using the plugin)
 - Precompiled binary release assets are provided for all tier-1 supported operating systems:
   - **Linux**: `linux_amd64.zip`, `linux_arm64.zip` (`.so`)
@@ -133,7 +133,8 @@ plugins:
       limits_refresh_interval: "1m"
       enforce_limits: false # reject requests with 429 when the model's quota group is exhausted
       auto_disable_tos: false # opt in to disabling an account only for a structured Terms of Service reason
-      model_api_max_retries: 0 # fail over immediately instead of retrying inside agy for minutes
+      auto_disable_invalid_license: false # keep license failures retryable by default
+      model_api_max_retries: 0 # explicit 0 disables internal retries; omit to inherit the environment
 ```
 
 3. Start CLIProxyAPI and inspect `/v1/models`.
@@ -317,8 +318,9 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `limits_tracking` | `true` | Track Antigravity usage limits by running `agy usage --json` (no tokens consumed). |
 | `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). Limits are also refreshed after any quota error. |
 | `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting `agy`. Off by default because paid plans may continue on AI credits after a limit is reached. |
-| `model_api_max_retries` | `0` | Passed to agy as `AGY_CLI_MODEL_API_MAX_RETRIES`. `0` makes an exhausted-capacity turn return immediately so CLIProxyAPI can cool the credential down and retry another account; higher values let agy retry internally first. |
+| `model_api_max_retries` | unset | Inherits `AGY_CLI_MODEL_API_MAX_RETRIES` unless explicitly configured. Setting `0` disables internal retries. |
 | `auto_disable_tos` | `false` | Opt in to disabling an account and retrying another account only on a structured ToS reason. Invalid licenses, eligibility errors, plain-text banners, and ordinary 403s never persist a disable. |
+| `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns a retryable 503 with a 30-second cooldown by default. Set to `true` to report it as terminal so CLIProxyAPI can disable the credential. Independent of `auto_disable_tos`. |
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` or `error`, in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). `mode: acp` stages the full prompt, or only the new messages when it continues a reused session; it reports the staged size on non-streaming responses only, and it cancels a permission prompt for that read like any other unless `dangerously_skip_permissions` is set. |
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file that `agy` reads in full), `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying), or `trim`. With `trim`, a full `mode: acp` prompt drops the oldest messages after the system messages and the first user message until it fits, and marks the gap with a note; the newest messages stay complete and no file read round is needed. If the kept head and the newest message alone are still over the limit, or the request carries attachments, the full prompt is staged as with `stage`. Follow-ups on a reused session and `mode: print` also stage. Ignored when `max_prompt_bytes` is `0`. |
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |

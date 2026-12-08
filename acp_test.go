@@ -52,6 +52,12 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" '\u00a0'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
@@ -166,6 +172,39 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	reply := strings.Index(s, `"content":"acp ok (`)
 	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
 		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestExecuteStreamACPHoldsSplitUnicodeLicenseBanner(t *testing.T) {
+	useTempModelCache(t)
+	t.Setenv("ACP_TEST_LICENSE_BANNER", "1")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AutoDisableTOS = false
+	setConfig(cfg)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	req := rpcExecutorRequest{
+		StreamID:     "s-license-banner",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": cfg.AccountHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr == nil || asPluginError(closeErr).Code != "agy_license_unavailable" {
+		t.Fatalf("stream close error = %v, want agy_license_unavailable", closeErr)
+	}
+	if stream.Len() != 0 {
+		t.Fatalf("whitespace/banner was emitted as successful SSE: %q", stream.String())
 	}
 }
 
@@ -1420,6 +1459,38 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 	if res.Response != answer || res.Usage.TotalTokens != 15 || res.ConversationID != "conv-1" || res.Status != "SUCCESS" {
 		t.Fatalf("unexpected result: %#v", res)
 	}
+
+	kubernetesAnswer := "⚠ There is no capacity available in your Kubernetes cluster. Add a node."
+	res, err = acpTurnResult("conv-2", kubernetesAnswer, usage)
+	if err != nil {
+		t.Fatalf("ordinary answer mentioning capacity should succeed, got %v", err)
+	}
+	if res.Response != kubernetesAnswer {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+}
+
+// The accepted TOS wording "for violating the Terms of Service" must classify
+// as a credential error and honor AutoDisableTOS.
+func TestACPTurnResultTOSWordingDoesNotDisable(t *testing.T) {
+	banner := "⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	orig := currentConfig()
+	defer setConfig(orig)
+	for _, autoDisable := range []bool{true, false} {
+		cfg := orig
+		cfg.AutoDisableTOS = autoDisable
+		setConfig(cfg)
+		_, err := acpTurnResult("conv-1", banner, usage)
+		if err == nil {
+			t.Fatalf("auto-disable=%v: expected TOS banner to fail", autoDisable)
+		}
+		pe := asPluginError(err)
+		wantCode := "agy_permission_denied"
+		if pe.Code != wantCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("auto-disable=%v: got %s/%d retryable=%v, want %s/403 non-retryable", autoDisable, pe.Code, pe.HTTPStatus, pe.Retryable, wantCode)
+		}
+	}
 }
 
 func TestStreamHeldForLeadingBanner(t *testing.T) {
@@ -1432,8 +1503,22 @@ func TestStreamHeldForLeadingBanner(t *testing.T) {
 		{" ", 0, true},
 		{"\n\t ", 0, true},
 		{" hello", 0, false},
+		{"\u00a0", 0, true},
+		{"\u2003 hello", 0, false},
 		{"⚠ No capacity available", 0, true},
 		{" \n⚠ No capacity available", 0, true},
+		{"\u00a0⚠ No capacity available", 0, true},
+		{"\xe2", 0, true},
+		{"\xe2\x9a", 0, true},
+		{"⚠ H", 0, false},
+		{"⚠ Heads up: the build finished successfully", 0, false},
+		{"⚠ Individual quota reached is a dashboard metric", 0, false},
+		{"⚠ Individual quota reached.", 0, true},
+		{"⚠ This service has been dis", 0, true},
+		{"⚠ this service has been disabled in this account", 0, true},
+		{"⚠ You do not have a valid", 0, true},
+		{"⚠ Eligibility check failed", 0, true},
+		{"⚠ Antigravity weekly limit", 0, true},
 		{"hello", 5, false},
 		{"⚠ later", 5, false},
 	}
