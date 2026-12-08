@@ -4,6 +4,11 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Per-account cooldown is reserved for a retryable invalid-license rejection: the account is paused until its retry window and its idle `agy acp` worker is retired. Quota and rate-limit errors stay scoped to the affected model or quota group: `checkModelLimits` uses the cached usage of the model's group, the host applies its own model-scoped cooldown, and another group with available quota on the same account remains usable. Transient capacity errors stay model-scoped.
+- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish.
+
 ## [0.11.0] - 2026-12-08
 
 ### Added
@@ -70,10 +75,6 @@ All notable changes to this project will be documented here.
 
 ### Added
 
-### Added
-
-- Per-account cooldown is reserved for a retryable invalid-license rejection: the account is paused until its retry window and its idle `agy acp` worker is retired. Quota and rate-limit errors stay scoped to the affected model or quota group: `checkModelLimits` uses the cached usage of the model's group, the host applies its own model-scoped cooldown, and another group with available quota on the same account remains usable. Transient capacity errors stay model-scoped.
-- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish.
 - `model_api_max_retries` is passed to every `agy` child as `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise the value from the environment is inherited. Set `0` to disable internal retries and fail over immediately, or a higher value to let `agy` retry internally first.
 
 ### Fixed
