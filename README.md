@@ -130,9 +130,9 @@ plugins:
       limits_tracking: true # track Antigravity usage limits via agy usage --json
       limits_refresh_interval: "1m"
       enforce_limits: false # reject requests with 429 when the model's quota group is exhausted
-      auto_disable_tos: true # Terms of Service violations or eligibility rejection
+      auto_disable_tos: false # opt in only for a structured Terms of Service reason
       auto_disable_invalid_license: false # keep license failures retryable by default
-      model_api_max_retries: 0 # fail over immediately instead of retrying inside agy for minutes
+      model_api_max_retries: 0 # explicit 0 disables internal retries; omit to inherit the environment
 ```
 
 3. Start CLIProxyAPI and inspect `/v1/models`.
