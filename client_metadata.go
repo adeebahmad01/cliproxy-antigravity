@@ -34,7 +34,16 @@ func stripMetadataContent(raw json.RawMessage) json.RawMessage {
 	changed := false
 	for _, part := range parts {
 		var kind, partText string
-		if json.Unmarshal(part["type"], &kind) != nil || kind != "text" || json.Unmarshal(part["text"], &partText) != nil {
+		if raw, ok := part["type"]; ok && json.Unmarshal(raw, &kind) != nil {
+			continue
+		}
+		// Same text part kinds that messageContent renders into the prompt.
+		switch kind {
+		case "text", "input_text", "output_text", "":
+		default:
+			continue
+		}
+		if json.Unmarshal(part["text"], &partText) != nil {
 			continue
 		}
 		if stripped := stripMetadataLines(partText); stripped != partText {
