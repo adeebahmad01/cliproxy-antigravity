@@ -206,7 +206,7 @@ ACP only advertises image prompts, so requests carrying `input_audio`, `video_ur
 }
 ```
 
-`video_url` and `file.file_data` accept base64/data URLs, while `input_audio.data` expects raw base64; `video_url.url` and `file.file_url` also accept remote `http(s)` URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
+`video_url` and `file.file_data` accept base64/data URLs, and `input_audio.data` accepts raw base64 or an audio data URL; `video_url.url` and `file.file_url` also accept remote HTTPS URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
 
 ### Client-Side Tool Calling
 
