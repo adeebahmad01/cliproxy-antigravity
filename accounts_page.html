@@ -150,6 +150,7 @@
   let message = null;
   let pendingRemoval = null;
   let loading = false;
+  let reloadAfterLoad = false;
   let mutating = false;
   let disconnected = false;
   let hideEmail = false;
@@ -351,7 +352,10 @@
           el('div', { class: 'meta', style: 'margin-top:8px' },
             state.fetchedAt ? 'Limits checked ' + new Date(state.fetchedAt).toLocaleString() : '',
             el('button', { type: 'button', onclick: () => loadLimits(acc, true) }, 'Refresh limits')));
-        if (state.error) details.append(el('div', { class: 'err' }, 'Could not refresh limits. Showing previous values. ' + (hideEmail ? '' : state.error)));
+        if (state.error) {
+          const message = state.fetchedAt ? 'Could not refresh limits. Showing previous values.' : 'Could not load limits.';
+          details.append(el('div', { class: 'err' }, message + (hideEmail ? '' : ' ' + state.error)));
+        }
       }
     }
     return el('div', { class: 'account' },
@@ -405,7 +409,7 @@
   function renderPager(total, totalPages) {
     const pager = $('pager');
     pager.replaceChildren();
-    if (!report || total <= pageSize) {
+    if (!report || total <= PAGE_SIZES[0]) {
       pager.classList.add('hidden');
       return;
     }
@@ -420,7 +424,8 @@
       if (value === pageSize) option.selected = true;
       size.append(option);
     }
-    pager.append(previous, el('span', { class: 'meta' }, `Page ${page} of ${totalPages}`), next, size);
+    if (totalPages > 1) pager.append(previous, el('span', { class: 'meta' }, `Page ${page} of ${totalPages}`), next);
+    pager.append(size);
   }
 
   function toggleLimits(acc) {
@@ -434,7 +439,7 @@
     }
     state.open = true;
     limitState.set(acc.file, state);
-    if (state.status === 'ready') {
+    if (state.status === 'ready' || state.status === 'loading') {
       render();
       return;
     }
@@ -443,6 +448,7 @@
 
   async function loadLimits(acc, refresh) {
     const state = limitState.get(acc.file) || { status: 'idle', open: true, groups: [], fetchedAt: '', error: '' };
+    if (state.status === 'loading') return;
     state.open = true;
     state.status = 'loading';
     state.error = '';
@@ -450,6 +456,7 @@
     render();
     try {
       const data = await request('limits', { file: acc.file, refresh: refresh ? 1 : 0 });
+      if (limitState.get(acc.file) !== state) return;
       if (!Array.isArray(data?.groups)) throw new Error('Unexpected response from CLIProxyAPI.');
       state.status = 'ready';
       state.groups = data.groups;
@@ -457,6 +464,7 @@
       state.error = data.error || '';
       limitState.set(acc.file, state);
     } catch (error) {
+      if (limitState.get(acc.file) !== state) return;
       if (error.auth) {
         limitState.delete(acc.file);
         disconnect();
@@ -488,6 +496,10 @@
     } finally {
       loading = false;
       render();
+      if (reloadAfterLoad) {
+        reloadAfterLoad = false;
+        void load();
+      }
     }
   }
 
@@ -596,7 +608,11 @@
       if (data.status === 'ok') {
         endLogin();
         showMessage('Account added.', 'ok');
-        return load(false);
+        if (loading) {
+          reloadAfterLoad = true;
+          return;
+        }
+        return load();
       }
       if (data.status === 'error') {
         endLogin();

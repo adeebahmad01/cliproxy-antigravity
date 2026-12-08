@@ -551,7 +551,11 @@ func listAccounts(cfg pluginConfig, authDir string, refresh, eager bool) account
 		}
 		if !eager {
 			// Never spawn a probe while listing: reuse cached limits only.
-			if limits, fetchedAt := peekLimits(accCfg); limits != nil {
+			limits, fetchedAt, err := peekLimits(accCfg)
+			if err != nil {
+				acc.Error = err.Error()
+			}
+			if limits != nil {
 				acc.Groups = limits.Groups
 				if !fetchedAt.IsZero() {
 					acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)

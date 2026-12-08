@@ -234,14 +234,14 @@ func invalidateLimits() {
 
 // peekLimits returns the cached limits without starting a refresh. The accounts
 // list uses it so opening the page never spawns an agy process per account.
-func peekLimits(cfg pluginConfig) (*agyLimits, time.Time) {
+func peekLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	defer c.Unlock()
 	if c.binaryPath != cfg.BinaryPath {
-		return nil, time.Time{}
+		return nil, time.Time{}, nil
 	}
-	return c.limits, c.fetchedAt
+	return c.limits, c.fetchedAt, c.lastErr
 }
 
 // markLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.
@@ -500,7 +500,8 @@ func handleManagement(req managementRequest) managementResponse {
 
 	switch path {
 	case limitsManagementPath:
-		if file := firstQueryValue(req.Query, "file"); file != "" {
+		if files := req.Query["file"]; len(files) > 0 && files[0] != "" {
+			file := files[0]
 			return handleAccountLimits(currentConfig(), currentAuthDir(), file, refresh)
 		}
 	case accountsManagementPath:
