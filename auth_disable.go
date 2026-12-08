@@ -19,14 +19,14 @@ type hostAuthSaveRequest struct {
 }
 
 // disableAgyAuthForHome marks every enabled agy auth file that points at home
-// as disabled. It is used when an account reports a terminal license/TOS
-// rejection: the auth file is the host's source of truth, so disabling it both
-// removes the account from rotation and lets the host retire its ACP worker.
+// as disabled after an opt-in, structured ToS rejection. The auth file is the
+// host's source of truth, so disabling it removes the account from rotation and
+// lets the host retire its ACP worker.
 //
-// The host owns the credential store. The plugin never writes the file itself:
-// it re-reads the document to make sure nobody changed it since the selection
-// pass, then hands the updated JSON to host.auth.save. Native antigravity
-// credentials are untouched.
+// The plugin re-reads the document to check that it still matches before
+// submitting updated JSON via host.auth.save. This narrows the race window but
+// is not a compare-and-swap: a concurrent host write can still race the save.
+// The plugin never writes the file itself or changes native Antigravity credentials.
 func disableAgyAuthForHome(authDir, home string) ([]string, error) {
 	if strings.TrimSpace(authDir) == "" {
 		return nil, fmt.Errorf("auth dir is not known yet")
