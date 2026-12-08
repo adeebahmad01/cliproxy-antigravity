@@ -258,3 +258,35 @@ func TestQuotaFetchUsesAccountHome(t *testing.T) {
 		t.Fatalf("quota fetch used home %q, want %q", got, home)
 	}
 }
+
+func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
+	home := t.TempDir()
+	prev := fetchLimitsFunc
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) { return fixtureLimits(t), nil }
+	invalidateLimits()
+	t.Cleanup(func() {
+		fetchLimitsFunc = prev
+		invalidateLimits()
+	})
+
+	req, _ := json.Marshal(quotaFetchRequest{Metadata: map[string]any{"type": "agy", "home": home}})
+	if result, err := handleMethod(methodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("healthy quota fetch = %v, %v", result, err)
+	}
+
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		return agyLimits{}, pError("agy_upstream_error", "upstream unavailable", 502)
+	}
+	markLimitsStale()
+	if result, err := handleMethod(methodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("quota fetch with ordinary failure should still use cached data: %s, %v", result, err)
+	}
+
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		return agyLimits{}, agyQuotaVerificationError("Verify your account to continue")
+	}
+	markLimitsStale()
+	if result, err := handleMethod(methodQuotaFetch, req); result != nil || !isAgyQuotaVerificationError(err) {
+		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
+	}
+}

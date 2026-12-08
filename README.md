@@ -44,6 +44,7 @@ Google Antigravity
 - Multimodal image support via automatic workspace staging
 - Audio, video, and file attachments (`input_audio`, `video_url`, `file`) staged for `agy` to read natively, with no external decoder or transcription dependency
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
+- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool, with `groundingMetadata`
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
@@ -232,6 +233,20 @@ When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[
 
 The client application can execute the function and pass the result back with `role: "tool"`.
 
+The model emits an internal `<function_calls>` block; the client API still uses JSON. Parameter names must be listed in the tool's `parameters.properties` and may appear only once per call. Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar, such as `oops` for an `integer`), leave the entire reply as plain text. The plugin doesn't tell scalar types apart (`true` passes for an `integer`) or validate nested values; the client still validates arguments against its schema. Parameter tags are reserved: there is no way to escape a literal `</parameter>` inside a value, and text that looks like a second declared parameter can be interpreted as one. One leading and one trailing line break (LF or CRLF) are removed from each value; other whitespace is preserved in string values.
+
+### Google Search
+
+A Gemini request that declares Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`) lets the model use agy's built-in `search_web` tool for that request. CLIProxyAPI drops Gemini built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed.
+
+Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
+
+Gemini clients get their reply in Gemini format straight from the plugin, so a search turn carries `candidates[0].groundingMetadata` with `webSearchQueries` and `groundingChunks` (`web.uri` is the Google grounding redirect URL, `web.title` the source domain). In a stream it arrives on the chunk that has `finishReason`. Responses carry no `groundingSupports` or `searchEntryPoint`: agy's citation markers refer to its search summary, not to the final answer.
+
+agy reports search results only to hooks. For a Gemini search turn, the plugin adds a `PostToolUse` hook for `search_web` to the global agy config of the account home it runs, `<account home>/.gemini/config/hooks.json`, under the key `cliproxy-antigravity-search`. The project in `workdir` is never touched. The plugin keeps the other entries in that file and their order, the file mode, and a symlink's target; a file that is not a JSON object is left alone, and grounding is then off. The hook copies each result into a private directory under the staging directory. Each search turn, Gemini or not, removes its records when it ends, whether it succeeded or failed, and reports only results recorded since it started. Grounding needs an account home managed by the plugin (`agy` accounts added through the plugin) and a Unix host; without them, search still works and the answer cites its URLs in the text.
+
+Declaring the `gemini` output format applies to every Gemini request, not only search: replies, streams and `countTokens` (`{"totalTokens": N}`) are rendered in Gemini format by the plugin, and streamed reasoning summaries arrive as `thought` parts, as CLIProxyAPI's own translator renders them.
+
 ### Conversation Resumption
 
 On `/v1/chat/completions`, save the `conversation_id` returned in the JSON response or in the final stream chunk. Pass it back in the JSON body or via `X-AGY-Conversation-ID` to resume on the same account:
@@ -351,6 +366,8 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
 
 - **Response headers** on every completion, for the requested model's group: `X-AGY-Limit-Group`, `X-AGY-Limit-Weekly-Remaining`, `X-AGY-Limit-Weekly-Reset`, `X-AGY-Limit-5h-Remaining`, `X-AGY-Limit-5h-Reset`. CLIProxyAPI forwards them to clients only when `requests.passthrough-headers: true` is set (`passthrough-headers: true` in legacy config files).
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
+
+If `agy usage` reports that the account must be verified, quota refresh returns the non-retryable `agy_validation_required` plugin error instead of stale quota. The message includes the Google verification link if `agy` supplies a valid one. This does not disable the account or change chat handling. How this error appears in the native panel is up to the CLIProxyAPI host and UI.
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
 

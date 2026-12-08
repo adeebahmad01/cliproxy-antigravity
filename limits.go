@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,10 +171,55 @@ func runAgyUsage(ctx context.Context, cfg pluginConfig, legacy bool) (agyLimits,
 		return agyLimits{}, fmt.Errorf("agy usage: %w", ctx.Err()), false
 	}
 	if errWait != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
+		}
 		return agyLimits{}, classifyAgyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
 	}
 	limits, err := parseAgyUsageOutput(stdout.Bytes())
+	if err != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
+		}
+	}
 	return limits, err, false
+}
+
+const agyQuotaVerificationCode = "agy_validation_required"
+
+var agyQuotaVerificationMarker = regexp.MustCompile(`(?i)\b(?:VALIDATION_REQUIRED|verify your account to continue|please verify your account in your browser to continue)\b`)
+var agyQuotaVerificationCandidate = regexp.MustCompile(`(?i)https://[^\s<>"'\\]+`)
+
+// Detect the challenge only for the usage command. Verification is not a generic
+// permission failure, rate limit, or a signal to change an account's state.
+func agyQuotaVerificationError(stderr string) error {
+	structured, _, text := splitAgyStderr(stderr)
+	if !strings.EqualFold(structured.Reason, "VALIDATION_REQUIRED") &&
+		!agyQuotaVerificationMarker.MatchString(text) && !agyQuotaVerificationMarker.MatchString(structured.ShortError) {
+		return nil
+	}
+	message := "Verify your account to continue"
+	if link := agyQuotaVerificationURL(text + "\n" + structured.ShortError); link != "" {
+		message += ": " + link
+	}
+	return pError(agyQuotaVerificationCode, message, http.StatusForbidden)
+}
+
+func agyQuotaVerificationURL(text string) string {
+	text = strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(text)
+	for _, candidate := range agyQuotaVerificationCandidate.FindAllString(text, -1) {
+		link, err := url.Parse(candidate)
+		if err == nil && link.Scheme == "https" && strings.EqualFold(link.Host, "accounts.google.com") &&
+			link.User == nil && link.EscapedPath() == "/v3/signin/continue" && link.RawQuery != "" && link.Fragment == "" {
+			return link.String()
+		}
+	}
+	return ""
+}
+
+func isAgyQuotaVerificationError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == agyQuotaVerificationCode
 }
 
 func unsupportedAgyUsage(stderr string) bool {
