@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and account cooldowns retire the worker of an exhausted account
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`, plus `agent_thought_chunk` reasoning summaries as `reasoning_content`; print mode has no thought text)
