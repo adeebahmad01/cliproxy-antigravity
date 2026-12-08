@@ -110,8 +110,9 @@ func accountCoolingError(cfg pluginConfig) error {
 	return pRetryableErrorAfter("agy_account_cooling", message, http.StatusTooManyRequests, seconds)
 }
 
-// classifyAgyErrorForAccount classifies an execution error and records any
-// quota window against the account that produced it.
+// classifyAgyErrorForAccount classifies an execution error and applies any
+// account-wide policy that follows from it. Quota and rate-limit results stay
+// scoped to their model/quota group and never reach the account registry.
 func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) error {
 	classified := classifyAgyError(err, stderr)
 	noteAccountCooldownFromError(cfg.AccountHome, classified)

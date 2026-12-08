@@ -52,6 +52,12 @@ func TestAccountCooldownExpires(t *testing.T) {
 	if err := accountCoolingError(pluginConfig{AccountHome: home}); err != nil {
 		t.Fatalf("expired cooldown still blocks: %v", err)
 	}
+	accountCooldowns.mu.Lock()
+	_, retained := accountCooldowns.entries[accountCooldownKeyForHome(home)]
+	accountCooldowns.mu.Unlock()
+	if retained {
+		t.Fatal("expired cooldown entry was not removed")
+	}
 }
 
 func TestAccountCooldownIgnoresTransientErrors(t *testing.T) {
