@@ -32,6 +32,7 @@ type pluginConfig struct {
 	StreamKeepaliveInterval string
 	Mode                    string
 	ConvDebugFile           string
+	StripClientMetadata     bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
 	// are usually single prompts. ACPSessionCacheSize caps the stored sessions.
@@ -438,6 +439,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.Mode = mode
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
+		case "strip_client_metadata":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: strip_client_metadata must be true or false", lineNo+1)
+			}
+			cfg.StripClientMetadata = parsed
 		case "acp_session_idle_ttl", "acp_oneshot_session_ttl":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < minACPSessionTTL || d > maxACPSessionTTL {

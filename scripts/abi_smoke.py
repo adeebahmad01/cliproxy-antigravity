@@ -138,7 +138,12 @@ def main() -> int:
                 )
         assert result["capabilities"]["executor_model_scope"] == "oauth"
         fields = {f["Name"]: f for f in result["metadata"]["ConfigFields"]}
-        if fields["reasoning_effort"]["Type"] != "enum" or fields["reasoning_effort"]["EnumValues"] != ["low", "medium", "high", "xhigh", "max"] or fields["binary_path"]["Default"] != "agy":
+        if (
+            fields["reasoning_effort"]["Type"] != "enum"
+            or fields["reasoning_effort"]["EnumValues"] != ["low", "medium", "high", "xhigh", "max"]
+            or fields["binary_path"]["Default"] != "agy"
+            or fields["strip_client_metadata"]["Default"] is not False
+        ):
             raise RuntimeError(f"unexpected config field metadata: {fields}")
 
         if result["capabilities"].get("model_router"):
