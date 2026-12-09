@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.11.0"
+var pluginVersion = "0.12.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
