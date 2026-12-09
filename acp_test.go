@@ -1760,3 +1760,14 @@ func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
 		t.Fatal("ordinary prose should still stream")
 	}
 }
+
+func TestPrintModeMarksMissingAudioData(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"keep this"},{"type":"input_audio","input_audio":{"data":"","format":"wav"}},{"type":"input_file","file_id":"f1"}]`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "keep this") || strings.Count(prompt, "[Attachment unavailable]") != 1 {
+		t.Fatalf("missing audio should be marked unavailable and file IDs skipped: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+}

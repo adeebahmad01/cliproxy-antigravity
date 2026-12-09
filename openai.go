@@ -631,7 +631,7 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					continue
 				}
 				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
-				if errors.Is(err, errMissingMediaData) {
+				if errors.Is(err, errMissingMediaData) && (kind == "file" || kind == "input_file") {
 					continue // Unresolvable file IDs were historically ignored in print mode.
 				}
 				if err != nil {
