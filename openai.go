@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
 	"unicode/utf8"
 )
 
@@ -260,6 +262,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
 	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
 	b.WriteString("Write strings without quoting or escaping. Use JSON for lists and objects, and for scalars only if the schema rules out strings. One line break next to each parameter tag is removed.\n")
+	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
@@ -743,6 +746,33 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 	return nil, false
 }
 
+// decodeToolReply separates rejected tool attempts from ordinary text without
+// relaxing the parser or exposing the arguments in the error.
+func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
+	calls, ok := parseToolCalls(response, tools)
+	if ok || len(toolNamesFromSpecs(tools)) == 0 {
+		return calls, ok, nil
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
+			// A closed example followed by prose still belongs in the text channel.
+			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
+				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
+					return nil, false, nil
+				}
+			}
+			body = strings.TrimSpace(body)
+			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
+				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+			}
+			break
+		}
+	}
+	return nil, false, nil
+}
+
 func parseInvokes(body string, tools []json.RawMessage, names []string) []openAIToolCall {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
@@ -1003,7 +1033,10 @@ func estimateTokens(text string) int {
 
 func makeChatCompletion(requestedModel string, tools []json.RawMessage, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
+	toolCalls, isToolCall, err := decodeToolReply(result.Response, tools)
+	if err != nil {
+		return nil, err
+	}
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}

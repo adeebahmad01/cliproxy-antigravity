@@ -1893,8 +1893,13 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	if opts.HasTools && emittedLen == 0 {
 		final := strings.TrimSpace(fullResponse)
 		held := strings.TrimLeftFunc(streamedText.String(), unicode.IsSpace)
+		calls, valid, toolErr := decodeToolReply(final, declaredTools(req.Payload))
+		if toolErr != nil {
+			out.closeError(toolErr)
+			return
+		}
 		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
-			toolCalls, isToolCall = parseToolCalls(final, declaredTools(req.Payload))
+			toolCalls, isToolCall = calls, valid
 		}
 	}
 	if isToolCall {

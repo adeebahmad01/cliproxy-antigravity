@@ -1078,6 +1078,40 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 	}
 }
 
+const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"}}}}}`
+
+const malformedEditCall = `<function_calls><invoke name="edit"><parameter name="change">{"text":"line one
+line two"}</parameter></invoke></function_calls>`
+
+func TestMalformedToolCallNonStreaming(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	for name, render := range map[string]func(agyResult, []json.RawMessage) ([]byte, error){
+		"OpenAI": func(result agyResult, tools []json.RawMessage) ([]byte, error) {
+			return makeChatCompletion("m", tools, result)
+		},
+		"Gemini": func(result agyResult, tools []json.RawMessage) ([]byte, error) {
+			return makeGeminiResponse("m", tools, result, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, response := range []string{malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
+				payload, err := render(agyResult{Response: response}, tools)
+				if err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+					t.Fatalf("expected an error without raw arguments; got err=%v payload=%s", err, payload)
+				}
+			}
+			for _, response := range []string{"Example: " + malformedEditCall, "<function_calls> is the opening tag.", "<function_calls>\nExample markup\n</function_calls>"} {
+				if _, err := render(agyResult{Response: response}, tools); err != nil {
+					t.Fatalf("ordinary prose rejected: %v", err)
+				}
+			}
+			if _, err := render(agyResult{Response: malformedEditCall}, nil); err != nil {
+				t.Fatalf("markup with no client tools should stay text: %v", err)
+			}
+		})
+	}
+}
+
 func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("stub is a shell script")
@@ -1087,10 +1121,11 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 	const rejected = wrapper + "\nA plain note."
 	const parameter = `<function_calls><invoke name="sample"><parameter name="label">`
 	const parameterEnd = `</parameter></invoke></function_calls>`
-	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}}]}`
+	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}},` + typedEditTool + `]}`
 	for _, tt := range []struct {
 		name, delta, final, content string
 		calls                       int
+		errCode                     string
 	}{
 		{name: "sent prose cannot become a call", delta: "A plain note.", final: wrapper, content: "A plain note."},
 		{name: "held delta disagrees with final call", delta: prefix + " ", final: wrapper, content: wrapper},
@@ -1099,6 +1134,8 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 		{name: "final trims outer whitespace from complete held call", delta: "\n" + wrapper + "\r\n", final: wrapper, calls: 1},
 		{name: "final changes whitespace inside held parameter", delta: parameter + "note ", final: parameter + "note" + parameterEnd, content: parameter + "note" + parameterEnd},
 		{name: "final only call", final: wrapper, calls: 1},
+		{name: "malformed typed call", delta: prefix, final: malformedEditCall, errCode: "invalid_tool_call"},
+		{name: "malformed final differs from held call", delta: parameter + "different", final: malformedEditCall, errCode: "invalid_tool_call"},
 		{name: "final only prose", final: "A plain note.", content: "A plain note."},
 		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
 		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
@@ -1160,6 +1197,12 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 				opts:   agyOptions{HasTools: true, OutputFormat: "stream-json"},
 				prompt: "hi",
 			})
+			if tt.errCode != "" {
+				if !closed || closeErr == nil || asPluginError(closeErr).Code != tt.errCode || content.Len() != 0 || calls != 0 || finish != "" {
+					t.Fatalf("expected only %s; got closed=%v err=%v content=%q calls=%d finish=%q", tt.errCode, closed, closeErr, content.String(), calls, finish)
+				}
+				return
+			}
 			wantFinish := "stop"
 			if tt.calls > 0 {
 				wantFinish = "tool_calls"
