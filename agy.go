@@ -1056,10 +1056,9 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 	}, requestedModel
 }
 
-// requestHasVideo reports whether the request includes a video block that
-// needs print mode rather than ACP resource links.
+// requestHasVideo reports whether the current turn needs print mode for video.
 func requestHasVideo(req chatCompletionRequest) bool {
-	for _, msg := range req.Messages {
+	for _, msg := range req.Messages[currentTurnStart(req.Messages):] {
 		var blocks []map[string]any
 		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
 			continue

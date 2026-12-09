@@ -574,10 +574,11 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged, err := buildChatPromptFor(req, "", "", true)
+	prompt, err := buildChatPrompt(req, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	staged := withStagedPreamble(prompt)
 	if !strings.Contains(staged, bridgeReadPolicyStaged) {
 		t.Fatal("staged prompt does not use the staged read policy")
 	}
@@ -1547,7 +1548,7 @@ func TestPrintMediaCompatibility(t *testing.T) {
 	}
 	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
 	defer releaseMediaRefs(refs)
-	if err != nil || len(refs) != 2 || !strings.Contains(prompt, "keep history") || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "[Attached video]") || strings.Count(prompt, "[Attachment unavailable]") != 1 || strings.Contains(prompt, "signature=") {
+	if err != nil || len(refs) != 2 || !strings.Contains(prompt, "[Earlier video attachment not reloaded]") || !strings.Contains(prompt, "keep history") || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "[Attached video]") || strings.Count(prompt, "[Attachment unavailable]") != 1 || strings.Contains(prompt, "signature=") {
 		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
 	if len(fetched) != 2 || fetched[0] != "/current.mp4" || fetched[1] != "/broken.mp4" {
@@ -1671,11 +1672,23 @@ func TestMediaKeepsHistoricalInlineImagesWithoutFetchingURLs(t *testing.T) {
 }
 
 func TestPrintMediaSurvivesToolCallContinuation(t *testing.T) {
-	const payload = `{"messages":[{"role":"user","content":"earlier"},{"role":"assistant","tool_calls":[ ],"content":"answered"},{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}]}`
-	for _, conv := range []string{"", "resumed"} {
-		prompt, err := testChatPrompt(t, []byte(payload), conv, t.TempDir())
-		if err != nil || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "tool_call_id=call_1") || !strings.Contains(prompt, bridgeReadPolicyMedia) || (conv != "" && strings.Contains(prompt, "answered")) {
-			t.Fatalf("conv=%q err=%v prompt=%q", conv, err, prompt)
+	const payload = `{"messages":[{"role":"user","content":"earlier"},{"role":"assistant","tool_calls":[ ],"content":"answered"},{"role":"user","content":[{"type":"text","text":"SECOND REQUEST"},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}]}`
+	t.Run("stateless", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+		for _, want := range []string{"SECOND REQUEST", "[Attached audio]", "tool_call_id=call_1", bridgeReadPolicyMedia} {
+			if err != nil || !strings.Contains(prompt, want) {
+				t.Fatalf("stateless prompt missing %q: err=%v prompt=%q", want, err, prompt)
+			}
 		}
-	}
+	})
+	t.Run("native resume", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "resumed", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "--- message 1 role=tool tool_call_id=call_1 ---\nresult\n"
+		if prompt != want {
+			t.Fatalf("native resume should send only the new tool result; got %q, want %q", prompt, want)
+		}
+	})
 }

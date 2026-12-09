@@ -154,15 +154,6 @@ func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string,
 	return buildChatPromptWithAttachments(req, convID, workdir, false, nil, nil)
 }
 
-// buildChatPromptFor renders the forwarded prompt. When staged is true the
-// preamble permits reading the single request file that the handoff names.
-func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, staged bool) (string, error) {
-	var mediaRefs []string
-	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, staged, nil, &mediaRefs)
-	releaseMediaRefs(mediaRefs)
-	return prompt, err
-}
-
 // buildChatPromptTracked renders the print prompt and returns the staged media
 // paths whose cache references stay held. The caller must release them once agy
 // exits, including error and cancellation paths.
@@ -192,11 +183,23 @@ func currentTurnStart(messages []chatMessage) int {
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
+	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages))
+}
+
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
 	messages := req.Messages
-	turnStart := currentTurnStart(messages)
-	if convID != "" && turnStart < len(messages) {
-		messages = messages[turnStart:]
-		turnStart = 0
+	if convID != "" {
+		// The native session already saw the last assistant message, even if
+		// it requested tools and the media turn is still in progress.
+		for i := len(messages) - 1; i >= 0; i-- {
+			if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") {
+				if i+1 < len(messages) {
+					messages = messages[i+1:]
+					turnStart = max(0, turnStart-i-1)
+				}
+				break
+			}
+		}
 	}
 
 	prefix := func() string {
@@ -613,6 +616,14 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
 			if !currentTurn {
+				label := "file"
+				switch kind {
+				case "input_audio":
+					label = "audio"
+				case "video_url", "input_video":
+					label = "video"
+				}
+				parts = append(parts, "[Earlier "+label+" attachment not reloaded]")
 				continue
 			}
 			if attachments == nil {

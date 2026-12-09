@@ -344,6 +344,31 @@ func TestACPMediaRouting(t *testing.T) {
 	}
 }
 
+func TestACPMediaRoutingIgnoresHistoricalVideo(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.test/expired.mp4"}},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]},{"role":"assistant","content":"reviewed"},{"role":"user","content":"follow-up"}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Error("an old video should not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachments []acpPromptBlock
+	prompt, err := buildChatPromptWithAttachments(chatReq, "", cfg.Workdir, false, &attachments, nil)
+	defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+	if err != nil || len(attachments) != 0 {
+		t.Fatalf("historical attachments should not be staged: err=%v attachments=%v", err, attachments)
+	}
+	for _, label := range []string{"video", "audio", "file"} {
+		if !strings.Contains(prompt, "[Earlier "+label+" attachment not reloaded]") {
+			t.Errorf("missing marker for historical %s: %q", label, prompt)
+		}
+	}
+}
+
 func TestACPMediaRoutingIgnoresUnresolvedFileID(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
@@ -1377,6 +1402,33 @@ func trimTestPlan(t *testing.T, cfg pluginConfig, body string) *acpPlan {
 	}
 	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
 	return &acpPlan{scope: convScope(cfg, opts), tools: chatReq.Tools, messages: chatReq.Messages, chatReq: chatReq, opts: opts, cfg: cfg}
+}
+
+func TestACPTrimDoesNotFetchHistoricalVideo(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("trim must not fetch historical video: %s", r.URL.Path)
+		return nil, errors.New("expired video")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	cfg := defaultConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 1200
+	cfg.MaxPromptAction = promptActionTrim
+	body := `{"messages":[{"role":"user","content":[{"type":"text","text":"first request"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4"}}]},{"role":"assistant","content":"` + strings.Repeat("x", 2400) + `"},{"role":"user","content":"follow-up"}]}`
+	p := trimTestPlan(t, cfg, body)
+	defer p.release()
+	blocks, refs, err := buildACPBlocks(p)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || len(blocks) != 1 || len(p.staged) != 0 {
+		t.Fatalf("expected an inline trimmed prompt with no attachments: err=%v blocks=%d refs=%v staged=%v", err, len(blocks), refs, p.staged)
+	}
+	text := fmt.Sprint(blocks[0]["text"])
+	for _, want := range []string{"first request", "[Earlier video attachment not reloaded]", "omitted", "follow-up"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("trimmed prompt missing %q: %q", want, text)
+		}
+	}
 }
 
 func TestACPTrimDropsMiddleNotTail(t *testing.T) {

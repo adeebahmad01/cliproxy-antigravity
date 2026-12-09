@@ -109,22 +109,16 @@ func TestStagedWebSearchPromptKeepsSearchAndSingleFileRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.WebSearch = true
-	built, err := buildChatPromptFor(req, "", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	inline, err := buildChatPrompt(req, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	restaged := withStagedPreamble(inline)
-	for name, staged := range map[string]string{"built staged": built, "restaged inline": restaged} {
-		if !strings.HasPrefix(staged, bridgePreamble(true, false, true)) {
-			t.Fatalf("%s prompt lost the staged web search preamble:\n%s", name, staged)
-		}
-		if !strings.Contains(staged, "search_web") || !strings.Contains(staged, "read only that file") {
-			t.Fatalf("%s prompt must allow search_web and still limit reads to the staged file:\n%s", name, staged)
-		}
+	staged := withStagedPreamble(inline)
+	if !strings.HasPrefix(staged, bridgePreamble(true, false, true)) {
+		t.Fatalf("staged prompt lost the staged web search preamble:\n%s", staged)
+	}
+	if !strings.Contains(staged, "search_web") || !strings.Contains(staged, "read only that file") {
+		t.Fatalf("staged prompt must allow search_web and still limit reads to the staged file:\n%s", staged)
 	}
 	plain, _ := decodeChatRequest([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	plainInline, _ := buildChatPrompt(plain, "", "")
