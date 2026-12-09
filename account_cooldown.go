@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -123,54 +122,23 @@ func accountCoolingError(cfg pluginConfig) error {
 // account-wide policy that follows from it. Quota and rate-limit results stay
 // scoped to their model/quota group and never reach the account registry.
 func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) error {
-	classified := classifyAgyError(err, stderr)
-	classified = handleTOSFailover(cfg.AccountHome, classified)
-	noteAccountCooldownFromError(cfg.AccountHome, classified)
-	return classified
+	return applyAgyAccountError(cfg.AccountHome, classifyAgyError(err, stderr))
 }
 
-// handleTOSFailover keeps a terminal ToS rejection from aborting the client
-// request. The host treats tos_violation as terminal: it disables the
-// credential and returns 403, which forces clients such as Zed to retry by
-// hand. Instead the plugin disables the auth file itself and returns a normal
-// retryable 503 so the host rotates to the next credential within the same
-// request. The file write also makes the host's watcher retire the account's
-// ACP worker.
-func handleTOSFailover(home string, err error) error {
-	if err == nil {
-		return nil
-	}
-	var pe *pluginError
-	if !errors.As(err, &pe) || pe.Code != tosViolationCode {
-		return err
-	}
-	if !currentConfig().AutoDisableTOS {
-		return err
-	}
-	paths, derr := disableAgyAuthForHome(currentAuthDir(), home)
-	if len(paths) == 0 {
-		log.Printf("cliproxy-antigravity: tos failover: no auth file disabled for home %q: %v", home, derr)
-		return err
-	}
-	for _, path := range paths {
-		log.Printf("cliproxy-antigravity: tos failover: disabled auth file %s", filepath.Base(path))
-	}
-	if derr != nil {
-		log.Printf("cliproxy-antigravity: tos failover: partial disable for home %q: %v", home, derr)
-	}
-	return pRetryableErrorAfter("agy_tos_disabled", pe.Message, http.StatusServiceUnavailable, 1)
+func applyAgyAccountError(home string, err error) error {
+	err = handleTOSFailover(home, err)
+	noteAccountCooldownFromError(home, err)
+	return err
 }
 
-// noteAccountCooldownFromError applies only account-wide policy. Quota and
-// rate-limit errors are model/group scoped, so they must never rest every model
-// on the account or retire its worker. Only an invalid-license rejection is
-// treated as account-wide here.
+// noteAccountCooldownFromError only pauses a whole account for license errors.
+// A quota or rate-limit error need not affect other models.
 func noteAccountCooldownFromError(home string, err error) {
 	if err == nil {
 		return
 	}
 	var pe *pluginError
-	if !errors.As(err, &pe) {
+	if !errors.As(err, &pe) || !pe.Retryable {
 		return
 	}
 	switch pe.Code {

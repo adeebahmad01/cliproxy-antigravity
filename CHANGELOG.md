@@ -4,6 +4,24 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
+
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Per-account cooldown is reserved for a retryable invalid-license rejection: the account is paused until its retry window and its idle `agy acp` worker is retired. Quota and rate-limit errors stay scoped to the affected model or quota group: `checkModelLimits` uses the cached usage of the model's group, the host applies its own model-scoped cooldown, and another group with available quota on the same account remains usable. Transient capacity errors stay model-scoped (#61, by @ivanarifin).
+- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish (#61, by @ivanarifin).
+- `model_api_max_retries` is passed to every `agy` child as `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise the value from the environment is inherited. Set `0` to disable internal retries and fail over immediately, or a higher value to let `agy` retry internally first (#61, by @ivanarifin).
+
+### Fixed
+
+- Antigravity upstream capacity failures (`UNAVAILABLE (code 503): No capacity available ...`) are no longer reported as successful assistant messages. ACP turns that surface the `⚠ ...` capacity banner now return a retryable HTTP 503 even when the failed turn reports usage, so CLIProxyAPI can cool the credential down and retry on another account instead of emitting the banner as model content or an empty HTTP 200. Structured `UNAVAILABLE` errors that `agy` marks as non-retryable no longer force the 120s credential cooldown. The same banner handling recognizes the `⚠ You do not have a valid license of this product ...` notice only as a leading banner. It returns a retryable 503 with a 30s cooldown by default; `auto_disable_invalid_license: true` opts into a terminal result independently of `auto_disable_tos`. The `⚠ Individual quota reached ... Resets in 98h...` banner is now a retryable 429 with the parsed reset delay as the cooldown for the affected model's quota group (other quota groups on the account stay usable) instead of returning the notice as content. The same treatment now covers the `⚠ Antigravity weekly limit ... exhausted; resets at ...` banner, and structured `RESOURCE_EXHAUSTED` errors carry the parsed reset (relative `Resets in ...` or absolute `resets at <RFC3339>`) as `retry_after_seconds`, so CLIProxyAPI cools the credential for the full quota window instead of reusing it seconds later. Accounts that fail Antigravity's eligibility check (`Eligibility check failed ... not eligible for Antigravity`) return `agy_account_not_eligible` with HTTP 403 and a short retryable cooldown. Browser verification can restore access, so eligibility never feeds the Terms of Service disable policy (#56, by @ivanarifin).
+- Antigravity Terms of Service violations (`PERMISSION_DENIED`, reason `TOS_VIOLATION`, or the `This service has been disabled in this account for violation of Terms of Service` message) are now reported as `tos_violation` with HTTP 403. CLIProxyAPI treats that code as credential-terminal and disables the account instead of retrying it forever. Configurable with `auto_disable_tos` (default `false`, opt-in); when off, the error is returned as a non-retryable `agy_permission_denied` (HTTP 403) and the credential is not disabled (#56, by @ivanarifin).
+- Chat-completions tool calls always include `index`, including the first call (`0`), as the OpenAI streaming format requires. Strict clients previously rejected otherwise valid streams (#78).
+
 ## [0.11.0] - 2026-12-08
 
 ### Added
@@ -67,18 +85,6 @@ All notable changes to this project will be documented here.
 - `mode: acp` now honors `max_prompt_action: stage` (the default): a prompt over `max_prompt_bytes` is written to a private file that `agy` reads in full, instead of being sent inline where `agy` drops its tail and with it the newest user message. A reused session stays reused, and only its new messages are staged. Non-streaming responses report the staged size like `mode: print` (#52).
 - The cleanup of abandoned staged prompts no longer removes the file of a turn that is still running, which could happen to turns longer than one hour (`print_timeout` above `1h`) in both modes.
 - Model metadata now reports the effort levels advertised by each model’s agy variants (#54).
-
-### Added
-
-- Per-account cooldown is reserved for a retryable invalid-license rejection: the account is paused until its retry window and its idle `agy acp` worker is retired. Quota and rate-limit errors stay scoped to the affected model or quota group: `checkModelLimits` uses the cached usage of the model's group, the host applies its own model-scoped cooldown, and another group with available quota on the same account remains usable. Transient capacity errors stay model-scoped.
-- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish.
-- `model_api_max_retries` is passed to every `agy` child as `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise the value from the environment is inherited. Set `0` to disable internal retries and fail over immediately, or a higher value to let `agy` retry internally first.
-
-### Fixed
-
-- Auto-disabled accounts no longer abort the in-flight request. When `auto_disable_tos` is enabled and the rejection carries a structured Terms of Service reason, the plugin disables the matching `agy` auth file and returns a retryable HTTP 503 (`agy_tos_disabled`) instead of `tos_violation`/403, so CLIProxyAPI fails over to the next account inside the same request; the host watcher retires the disabled account's ACP worker. License and eligibility notices never persist a disable.
-- Antigravity upstream capacity failures (`UNAVAILABLE (code 503): No capacity available ...`) are no longer reported as successful assistant messages. ACP turns that surface the `⚠ ...` capacity banner now return a retryable HTTP 503 even when the failed turn reports usage, so CLIProxyAPI can cool the credential down and retry on another account instead of emitting the banner as model content or an empty HTTP 200. Structured `UNAVAILABLE` errors that `agy` marks as non-retryable no longer force the 120s credential cooldown. The same banner handling recognizes the `⚠ You do not have a valid license of this product ...` notice as a retryable `agy_license_unavailable` 503 with a short 30s cooldown, and the `⚠ Eligibility check failed ... not eligible for Antigravity` notice as `agy_account_not_eligible`/403; neither feeds the Terms of Service disable policy. The `⚠ Individual quota reached ... Resets in 98h...` banner is now a retryable 429 with the parsed reset delay as cooldown, so the affected model or quota group is rested until its quota renews instead of returning the notice as content. The same treatment now covers the `⚠ Antigravity weekly limit ... exhausted; resets at ...` banner, and structured `RESOURCE_EXHAUSTED` errors carry the parsed reset (relative `Resets in ...` or absolute `resets at <RFC3339>`) as `retry_after_seconds`, so CLIProxyAPI cools the credential for the full quota window instead of reusing it seconds later.
-- Antigravity Terms of Service violations (`PERMISSION_DENIED`, reason `TOS_VIOLATION`, or the `This service has been disabled in this account for violation of Terms of Service` message) are now reported as `tos_violation` with HTTP 403, which CLIProxyAPI treats as credential-terminal. `auto_disable_tos` (default `false`, opt-in) controls persistent disable: when on, only a structured ToS reason disables the credential; when off, the credential is only cooled down and stays in rotation. Plain-text banners, invalid licenses, eligibility errors, and ordinary 403s never persist a disable.
 
 ## [0.7.1] - 2026-11-26
 

@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.11.0"
+var pluginVersion = "0.12.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -582,8 +582,8 @@ func pluginRegistration() registration {
 				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
 				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
 				{Name: "enforce_limits", Type: "boolean", Default: defaults.EnforceLimits, Description: "Reject requests with HTTP 429 when the quota group of the model is exhausted, without launching agy (default: false)."},
-				{Name: "auto_disable_tos", Type: "boolean", Default: defaults.AutoDisableTOS, Description: "Opt in to disabling a credential only for a structured Terms of Service reason (default: false)."},
-				{Name: "auto_disable_invalid_license", Type: "boolean", Default: defaults.AutoDisableInvalidLicense, Description: "Opt in to marking a credential terminal on a recognized invalid-license banner. By default, use a short retryable cooldown instead."},
+				{Name: "auto_disable_tos", Type: "boolean", Default: defaults.AutoDisableTOS, Description: "Disable matching agy auth via the host for a structured Terms of Service rejection. Requires an explicit account home. The host can retry another account only before the first stream chunk (including keepalives) (default: false)."},
+				{Name: "auto_disable_invalid_license", Type: "boolean", Default: defaults.AutoDisableInvalidLicense, Description: "Report a recognized invalid-license banner as a non-retryable HTTP 403 without disabling auth. By default, use a 30s retryable cooldown."},
 				{Name: "model_api_max_retries", Type: "integer", Description: "Overrides AGY_CLI_MODEL_API_MAX_RETRIES when set; otherwise inherits the process environment. Zero fails over to another account immediately when the upstream reports no capacity instead of retrying inside agy for minutes."},
 				{Name: "max_prompt_bytes", Type: "integer", Default: defaults.MaxPromptBytes, Description: "Apply max_prompt_action to requests larger than this many bytes, instead of letting agy truncate the prompt tail (default: 150000; 0 disables)."},
 				{Name: "max_prompt_action", Type: "enum", Default: defaults.MaxPromptAction, EnumValues: []string{promptActionStage, promptActionError, promptActionTrim}, Description: "Action when a built prompt exceeds max_prompt_bytes: stage (default, write to a private temp file that agy reads in full), error (reject with HTTP 413 request_scoped so the client can compact) or trim (mode: acp drops the oldest middle messages and marks the gap, staging when that cannot fit; otherwise stages). Ignored when max_prompt_bytes is 0."},

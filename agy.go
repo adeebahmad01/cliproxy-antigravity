@@ -1133,8 +1133,7 @@ func newAgyCommand(ctx context.Context, cfg pluginConfig, opts agyOptions, promp
 
 func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (result agyResult, stderrText string, err error) {
 	defer func() {
-		err = handleTOSFailover(cfg.AccountHome, err)
-		noteAccountCooldownFromError(cfg.AccountHome, err)
+		err = applyAgyAccountError(cfg.AccountHome, err)
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
 	defer cancel()
@@ -1163,9 +1162,15 @@ func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (result agyRes
 		if errWait != nil {
 			return agyResult{}, stderr.String(), classifyAgyError(errWait, stderr.String())
 		}
+		if err := printResultError("", stderr.String()); err != nil {
+			return result, stderr.String(), err
+		}
 		return agyResult{}, stderr.String(), pError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
 	}
 
+	if err := printResultError(result.Response, stderr.String(), result.Error); err != nil {
+		return result, stderr.String(), err
+	}
 	if !strings.EqualFold(result.Status, "SUCCESS") {
 		msg := strings.TrimSpace(result.Error)
 		if msg == "" {
@@ -1180,6 +1185,39 @@ func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (result agyRes
 		return result, stderr.String(), classifyAgyError(errWait, stderr.String())
 	}
 	return result, stderr.String(), nil
+}
+
+// Print runs a fresh process per turn, so its structured stderr is turn-local
+// even when the CLI exits successfully or does not produce a result object.
+func printResultError(response, stderr string, errorFields ...string) error {
+	structured, found, text, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && found && isAgyTOSReason(structured.Reason) {
+		return agyEntitlementError(entitlement)
+	}
+	// A generic stream error must not hide an entitlement or eligibility rejection.
+	for _, message := range errorFields {
+		if err := agyEntitlementError(message); err != nil {
+			return err
+		}
+	}
+	if found && (isAgyTOSReason(structured.Reason) || agyLicenseUnavailable(structured.ShortError) || agyAccountNotEligible(structured.ShortError)) {
+		return classifyAgyFailure(errors.New(strings.TrimSpace(response)), structured, true, text)
+	}
+	if response = strings.TrimSpace(response); strings.HasPrefix(response, "⚠") &&
+		(agyTOSViolation(response) || agyLicenseUnavailable(response) || agyAccountNotEligible(response)) {
+		return classifyAgyError(errors.New(response), "")
+	}
+	return nil
+}
+
+func agyEntitlementError(message string) error {
+	if agyLicenseUnavailable(message) {
+		return agyLicenseUnavailableError(message, currentConfig().AutoDisableInvalidLicense)
+	}
+	if agyAccountNotEligible(message) {
+		return agyAccountNotEligibleError(message)
+	}
+	return nil
 }
 
 func parseAgyJSONOutput(raw []byte) (agyResult, error) {
@@ -1219,9 +1257,17 @@ const agyErrorPrefix = "AGY_ERROR:"
 
 // splitAgyStderr separates the last structured AGY_ERROR line from the human-readable stderr text.
 func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
-	var structured agyStructuredError
-	found := false
-	var text []string
+	structured, found, text, _ := readAgyStderr(stderr)
+	return structured, found, text
+}
+
+func readAgyStderr(stderr string) (structured agyStructuredError, found bool, text, entitlement string) {
+	var lines []string
+	remember := func(message string) {
+		if entitlement == "" && (agyLicenseUnavailable(message) || agyAccountNotEligible(message)) {
+			entitlement = message
+		}
+	}
 	for _, line := range strings.Split(stderr, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if rest, ok := strings.CutPrefix(trimmed, agyErrorPrefix); ok {
@@ -1229,15 +1275,19 @@ func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
 			if json.Unmarshal([]byte(strings.TrimSpace(rest)), &parsed) == nil {
 				structured = parsed
 				found = true
+				remember(parsed.ShortError)
 			}
 			continue
 		}
 		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "error:"))
 		if trimmed != "" {
-			text = append(text, trimmed)
+			lines = append(lines, trimmed)
+			if strings.HasPrefix(trimmed, "⚠") {
+				remember(trimmed)
+			}
 		}
 	}
-	return structured, found, strings.Join(text, "\n")
+	return structured, found, strings.Join(lines, "\n"), entitlement
 }
 
 // agyTransientUnavailable reports whether an Antigravity error message is the
@@ -1354,35 +1404,21 @@ func agyTOSViolation(msg string) bool {
 	return isAgyTOSReason(msg) || (strings.HasPrefix(lower, agyTOsBannerPrefix) && strings.Contains(lower, "terms of service"))
 }
 
-// agyAutoDisableError is the shared opt-in policy for the account-level
-// rejections that can disable a credential: Terms of Service violations with a
-// structured reason, and (when explicitly enabled) an invalid license. With
-// auto-disable on, the tos_violation code tells CLIProxyAPI to deactivate the
-// credential. With it off, a cooldown is returned so the host only pauses the
-// credential before retrying. Eligibility failures never use this path.
-func agyAutoDisableError(msg, fallback string, autoDisable bool, cooldown error) error {
-	if autoDisable {
-		return pError(tosViolationCode, nonEmpty(msg, fallback), http.StatusForbidden)
-	}
-	return cooldown
-}
-
-// agyTOSViolationError builds the credential error for a Terms of Service
-// violation under the shared auto-disable policy.
 func agyTOSViolationError(msg string, autoDisable bool) error {
-	const fallback = "Antigravity account has been deactivated for a Terms of Service violation"
-	return agyAutoDisableError(msg, fallback, autoDisable,
-		pError("agy_permission_denied", nonEmpty(msg, fallback), http.StatusForbidden))
+	msg = nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation")
+	if autoDisable {
+		return pError(tosViolationCode, msg, http.StatusForbidden)
+	}
+	return pError("agy_permission_denied", msg, http.StatusForbidden)
 }
 
-// agyLicenseUnavailableError builds the credential error for the invalid
-// license banner under the shared auto-disable policy. With auto-disable off it
-// keeps a brief retryable cooldown because the entitlement check is sometimes
-// transient.
-func agyLicenseUnavailableError(msg string, autoDisable bool) error {
-	const fallback = "Antigravity account does not have a valid license"
-	return agyAutoDisableError(msg, fallback, autoDisable,
-		pRetryableErrorAfter("agy_license_unavailable", nonEmpty(msg, fallback), http.StatusServiceUnavailable, 30))
+func agyLicenseUnavailableError(msg string, terminal bool) error {
+	msg = nonEmpty(msg, "Antigravity account does not have a valid license")
+	if terminal {
+		// Do not send tos_violation: the host persists a disable for that code.
+		return pError("agy_license_unavailable", msg, http.StatusForbidden)
+	}
+	return pRetryableErrorAfter("agy_license_unavailable", msg, http.StatusServiceUnavailable, 30)
 }
 
 // agyAccountNotEligible recognizes the explicit eligibility banner. Browser
@@ -1418,8 +1454,14 @@ func agyErrorBanner(msg string) bool {
 }
 
 func classifyAgyError(err error, stderr string) error {
-	structured, hasStructured, stderrText := splitAgyStderr(stderr)
+	structured, hasStructured, stderrText, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && hasStructured && isAgyTOSReason(structured.Reason) && !errors.Is(err, context.DeadlineExceeded) {
+		return agyEntitlementError(entitlement)
+	}
+	return classifyAgyFailure(err, structured, hasStructured, stderrText)
+}
 
+func classifyAgyFailure(err error, structured agyStructuredError, hasStructured bool, stderrText string) error {
 	// "exit status N" says nothing useful when agy explained itself on stderr.
 	var exitErr *exec.ExitError
 	errText := errorString(err)
@@ -1444,14 +1486,19 @@ func classifyAgyError(err error, stderr string) error {
 
 	if hasStructured {
 		switch {
+		case agyLicenseUnavailable(structured.ShortError) || agyLicenseUnavailable(msg):
+			return agyLicenseUnavailableError(nonEmpty(structured.ShortError, msg), currentConfig().AutoDisableInvalidLicense)
+		case agyAccountNotEligible(structured.ShortError) || agyAccountNotEligible(msg):
+			return agyAccountNotEligibleError(nonEmpty(structured.ShortError, msg))
 		case isAgyTOSReason(structured.Reason):
-			return agyTOSViolationError(nonEmpty(structured.ShortError, msg), currentConfig().AutoDisableTOS)
+			enabled := currentConfig().AutoDisableTOS
+			classified := agyTOSViolationError(nonEmpty(structured.ShortError, msg), enabled)
+			if enabled {
+				return &structuredTOSError{classified}
+			}
+			return classified
 		case agyTOSViolation(structured.ShortError):
 			return agyTOSViolationError(structured.ShortError, false)
-		case agyLicenseUnavailable(structured.ShortError):
-			return agyLicenseUnavailableError(structured.ShortError, currentConfig().AutoDisableInvalidLicense)
-		case agyAccountNotEligible(structured.ShortError):
-			return agyAccountNotEligibleError(structured.ShortError)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the
 			// retryable flag, but do not force a 120s credential cooldown for
@@ -1766,6 +1813,14 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var terminal *agyResult
 	var streamError string
+	var entitlementErr error
+	rememberEntitlement := func(messages ...string) {
+		for _, message := range messages {
+			if entitlementErr == nil {
+				entitlementErr = agyEntitlementError(message)
+			}
+		}
+	}
 	var streamedText strings.Builder
 	emittedLen := 0
 	isToolCallStream := false
@@ -1802,7 +1857,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 						toolDecisionPending = false
 					}
 				}
-				if isToolCallStream || toolDecisionPending {
+				if isToolCallStream || toolDecisionPending || streamHeldForLeadingBanner(streamedText.String(), emittedLen) {
 					continue
 				}
 
@@ -1818,16 +1873,19 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		case "result":
 			if event.Result != nil {
 				copyResult := *event.Result
+				rememberEntitlement(copyResult.Error, copyResult.Response)
 				terminal = &copyResult
 				updateConversationID(copyResult.ConversationID)
 			}
 		case "error":
+			rememberEntitlement(event.Message)
 			streamError = strings.TrimSpace(event.Message)
 			if streamError == "" {
 				streamError = "Antigravity stream failed"
 			}
 		default:
 			if event.Status != "" {
+				rememberEntitlement(event.Error, event.Response)
 				terminal = &agyResult{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
 				updateConversationID(event.ConversationID)
 			}
@@ -1847,6 +1905,19 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 	if scanErr != nil {
 		out.closeError(pRetryableError("agy_stream_error", "reading agy stream: "+scanErr.Error(), http.StatusBadGateway))
+		return
+	}
+	fullResponse := streamedText.String()
+	rememberEntitlement(fullResponse)
+	if entitlementErr != nil {
+		out.closeError(applyAgyAccountError(cfg.AccountHome, entitlementErr))
+		return
+	}
+	if terminal != nil && strings.TrimSpace(terminal.Response) != "" {
+		fullResponse = terminal.Response
+	}
+	if err := printResultError(fullResponse, stderr.String()); err != nil {
+		out.closeError(applyAgyAccountError(cfg.AccountHome, err))
 		return
 	}
 	if streamError != "" {
@@ -1870,12 +1941,6 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		return
 	}
-
-	fullResponse := terminal.Response
-	if strings.TrimSpace(fullResponse) == "" {
-		fullResponse = streamedText.String()
-	}
-
 	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying

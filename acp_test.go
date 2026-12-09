@@ -52,6 +52,13 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_TEST_TOS_ERROR" ]; then
+        if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
+        continue
+      fi
       if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" '\u00a0'
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
@@ -1526,5 +1533,18 @@ func TestStreamHeldForLeadingBanner(t *testing.T) {
 		if got := streamHeldForLeadingBanner(tc.streamed, tc.emitted); got != tc.want {
 			t.Fatalf("streamHeldForLeadingBanner(%q, %d) = %v, want %v", tc.streamed, tc.emitted, got, tc.want)
 		}
+	}
+}
+
+func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
+	banner := "individual quota reached: please upgrade your subscription. resets in 1h."
+	if !agyErrorBanner("⚠ Individual quota reached: Please upgrade your subscription. Resets in 1h.") {
+		t.Fatal("classifier should accept the colon form")
+	}
+	if !streamCouldBeErrorBanner(banner) {
+		t.Fatal("stream guard must hold text the classifier accepts")
+	}
+	if streamCouldBeErrorBanner("individual quota reached is a dashboard metric") {
+		t.Fatal("ordinary prose should still stream")
 	}
 }

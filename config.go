@@ -52,10 +52,11 @@ type pluginConfig struct {
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		BinaryPath:              "agy",
-		PrintTimeout:            "30m",
-		LimitsTracking:          true,
-		LimitsRefreshInterval:   "1m",
+		BinaryPath:            "agy",
+		PrintTimeout:          "30m",
+		LimitsTracking:        true,
+		LimitsRefreshInterval: "1m",
+
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
@@ -88,7 +89,7 @@ const (
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
 		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
-		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries || a.ModelAPIMaxRetriesSet != b.ModelAPIMaxRetriesSet
 }
 
 var configState = struct {
