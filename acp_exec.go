@@ -284,7 +284,13 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	if err != nil {
 		return agyResult{ConversationID: result.ConversationID}, 0, err
 	}
-	toolCalls, isToolCall := parseToolCalls(result.Response, declaredTools(req.Payload))
+	toolCalls, isToolCall, err := decodeToolReply(result.Response, declaredTools(req.Payload))
+	if err != nil {
+		if conv != nil {
+			closeConvs([]*acpConv{conv})
+		}
+		return result, 0, err
+	}
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
 	return result, plan.stagedBytes, nil
 }
@@ -421,8 +427,19 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	}
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
-	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
-	isToolCall = isToolCall && opts.HasTools
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if opts.HasTools && emittedLen == 0 {
+		var toolErr error
+		toolCalls, isToolCall, toolErr = decodeToolReply(fullResponse, declaredTools(req.Payload))
+		if toolErr != nil {
+			if conv != nil {
+				closeConvs([]*acpConv{conv})
+			}
+			out.closeError(toolErr)
+			return
+		}
+	}
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		if plan.stagedBytes > 0 {

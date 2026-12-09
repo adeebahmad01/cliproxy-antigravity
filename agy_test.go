@@ -664,8 +664,8 @@ func TestClassifyAgyErrorLicenseBannerRequiresItsOwnOptIn(t *testing.T) {
 	autoDisable.AutoDisableInvalidLicense = true
 	setConfig(autoDisable)
 	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
-	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
-		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want tos_violation/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+		t.Fatalf("auto-disable on: got %s/%d retryable=%v, want agy_license_unavailable/403 non-retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
 	}
 
 	coolDown := orig
@@ -686,8 +686,8 @@ func TestClassifyAgyErrorLicenseBannerRequiresItsOwnOptIn(t *testing.T) {
 	structured := `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":"You do not have a valid license of this product."}`
 	setConfig(autoDisable)
 	pe = asPluginError(classifyAgyError(errors.New("agent failed"), structured))
-	if pe.Code != tosViolationCode || pe.HTTPStatus != http.StatusForbidden {
-		t.Fatalf("structured auto-disable on: got %s/%d, want tos_violation/403", pe.Code, pe.HTTPStatus)
+	if pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("structured auto-disable on: got %s/%d, want agy_license_unavailable/403", pe.Code, pe.HTTPStatus)
 	}
 }
 

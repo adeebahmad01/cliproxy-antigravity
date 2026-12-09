@@ -52,6 +52,18 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_TEST_TOS_ERROR" ]; then
+        if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
+        continue
+      fi
+      if [ -n "$ACP_TEST_REPLY_JSON" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" '\u00a0'
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
@@ -172,6 +184,36 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	reply := strings.Index(s, `"content":"acp ok (`)
 	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
 		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestMalformedToolCallACP(t *testing.T) {
+	useTempModelCache(t)
+	reply, err := json.Marshal(malformedEditCall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	req := rpcExecutorRequest{
+		StreamID: "s-malformed-tool",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
+	}
+	opts := agyOptions{HasTools: true}
+	if _, _, err := executeNonStreamACP(req, cfg, opts); err == nil || asPluginError(err).Code != "invalid_tool_call" {
+		t.Fatalf("non-stream error = %v, want invalid_tool_call", err)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStreamACP(req, cfg, opts)
+	if closeErr == nil || asPluginError(closeErr).Code != "invalid_tool_call" || stream.Len() != 0 {
+		t.Fatalf("expected only invalid_tool_call; got err=%v stream=%q", closeErr, stream.String())
 	}
 }
 

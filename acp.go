@@ -907,6 +907,9 @@ func (c *acpClient) classifyErr(err error) error {
 	}
 	var rpcErr *acpRPCError
 	if errors.As(err, &rpcErr) {
+		if structured := acpStructuredAccountError(rpcErr); structured != nil {
+			return classifyAgyFailure(errors.New(rpcErr.Message), *structured, true, "")
+		}
 		return classifyAgyError(errors.New(rpcErr.Message), "")
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -914,6 +917,17 @@ func (c *acpClient) classifyErr(err error) error {
 	}
 	// A resident worker's stderr spans turns and cannot identify this failure.
 	return classifyAgyError(err, "")
+}
+
+// Only the current RPC's structured data can authorize a disable. The
+// message, streamed text and resident stderr are not evidence.
+func acpStructuredAccountError(err *acpRPCError) *agyStructuredError {
+	var structured agyStructuredError
+	if json.Unmarshal(err.Data, &structured) == nil &&
+		(isAgyTOSReason(structured.Reason) || agyLicenseUnavailable(structured.ShortError) || agyAccountNotEligible(structured.ShortError)) {
+		return &structured
+	}
+	return nil
 }
 
 func isACPModelRejection(err *acpRPCError) bool {
@@ -1116,14 +1130,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
-	if err != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
+	var violation *structuredTOSError
+	if err != nil && !errors.As(err, &violation) && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
 	}
-	return result, conv, err
+	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
 
 func sessionGone(err error) bool {
@@ -1157,7 +1172,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 			if _, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model}); err != nil {
 				c.closeSession(sessionID)
 				var rpcErr *acpRPCError
-				if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) {
+				if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) && acpStructuredAccountError(rpcErr) == nil {
 					return agyResult{}, nil, pError(errorCodeModelNotFound, "Antigravity model not available: "+model+" ("+rpcErr.Message+")", http.StatusNotFound), false
 				}
 				return agyResult{}, nil, c.wrapErr(err), !c.alive()
@@ -1243,7 +1258,16 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 					cancelTurn()
 					return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 				}
-				return agyResult{}, c.wrapErr(out.err), !c.alive()
+				classified := c.classifyErr(out.err)
+				var violation *structuredTOSError
+				if errors.As(classified, &violation) {
+					// Contradictory entitlement or eligibility output is not ToS evidence.
+					if message := text.String(); agyLicenseUnavailable(message) || agyAccountNotEligible(message) {
+						classified = classifyAgyError(errors.New(strings.TrimSpace(message)), "")
+					}
+				}
+				noteAccountCooldownFromError(c.home, classified)
+				return agyResult{}, classified, !c.alive()
 			}
 			var res struct {
 				StopReason string          `json:"stopReason"`
