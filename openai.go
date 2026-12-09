@@ -638,6 +638,9 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				requestKeep[p] = true
 			}
 			link, label, err := acpMediaBlock(block, workdir, requestKeep)
+			if errors.Is(err, errMissingMediaData) && (kind == "file" || kind == "input_file") {
+				continue // File IDs cannot be resolved by the plugin.
+			}
 			if err != nil {
 				releaseAndClearAttachments(attachments)
 				return "", err

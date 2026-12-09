@@ -297,8 +297,8 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	if useACP(cfg, agyOptions{ConversationID: "agy.v1.abc"}) {
 		t.Fatal("requests with conversation_id must stay on print mode")
 	}
-	if useACP(cfg, agyOptions{HasMedia: true}) {
-		t.Fatal("media requests must stay on print mode")
+	if useACP(cfg, agyOptions{HasVideo: true}) {
+		t.Fatal("video requests must stay on print mode")
 	}
 	cfg.Mode = modePrint
 	if useACP(cfg, agyOptions{}) {
@@ -306,29 +306,60 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	}
 }
 
-func TestRequestHasMedia(t *testing.T) {
-	makeReq := func(block string) chatCompletionRequest {
-		return chatCompletionRequest{Messages: []chatMessage{{
-			Role:    "user",
-			Content: json.RawMessage(`[{"type":"text","text":"hi"},` + block + `]`),
-		}}}
-	}
-	if requestHasMedia(makeReq(`{"type":"text","text":"plain"}`)) {
-		t.Fatal("plain text must not be treated as media")
-	}
-	if requestHasMedia(makeReq(`{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}`)) {
-		t.Fatal("images are handled by ACP and must not force print mode")
-	}
-	for _, block := range []string{
-		`{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}`,
-		`{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}`,
-		`{"type":"input_video","input_video":{"data":"AA=="}}`,
-		`{"type":"file","file":{"filename":"a.pdf","file_data":"AA=="}}`,
-		`{"type":"input_file","file_id":"f1"}`,
+func TestACPMediaRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, block string
+		wantACP     bool
+		resource    bool
+	}{
+		{"text", `{"type":"text","text":"plain"}`, true, false},
+		{"image", `{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}`, true, false},
+		{"audio", `{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}`, true, true},
+		{"file", `{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"input_file", `{"type":"input_file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"video_url", `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}`, false, false},
+		{"input_video", `{"type":"input_video","input_video":{"data":"AA=="}}`, false, false},
 	} {
-		if !requestHasMedia(makeReq(block)) {
-			t.Fatalf("expected media for %s", block)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+			payload := []byte(`{"messages":[{"role":"user","content":[` + tc.block + `]}]}`)
+			req := rpcExecutorRequest{Payload: payload}
+			opts, _ := parseExecutionOptions(req, cfg)
+			if useACP(cfg, opts) != tc.wantACP {
+				t.Fatalf("useACP = %v, want %v", !tc.wantACP, tc.wantACP)
+			}
+			if tc.resource {
+				chatReq, err := decodeChatRequest(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+				defer releaseMediaRefs(refs)
+				if err != nil || len(blocks) != 2 || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+					t.Fatalf("expected a staged ACP resource_link: blocks=%v refs=%v err=%v", blocks, refs, err)
+				}
+			}
+		})
+	}
+}
+
+func TestACPMediaRoutingIgnoresUnresolvedFileID(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"f1"},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Fatal("file_id must not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+	defer releaseMediaRefs(refs)
+	if err != nil || len(blocks) != 2 || !strings.Contains(fmt.Sprint(blocks[0]["text"]), "keep this") || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+		t.Fatalf("expected text and one usable file: blocks=%v refs=%v err=%v", blocks, refs, err)
 	}
 }
 

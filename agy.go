@@ -64,7 +64,7 @@ type agyOptions struct {
 	ConversationID  string
 	ReasoningEffort string
 	HasTools        bool
-	HasMedia        bool
+	HasVideo        bool
 	WebSearch       bool
 }
 
@@ -1051,15 +1051,14 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
-		HasMedia:        requestHasMedia(chatReq),
+		HasVideo:        requestHasVideo(chatReq),
 		WebSearch:       requestsGoogleSearch(req.OriginalRequest),
 	}, requestedModel
 }
 
-// requestHasMedia reports whether the request carries an audio, video, or file
-// block. agy ACP cannot ingest those, so such requests are executed in print
-// mode where agy attaches @path mentions natively.
-func requestHasMedia(req chatCompletionRequest) bool {
+// requestHasVideo reports whether the request includes a video block that
+// needs print mode rather than ACP resource links.
+func requestHasVideo(req chatCompletionRequest) bool {
 	for _, msg := range req.Messages {
 		var blocks []map[string]any
 		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
@@ -1067,7 +1066,7 @@ func requestHasMedia(req chatCompletionRequest) bool {
 		}
 		for _, block := range blocks {
 			switch block["type"] {
-			case "input_audio", "video_url", "input_video", "file", "input_file":
+			case "video_url", "input_video":
 				return true
 			}
 		}

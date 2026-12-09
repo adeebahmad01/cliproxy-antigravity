@@ -1425,7 +1425,7 @@ printf '%s\n' '{"status":"SUCCESS","response":"read both attachments"}'
 	if err := os.WriteFile(binary, []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	setConfig(pluginConfig{BinaryPath: binary, Mode: modeACP, Workdir: workdir, MaxPromptBytes: 20000})
+	setConfig(pluginConfig{BinaryPath: binary, Mode: modePrint, Workdir: workdir, MaxPromptBytes: 20000})
 	t.Cleanup(func() { setConfig(defaultConfig()) })
 
 	fetches := 0
