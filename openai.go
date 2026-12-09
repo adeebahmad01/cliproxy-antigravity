@@ -618,15 +618,12 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
-			if !currentTurn {
-				label := "file"
-				switch kind {
-				case "input_audio":
-					label = "audio"
-				case "video_url", "input_video":
-					label = "video"
-				}
-				parts = append(parts, "[Earlier "+label+" attachment not reloaded]")
+			earlier := "[Earlier " + mediaKindLabel(kind) + " attachment not reloaded]"
+			// ACP replays inline (base64/data URL) history attachments, as it does for
+			// data images: a fresh session needs them and they cost no download. Remote
+			// refs and print mode skip history so old URLs are not fetched every turn.
+			if !currentTurn && (attachments == nil || !inlineMediaBlock(block)) {
+				parts = append(parts, earlier)
 				continue
 			}
 			if attachments == nil {
@@ -654,6 +651,11 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			link, label, err := acpMediaBlock(block, workdir, requestKeep)
 			if errors.Is(err, errMissingMediaData) && (kind == "file" || kind == "input_file") {
 				continue // File IDs cannot be resolved by the plugin.
+			}
+			if err != nil && !currentTurn {
+				// A bad attachment from an earlier turn must not fail every later turn.
+				parts = append(parts, earlier)
+				continue
 			}
 			if err != nil {
 				releaseAndClearAttachments(attachments)

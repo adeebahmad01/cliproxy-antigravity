@@ -401,13 +401,78 @@ func TestACPMediaRoutingIgnoresHistoricalVideo(t *testing.T) {
 	var attachments []acpPromptBlock
 	prompt, err := buildChatPromptWithAttachments(chatReq, "", cfg.Workdir, false, &attachments, nil)
 	defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
-	if err != nil || len(attachments) != 0 {
-		t.Fatalf("historical attachments should not be staged: err=%v attachments=%v", err, attachments)
+	// Inline audio and files are replayed so a fresh ACP session still sees them;
+	// the remote video is not fetched again.
+	if err != nil || len(attachments) != 2 {
+		t.Fatalf("expected the inline historical audio and file to be replayed: err=%v attachments=%v", err, attachments)
 	}
-	for _, label := range []string{"video", "audio", "file"} {
-		if !strings.Contains(prompt, "[Earlier "+label+" attachment not reloaded]") {
-			t.Errorf("missing marker for historical %s: %q", label, prompt)
+	for _, a := range attachments {
+		if a["type"] != "resource_link" {
+			t.Errorf("expected resource_link attachments, got %v", a)
 		}
+	}
+	if !strings.Contains(prompt, "[Earlier video attachment not reloaded]") {
+		t.Errorf("missing marker for historical remote video: %q", prompt)
+	}
+	for _, label := range []string{"audio", "file"} {
+		if strings.Contains(prompt, "[Earlier "+label+" attachment not reloaded]") {
+			t.Errorf("inline historical %s should be replayed, not marked: %q", label, prompt)
+		}
+	}
+}
+
+func TestACPHistoricalMediaReplay(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("historical remote media must not be fetched: %s", r.URL)
+		return nil, errors.New("expired")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	workdir := t.TempDir()
+	cases := []struct {
+		name, content, marker string
+		attachments           int
+	}{
+		{"audio", `[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"audio data URL", `[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"file data", `[{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]`, "", 1},
+		{"remote file", `[{"type":"file","file":{"filename":"a.pdf","file_url":"https://example.test/a.pdf"}}]`, "[Earlier file attachment not reloaded]", 0},
+		{"remote video", `[{"type":"input_video","input_video":{"url":"HTTPS://example.test/v.mp4"}}]`, "[Earlier video attachment not reloaded]", 0},
+		{"bad audio", `[{"type":"input_audio","input_audio":{"data":"!!not base64!!","format":"wav"}}]`, "[Earlier audio attachment not reloaded]", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := chatCompletionRequest{Messages: []chatMessage{
+				{Role: "user", Content: json.RawMessage(tc.content)},
+				{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+				{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+			}}
+			var attachments []acpPromptBlock
+			prompt, err := buildChatPromptWithAttachments(req, "", workdir, false, &attachments, nil)
+			defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			if err != nil || len(attachments) != tc.attachments {
+				t.Fatalf("err=%v attachments=%v", err, attachments)
+			}
+			if tc.marker != "" && !strings.Contains(prompt, tc.marker) {
+				t.Errorf("missing %q: %q", tc.marker, prompt)
+			}
+			if tc.marker == "" && !strings.Contains(prompt, "[Attached ") {
+				t.Errorf("replayed attachment not labelled: %q", prompt)
+			}
+		})
+	}
+}
+
+func TestPrintModeSkipsHistoricalInlineMedia(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`)},
+		{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+		{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "[Earlier audio attachment not reloaded]") {
+		t.Fatalf("print mode should keep skipping historical media: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
 }
 

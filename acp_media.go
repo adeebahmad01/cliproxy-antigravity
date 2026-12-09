@@ -161,32 +161,12 @@ func stageACPMedia(block map[string]any, workdir string, requestKeep map[string]
 			data, mimeType = wavFromPCM16(data), "audio/wav"
 		}
 	case "video_url", "input_video":
-		ref := nestedString(block, "video_url", "url")
-		if ref == "" {
-			ref = nestedString(block, "input_video", "url")
-		}
-		if ref == "" {
-			ref = nestedString(block, "input_video", "data")
-		}
-		if ref == "" {
-			ref, _ = block["url"].(string)
-		}
-		if ref == "" {
-			ref, _ = block["video_url"].(string)
-		}
-		if data, mimeType, err = decodeMediaRef(ref, "video/mp4"); err != nil {
+		if data, mimeType, err = decodeMediaRef(mediaBlockRef(block), "video/mp4"); err != nil {
 			return "", "", err
 		}
 	case "file", "input_file":
-		ref := nestedString(block, "file", "file_data")
-		if ref == "" {
-			ref, _ = block["file_data"].(string)
-		}
-		if ref == "" {
-			ref = nestedString(block, "file", "file_url")
-		}
 		name = nestedString(block, "file", "filename")
-		if data, mimeType, err = decodeMediaRef(ref, mimeFromName(name)); err != nil {
+		if data, mimeType, err = decodeMediaRef(mediaBlockRef(block), mimeFromName(name)); err != nil {
 			return "", "", err
 		}
 	default:
@@ -206,6 +186,56 @@ func stageACPMedia(block map[string]any, workdir string, requestKeep map[string]
 		requestKeep[path] = true
 	}
 	return path, mimeType, nil
+}
+
+// mediaBlockRef returns the data URL, base64 payload or remote URL carried by a
+// video or file block.
+func mediaBlockRef(block map[string]any) string {
+	kind, _ := block["type"].(string)
+	var candidates []func() string
+	switch kind {
+	case "video_url", "input_video":
+		candidates = []func() string{
+			func() string { return nestedString(block, "video_url", "url") },
+			func() string { return nestedString(block, "input_video", "url") },
+			func() string { return nestedString(block, "input_video", "data") },
+			func() string { s, _ := block["url"].(string); return s },
+			func() string { s, _ := block["video_url"].(string); return s },
+		}
+	case "file", "input_file":
+		candidates = []func() string{
+			func() string { return nestedString(block, "file", "file_data") },
+			func() string { s, _ := block["file_data"].(string); return s },
+			func() string { return nestedString(block, "file", "file_url") },
+		}
+	}
+	for _, c := range candidates {
+		if ref := c(); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
+// inlineMediaBlock reports whether a media block carries its bytes inline, so
+// re-staging it needs no network fetch.
+func inlineMediaBlock(block map[string]any) bool {
+	if kind, _ := block["type"].(string); kind == "input_audio" {
+		return true // input_audio is always base64 or a data URL.
+	}
+	ref := strings.ToLower(strings.TrimSpace(mediaBlockRef(block)))
+	return ref != "" && !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://")
+}
+
+// mediaKindLabel names a media block type for history markers.
+func mediaKindLabel(kind string) string {
+	switch kind {
+	case "input_audio":
+		return "audio"
+	case "video_url", "input_video":
+		return "video"
+	}
+	return "file"
 }
 
 func nestedString(block map[string]any, outer, inner string) string {
