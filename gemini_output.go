@@ -93,7 +93,10 @@ func (geminiResponseOutput) streamChunk(s *chatStream, delta map[string]any, fin
 }
 
 func makeGeminiResponse(requestedModel string, tools []json.RawMessage, result agyResult, grounding map[string]any) ([]byte, error) {
-	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
+	toolCalls, isToolCall, err := decodeToolReply(result.Response, tools)
+	if err != nil {
+		return nil, err
+	}
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}
