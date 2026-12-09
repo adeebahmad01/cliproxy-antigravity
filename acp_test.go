@@ -52,6 +52,13 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_TEST_TOS_ERROR" ]; then
+        if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
+        continue
+      fi
       if [ -n "$ACP_TEST_REPLY_JSON" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"

@@ -122,9 +122,13 @@ func accountCoolingError(cfg pluginConfig) error {
 // account-wide policy that follows from it. Quota and rate-limit results stay
 // scoped to their model/quota group and never reach the account registry.
 func classifyAgyErrorForAccount(cfg pluginConfig, err error, stderr string) error {
-	classified := classifyAgyError(err, stderr)
-	noteAccountCooldownFromError(cfg.AccountHome, classified)
-	return classified
+	return applyAgyAccountError(cfg.AccountHome, classifyAgyError(err, stderr))
+}
+
+func applyAgyAccountError(home string, err error) error {
+	err = handleTOSFailover(home, err)
+	noteAccountCooldownFromError(home, err)
+	return err
 }
 
 // noteAccountCooldownFromError only pauses a whole account for license errors.
@@ -134,7 +138,7 @@ func noteAccountCooldownFromError(home string, err error) {
 		return
 	}
 	var pe *pluginError
-	if !errors.As(err, &pe) {
+	if !errors.As(err, &pe) || !pe.Retryable {
 		return
 	}
 	switch pe.Code {
