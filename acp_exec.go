@@ -328,11 +328,11 @@ func streamCouldBeErrorBanner(lower string) bool {
 		return true
 	}
 	if after, ok := strings.CutPrefix(lower, quotaAnchor); ok {
-		// Only the structured "reached. Please upgrade…" / "reached. … Resets
+		// Only the structured "reached. Please upgrade…" / "reached: … Resets
 		// in…" banner qualifies; "reached is a dashboard metric" is a normal
 		// answer and should stream.
 		after = strings.TrimLeft(after, " \t")
-		return after == "" || strings.HasPrefix(after, ".") || strings.HasPrefix(after, "-")
+		return after == "" || strings.ContainsAny(after[:1], ".-:,")
 	}
 	return false
 }

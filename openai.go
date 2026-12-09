@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -91,16 +89,16 @@ const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
 
-	bridgeReadPolicyMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
+	bridgeReadPolicyMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. Read only the files listed under Staged attachments and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
 	// The staged+media variant is only used when an oversized prompt that also
 	// carries attachments is handed off through a staged request file.
-	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. Answer from them, and never leave the reply empty.\n\n"
+	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then only the files listed under Staged attachments, and nothing else. Answer from them, and never leave the reply empty.\n\n"
 
 	bridgeSearchPolicy       = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not read files, run commands, or inspect the environment. " + webSearchAllowance + "Answer from the conversation text and those search results, and never leave the reply empty.\n\n"
 	bridgeSearchPolicyStaged = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. " + webSearchAllowance + "Never leave the reply empty.\n\n"
 
-	bridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller attached one or more media files; read only the attachment paths named in the [Attached ...] markers and nothing else. " + webSearchAllowance + "Answer from their contents and those search results, and never leave the reply empty.\n\n"
-	bridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then any attachment paths named inside it, and nothing else. " + webSearchAllowance + "Answer from them and those search results, and never leave the reply empty.\n\n"
+	bridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. Read only the files listed under Staged attachments and nothing else. " + webSearchAllowance + "Answer from their contents and those search results, and never leave the reply empty.\n\n"
+	bridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then only the files listed under Staged attachments, and nothing else. " + webSearchAllowance + "Answer from them and those search results, and never leave the reply empty.\n\n"
 
 	webSearchAllowance = "Web search is enabled: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on. "
 	webSearchTurnNote  = "Web search is enabled for this turn: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on.\n\n"
@@ -108,26 +106,29 @@ const (
 
 // bridgePreamble opens a prompt that starts a fresh agy session.
 func bridgePreamble(staged, media, webSearch bool) string {
-	policy := bridgeReadPolicy
-	switch {
-	case staged && media && webSearch:
-		policy = bridgeSearchPolicyStagedMedia
-	case staged && media:
-		policy = bridgeReadPolicyStagedMedia
-	case media && webSearch:
-		policy = bridgeSearchPolicyMedia
-	case media:
-		policy = bridgeReadPolicyMedia
-	case staged && webSearch:
-		policy = bridgeSearchPolicyStaged
-	case staged:
-		policy = bridgeReadPolicyStaged
-	case webSearch:
-		policy = bridgeSearchPolicy
-	}
 	return "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
 		"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
-		policy
+		bridgePolicy(staged, media, webSearch)
+}
+
+func bridgePolicy(staged, media, webSearch bool) string {
+	switch {
+	case staged && media && webSearch:
+		return bridgeSearchPolicyStagedMedia
+	case staged && media:
+		return bridgeReadPolicyStagedMedia
+	case media && webSearch:
+		return bridgeSearchPolicyMedia
+	case media:
+		return bridgeReadPolicyMedia
+	case staged && webSearch:
+		return bridgeSearchPolicyStaged
+	case staged:
+		return bridgeReadPolicyStaged
+	case webSearch:
+		return bridgeSearchPolicy
+	}
+	return bridgeReadPolicy
 }
 
 // withStagedPreamble lets a prompt that was built once (building fetches ACP attachments) be staged.
@@ -165,83 +166,66 @@ func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, stage
 // buildChatPromptTracked renders the print prompt and returns the staged media
 // paths whose cache references stay held. The caller must release them once agy
 // exits, including error and cancellation paths.
-func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string, imagePaths ...*[]string) (string, []string, error) {
+func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string) (string, []string, error) {
 	var mediaRefs []string
-	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs, imagePaths...)
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
 	return prompt, mediaRefs, err
 }
 
-func buildChatPromptForTracked(req chatCompletionRequest, convID, workdir string, staged bool) (string, []string, error) {
-	var mediaRefs []string
-	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, staged, nil, &mediaRefs)
-	return prompt, mediaRefs, err
+func hasToolCalls(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var calls []json.RawMessage
+	return json.Unmarshal(raw, &calls) != nil || len(calls) != 0
+}
+
+func currentTurnStart(messages []chatMessage) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") && !hasToolCalls(messages[i].ToolCalls) {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, imagePaths ...*[]string) (string, error) {
+func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
 	messages := req.Messages
-	if convID != "" {
-		// When resuming an existing conversation, only include messages after the last
-		// assistant response to avoid duplicating history already stored in agy's session.
-		lastAssistantIdx := -1
-		for i := len(messages) - 1; i >= 0; i-- {
-			if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") {
-				lastAssistantIdx = i
-				break
-			}
-		}
-		if lastAssistantIdx >= 0 && lastAssistantIdx < len(messages)-1 {
-			messages = messages[lastAssistantIdx+1:]
-		}
+	turnStart := currentTurnStart(messages)
+	if convID != "" && turnStart < len(messages) {
+		messages = messages[turnStart:]
+		turnStart = 0
 	}
 
-	// For a single user message in a resumed conversation without tools, pass the content directly.
-	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, true, imagePaths...)
+	prefix := func() string {
+		media := mediaRefs != nil && len(*mediaRefs) > 0
+		var b strings.Builder
+		if convID == "" {
+			b.WriteString(bridgePreamble(staged, media, req.WebSearch))
+		} else if media {
+			b.WriteString(bridgePolicy(staged, true, req.WebSearch))
+		} else if req.WebSearch {
+			b.WriteString(webSearchTurnNote)
+		}
+		if media {
+			writeAttachmentPaths(&b, "Staged attachments:", *mediaRefs)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	// Keep the native resume fast path for a single plain user message.
+	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && !hasToolCalls(messages[0].ToolCalls) {
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, true)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
 		}
-		// A resumed media turn still needs read permission for the attachment it
-		// names; otherwise the previous turn's no-read policy keeps applying.
-		if requestHasMedia(req) {
-			if staged {
-				content = bridgeReadPolicyStagedMedia + content
-			} else {
-				content = bridgeReadPolicyMedia + content
-			}
-		}
-		return content, nil
-	}
-
-	// Only messages after the most recent assistant reply are part of the turn
-	// being answered. In print mode historical media blocks are skipped so an
-	// expired or huge reference from an old turn cannot break later requests.
-	lastAssistantIdx := -1
-	for i, msg := range messages {
-		if strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
-			lastAssistantIdx = i
-		}
+		return prefix() + content, nil
 	}
 
 	var b strings.Builder
-	if convID == "" {
-		b.WriteString(bridgePreamble(staged, requestHasMedia(req), req.WebSearch))
-	} else if requestHasMedia(req) {
-		switch {
-		case staged && req.WebSearch:
-			b.WriteString(bridgeSearchPolicyStagedMedia)
-		case staged:
-			b.WriteString(bridgeReadPolicyStagedMedia)
-		case req.WebSearch:
-			b.WriteString(bridgeSearchPolicyMedia)
-		default:
-			b.WriteString(bridgeReadPolicyMedia)
-		}
-	} else if req.WebSearch {
-		b.WriteString(webSearchTurnNote)
-	}
-
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
 	if len(req.Tools) > 0 {
@@ -253,7 +237,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, i > lastAssistantIdx, imagePaths...)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, i >= turnStart)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -277,7 +261,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 				b.WriteByte('\n')
 			}
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+		if hasToolCalls(msg.ToolCalls) {
 			b.WriteString("Prior assistant tool calls:\n")
 			// Replayed in the format the model is asked to answer in.
 			var calls []openAIToolCall
@@ -315,7 +299,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 	}
 
-	return b.String(), nil
+	return prefix() + b.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -506,14 +490,7 @@ func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...stri
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
 	writeReadPlanWithMedia(&b, path, staged, mediaPaths)
 	if len(mediaPaths) > 0 {
-		b.WriteString("Allowed attachment paths (and no others):\n")
-		seen := make(map[string]bool, len(mediaPaths))
-		for _, mediaPath := range mediaPaths {
-			if !seen[mediaPath] {
-				fmt.Fprintf(&b, "- %q\n", mediaPath)
-				seen[mediaPath] = true
-			}
-		}
+		writeAttachmentPaths(&b, "Allowed attachment paths (and no others):", mediaPaths)
 	}
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
@@ -530,74 +507,44 @@ func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...stri
 	return b.String()
 }
 
-func stageImage(dataURLOrPath string, workdir string) (string, error) {
-	dataURLOrPath = strings.TrimSpace(dataURLOrPath)
-	if dataURLOrPath == "" {
-		return "", fmt.Errorf("empty image URL or path")
-	}
-
-	if strings.HasPrefix(dataURLOrPath, "file://") {
-		return strings.TrimPrefix(dataURLOrPath, "file://"), nil
-	}
-	if filepath.IsAbs(dataURLOrPath) {
-		if _, err := os.Stat(dataURLOrPath); err == nil {
-			return dataURLOrPath, nil
+func writeAttachmentPaths(b *strings.Builder, heading string, paths []string) {
+	b.WriteString(heading + "\n")
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if !seen[path] {
+			fmt.Fprintf(b, "- %q\n", path)
+			seen[path] = true
 		}
 	}
-
-	if strings.HasPrefix(dataURLOrPath, "data:image/") {
-		commaIdx := strings.IndexByte(dataURLOrPath, ',')
-		if commaIdx < 0 {
-			return "", fmt.Errorf("invalid data URL: missing comma")
-		}
-		header := dataURLOrPath[:commaIdx]
-		encodedData := dataURLOrPath[commaIdx+1:]
-
-		subtype := "png"
-		if strings.Contains(header, "image/jpeg") || strings.Contains(header, "image/jpg") {
-			subtype = "jpg"
-		} else if strings.Contains(header, "image/webp") {
-			subtype = "webp"
-		} else if strings.Contains(header, "image/gif") {
-			subtype = "gif"
-		}
-
-		rawBytes, err := base64.StdEncoding.DecodeString(encodedData)
-		if err != nil {
-			return "", fmt.Errorf("failed to decode base64 image: %w", err)
-		}
-
-		cacheDir := filepath.Join(os.TempDir(), "cliproxy_images")
-		if workdir != "" {
-			cacheDir = filepath.Join(workdir, ".cliproxy_cache", "images")
-		}
-		if err := os.MkdirAll(cacheDir, 0700); err != nil {
-			return "", fmt.Errorf("failed to create image cache directory: %w", err)
-		}
-
-		hash := sha256.Sum256(rawBytes)
-		filename := fmt.Sprintf("img_%s.%s", hex.EncodeToString(hash[:8]), subtype)
-		targetPath := filepath.Join(cacheDir, filename)
-
-		if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-			if err := os.WriteFile(targetPath, rawBytes, 0600); err != nil {
-				return "", fmt.Errorf("failed to write cached image: %w", err)
-			}
-		}
-		return targetPath, nil
-	}
-
-	return dataURLOrPath, nil
 }
 
-func messageContentText(raw json.RawMessage, workdir string) (string, error) {
-	return messageContent(raw, workdir, nil, nil, false)
+func stagePrintImage(ref, workdir string) (string, error) {
+	var data []byte
+	var mimeType string
+	var err error
+	switch {
+	case strings.HasPrefix(ref, "data:image/"):
+		data, mimeType, err = decodeMediaRef(ref, "image/png")
+	case strings.HasPrefix(ref, "https://"):
+		data, mimeType, err = fetchRemoteAttachment(ref, acpImageMaxBytes)
+		if err == nil && !strings.HasPrefix(mimeType, "image/") {
+			mimeType = http.DetectContentType(data)
+		}
+	default:
+		return "", fmt.Errorf("only image data URLs and HTTPS image URLs are accepted")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(mimeType, "image/") || len(data) == 0 || len(data) > acpImageMaxBytes {
+		return "", fmt.Errorf("invalid image attachment type or size")
+	}
+	return stageMedia(data, mimeType, "", workdir, nil)
 }
 
-// messageContent converts an OpenAI message to prompt text. In print mode
-// (attachments == nil) media is only staged for the current turn; historical
-// blocks are skipped so each later turn does not re-download old references.
-func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, allowMedia bool, imagePaths ...*[]string) (string, error) {
+// Preview renders without staging. Execution replays inline images from history
+// but never fetches historical URLs or reloads other historical media.
+func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, currentTurn bool) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -622,9 +569,6 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				parts = append(parts, text)
 			}
 		case "image_url", "input_image", "image":
-			if attachments == nil && !allowMedia {
-				continue
-			}
 			imgURL := ""
 			if imgMap, ok := block["image_url"].(map[string]any); ok {
 				imgURL, _ = imgMap["url"].(string)
@@ -640,7 +584,11 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				imgURL = strURL
 			}
 
-			if imgURL != "" {
+			if imgURL = strings.TrimSpace(imgURL); imgURL != "" {
+				if !currentTurn && !strings.HasPrefix(imgURL, "data:") {
+					parts = append(parts, "[Earlier image not reloaded]")
+					continue
+				}
 				if attachments != nil {
 					imgBlock, err := acpImageBlock(imgURL)
 					if err != nil {
@@ -655,18 +603,20 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					parts = append(parts, "[Attached image]")
 					continue
 				}
-				stagedPath, err := stageImage(imgURL, workdir)
+				stagedPath, err := stagePrintImage(imgURL, workdir)
 				if err != nil {
-					return "", fmt.Errorf("staging image: %w", err)
+					parts = append(parts, "[Attachment unavailable]")
+					continue
 				}
-				if len(imagePaths) > 0 && imagePaths[0] != nil {
-					*imagePaths[0] = append(*imagePaths[0], stagedPath)
-				}
+				*mediaRefs = append(*mediaRefs, stagedPath)
 				parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
+			if !currentTurn {
+				continue
+			}
 			if attachments == nil {
-				if mediaRefs == nil || !allowMedia {
+				if mediaRefs == nil {
 					continue
 				}
 				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)

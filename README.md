@@ -199,7 +199,7 @@ The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cac
 
 ### Audio, Video, and File Attachments
 
-ACP only advertises image prompts, so requests carrying `input_audio`, `video_url`, `input_video`, `file`, or `input_file` blocks are executed in `print` mode instead. The plugin stages each attachment under `<workdir>/.cliproxy_media/` and references it with an `@path` mention; `agy` reads it with its own file tool, so no ffmpeg, whisper, or other external dependency is required. Only media from the turn being answered is staged: media blocks from earlier messages are skipped so an expired or oversized historical reference cannot break a later turn, and a current attachment that cannot be staged leaves a neutral placeholder while the text and other attachments continue.
+ACP only advertises image prompts, so requests carrying `input_audio`, `video_url`, `input_video`, `file`, or `input_file` blocks are executed in `print` mode instead. The plugin stages each attachment under `<workdir>/.cliproxy_media/` and references it with an `@path` mention; `agy` reads it with its own file tool, so no ffmpeg, whisper, or other external dependency is required. The plugin stages audio, video, and files only from the current turn, including when it resumes after a tool call. Print mode accepts inline image data URLs and remote HTTPS images, not client-supplied local paths. Earlier inline images can be replayed from the request; earlier image URLs leave a placeholder and are not fetched again. If a current attachment cannot be staged, the text and any usable attachments still reach `agy`. Token counting does not fetch or stage attachments.
 
 ```json
 {
@@ -211,7 +211,7 @@ ACP only advertises image prompts, so requests carrying `input_audio`, `video_ur
 }
 ```
 
-`video_url` and `file.file_data` accept base64/data URLs, and `input_audio.data` accepts raw base64 or an audio data URL; `video_url.url` and `file.file_url` also accept remote HTTPS URLs. Attachments are capped at 100 MB and staged files are cleaned up after 24 hours. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
+`video_url` and `file.file_data` accept base64/data URLs, and `input_audio.data` accepts raw base64 or an audio data URL; `video_url.url` and `file.file_url` also accept remote HTTPS URLs. Audio, video, and file attachments are capped at 100 MB; print-mode images are capped at 20 MB. The staging cache expires unused files after 24 hours. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
 
 ### Client-Side Tool Calling
 

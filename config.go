@@ -89,7 +89,7 @@ const (
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
 		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
-		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries
+		a.ModelAPIMaxRetries != b.ModelAPIMaxRetries || a.ModelAPIMaxRetriesSet != b.ModelAPIMaxRetriesSet
 }
 
 var configState = struct {

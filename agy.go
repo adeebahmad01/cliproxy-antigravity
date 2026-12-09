@@ -1597,9 +1597,9 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 		}
 	}
 	var prompt string
-	var mediaRefs, imagePaths []string
+	var mediaRefs []string
 	if applyPromptLimit {
-		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir, &imagePaths)
+		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
 	} else {
 		prompt, err = buildChatPrompt(chatReq, nativeID, cfg.Workdir)
 	}
@@ -1629,7 +1629,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, append(imagePaths, mediaRefs...)...)
+		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, mediaRefs...)
 		run.stagedBytes = len(staged)
 		cleanup = append(cleanup, func() { removeStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {

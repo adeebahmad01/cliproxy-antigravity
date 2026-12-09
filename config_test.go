@@ -368,3 +368,15 @@ func TestParseMaxPromptActionTrim(t *testing.T) {
 		t.Fatal("unknown action accepted")
 	}
 }
+
+func TestACPSettingsChangedRetryOverridePresence(t *testing.T) {
+	inherit := defaultConfig()
+	explicitZero := inherit
+	explicitZero.ModelAPIMaxRetriesSet = true
+	if !acpSettingsChanged(inherit, explicitZero) {
+		t.Fatal("omitted -> model_api_max_retries: 0 must retire resident workers")
+	}
+	if !acpSettingsChanged(explicitZero, inherit) {
+		t.Fatal("model_api_max_retries: 0 -> omitted must retire resident workers")
+	}
+}
