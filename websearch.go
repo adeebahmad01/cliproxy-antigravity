@@ -56,19 +56,11 @@ func declaresWebSearch(rawTools json.RawMessage) bool {
 				return true
 			}
 		}
-		if isWebSearchToolType(tool["type"]) {
+		// OpenAI Responses web_search(_preview) and Anthropic web_search_20250305.
+		var kind string
+		if json.Unmarshal(tool["type"], &kind) == nil && (kind == "web_search" || strings.HasPrefix(kind, "web_search_")) {
 			return true
 		}
 	}
 	return false
-}
-
-// isWebSearchToolType matches OpenAI Responses (web_search, web_search_preview and their
-// dated variants) and Anthropic Messages (web_search_20250305 and later) search tools.
-func isWebSearchToolType(rawType json.RawMessage) bool {
-	var toolType string
-	if json.Unmarshal(rawType, &toolType) != nil {
-		return false
-	}
-	return toolType == "web_search" || strings.HasPrefix(toolType, "web_search_")
 }
