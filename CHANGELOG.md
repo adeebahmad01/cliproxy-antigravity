@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- OpenAI Responses `web_search` / `web_search_preview` and Anthropic `web_search_20250305` tools enable agy's `search_web`, like Gemini Google Search. The answer cites its URLs in the text.
+
 ### Fixed
 
 - With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
