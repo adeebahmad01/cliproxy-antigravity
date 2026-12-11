@@ -780,6 +780,20 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 	return nil, false, nil
 }
 
+// nextToolDelimiter caches one absolute match (or EOF) per delimiter. Value
+// offsets only advance, so each delimiter searches disjoint spans of text even
+// when a recovered parameter leaves a cached match for a later call.
+func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
+	if *cursor < start {
+		if i := strings.Index(text[start:], delimiter); i >= 0 {
+			*cursor = start + i
+		} else {
+			*cursor = len(text)
+		}
+	}
+	return *cursor
+}
+
 func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
@@ -792,13 +806,17 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openA
 		_ = json.Unmarshal(raw, &tool)
 		propertiesByTool[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
+	// Keep body a suffix of text so its length gives its absolute offset.
+	body = strings.TrimSpace(body)
+	text := body
+	nextParamClose, nextParamOpen, nextInvokeClose := -1, -1, -1
 	var calls []openAIToolCall
-	for body = strings.TrimSpace(body); body != ""; body = strings.TrimSpace(body) {
+	for ; body != ""; body = strings.TrimLeftFunc(body, unicode.IsSpace) {
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
 			return nil, "invalid_invoke"
 		}
-		body = strings.TrimSpace(body[len(m[0]):])
+		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
 		name := resolveToolName(m[1], names)
 		if !slices.Contains(names, name) {
 			return nil, "unknown_tool"
@@ -817,23 +835,25 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openA
 			if _, duplicate := args[key]; duplicate {
 				return nil, "duplicate_parameter"
 			}
-			valueText, rest, closed := strings.Cut(body[len(param[0]):], "</parameter>")
-			recovered := !closed || strings.Contains(valueText, "<parameter ")
+			valueStart := len(text) - len(body) + len(param[0])
+			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
+			paramOpen := nextToolDelimiter(text, "<parameter ", valueStart, &nextParamOpen)
+			recovered := paramClose == len(text) || paramOpen < paramClose
+			valueEnd, restStart := paramClose, paramClose
 			if recovered {
-				// Only try the first boundary, before any explicit parameter close.
-				// Do not scan for a later tag if the resulting value is invalid.
-				boundary := strings.Index(valueText, "<parameter ")
-				if end := strings.Index(valueText, "</invoke>"); end >= 0 && (boundary < 0 || end < boundary) {
-					boundary = end
-				}
-				if boundary < 0 {
+				// Use only the first boundary before the explicit close (or EOF).
+				// Do not look for a later boundary if validation fails.
+				invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
+				valueEnd = min(paramOpen, invokeClose)
+				if valueEnd >= paramClose {
 					return nil, "missing_parameter_close"
 				}
-				rest = body[len(param[0])+boundary:]
-				valueText = valueText[:boundary]
+				restStart = valueEnd
+			} else {
+				restStart += len("</parameter>")
 			}
-			body = strings.TrimSpace(rest)
-			valueText = trimParameterLineBreaks(valueText)
+			body = strings.TrimLeftFunc(text[restStart:], unicode.IsSpace)
+			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
 			args[key] = valueText
 			value := strings.TrimSpace(valueText)
 			kinds := parameterSchemaKinds(schema)

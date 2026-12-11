@@ -1461,6 +1461,34 @@ func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
 	}
 }
 
+func TestDecodeToolReplyMixedParameterClosures(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const call = `<invoke name="edit"><parameter name="change">`
+	response := `<function_calls>
+` + call + `{"order":1}</invoke>
+` + call + `{"order":2}</parameter><parameter name="note">  keep spaces  </parameter></invoke>
+` + call + `{"order":3}<parameter name="note">ok</parameter></invoke>
+` + call + `{"order":4}</invoke>
+` + call + `{"order":5}</invoke>
+</function_calls>`
+	want := []string{
+		`{"change":{"order":1}}`,
+		`{"change":{"order":2},"note":"  keep spaces  "}`,
+		`{"change":{"order":3},"note":"ok"}`,
+		`{"change":{"order":4}}`,
+		`{"change":{"order":5}}`,
+	}
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != len(want) {
+		t.Fatalf("expected %d calls; ok=%v len=%d err=%v", len(want), ok, len(calls), err)
+	}
+	for i, call := range calls {
+		if call.Index != i || call.Function.Name != "edit" || call.Function.Arguments != want[i] {
+			t.Fatalf("call %d: index=%d name=%q args=%s; want edit %s", i, call.Index, call.Function.Name, call.Function.Arguments, want[i])
+		}
+	}
+}
+
 func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit">`
