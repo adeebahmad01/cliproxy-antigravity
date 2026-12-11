@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -730,28 +731,33 @@ var (
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
 // block before returning any calls.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
-	names := toolNamesFromSpecs(tools)
+	calls, _ := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools))
+	return calls, len(calls) > 0
+}
+
+func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
 	if len(names) == 0 {
-		return nil, false
+		return nil, ""
 	}
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				calls := parseInvokes(body, tools, names)
-				return calls, len(calls) > 0
+				return parseInvokes(body, tools, names)
 			}
+			return nil, "unclosed_wrapper"
 		}
 	}
-	return nil, false
+	return nil, ""
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
-// relaxing the parser or exposing the arguments in the error.
+// exposing arguments in either logs or the client error.
 func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
-	calls, ok := parseToolCalls(response, tools)
-	if ok || len(toolNamesFromSpecs(tools)) == 0 {
-		return calls, ok, nil
+	names := toolNamesFromSpecs(tools)
+	calls, reason := parseToolCallsWithReason(response, tools, names)
+	if len(calls) > 0 || len(names) == 0 {
+		return calls, len(calls) > 0, nil
 	}
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
@@ -765,6 +771,7 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
 				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}
 			break
@@ -773,7 +780,7 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 	return nil, false, nil
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string) []openAIToolCall {
+func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -789,29 +796,41 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 	for body = strings.TrimSpace(body); body != ""; body = strings.TrimSpace(body) {
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
-			return nil
+			return nil, "invalid_invoke"
 		}
 		body = strings.TrimSpace(body[len(m[0]):])
 		name := resolveToolName(m[1], names)
 		if !slices.Contains(names, name) {
-			return nil
+			return nil, "unknown_tool"
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
 			param := parameterPattern.FindStringSubmatch(body)
 			if param == nil {
-				return nil
+				return nil, "invalid_parameter_tag"
 			}
 			key := param[1]
 			schema, declared := propertiesByTool[name][key]
-			if _, duplicate := args[key]; !declared || duplicate {
-				return nil
+			if !declared {
+				return nil, "undeclared_parameter"
 			}
-			// Use the first terminator; never backtrack to a later tag to make
-			// a malformed parameter or call look valid.
+			if _, duplicate := args[key]; duplicate {
+				return nil, "duplicate_parameter"
+			}
 			valueText, rest, closed := strings.Cut(body[len(param[0]):], "</parameter>")
-			if !closed || strings.Contains(valueText, "<parameter ") {
-				return nil
+			recovered := !closed || strings.Contains(valueText, "<parameter ")
+			if recovered {
+				// Only try the first boundary, before any explicit parameter close.
+				// Do not scan for a later tag if the resulting value is invalid.
+				boundary := strings.Index(valueText, "<parameter ")
+				if end := strings.Index(valueText, "</invoke>"); end >= 0 && (boundary < 0 || end < boundary) {
+					boundary = end
+				}
+				if boundary < 0 {
+					return nil, "missing_parameter_close"
+				}
+				rest = body[len(param[0])+boundary:]
+				valueText = valueText[:boundary]
 			}
 			body = strings.TrimSpace(rest)
 			valueText = trimParameterLineBreaks(valueText)
@@ -823,10 +842,16 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 				kind = parameterJSONKind(value[0])
 			}
 			valid := json.Valid([]byte(value))
+			// Infer a missing delimiter only for a complete JSON container
+			// matching a declared container shape. Do not repair free text,
+			// ambiguous schemas, or truncated JSON.
+			if recovered && (!valid || kinds&^parameterContainer != 0 || kinds&kind == 0) {
+				return nil, "invalid_unclosed_parameter_value"
+			}
 			// When the schema rules out strings, the value must be JSON of
 			// an allowed kind; otherwise the whole batch stays text.
 			if kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
-				return nil
+				return nil, "invalid_parameter_value"
 			}
 			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {
 				args[key] = json.RawMessage(value)
@@ -837,7 +862,10 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) []openAI
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
-	return calls
+	if len(calls) == 0 {
+		return nil, "empty_block"
+	}
+	return calls, ""
 }
 
 // Trim a single formatting line break at each edge, leaving other whitespace intact.
