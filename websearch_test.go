@@ -32,6 +32,10 @@ func TestRequestsWebSearch(t *testing.T) {
 		{"disabled in envelope", `{"request":{"tools":[{"type":"web_search_preview"}],"tool_choice":"none"}}`, false},
 		{"disabled outside envelope", `{"tool_choice":"none","request":{"tools":[{"type":"web_search"}]}}`, false},
 		{"disabled search needs no limits", `{"tool_choice":"none","tools":[{"type":"web_search_20250305","max_uses":1}]}`, false},
+		{"Anthropic opt-out", `{"tool_choice":{"type":"none"},"tools":[{"type":"web_search_20250305","max_uses":1}]}`, false},
+		{"Anthropic opt-out in envelope", `{"request":{"tool_choice":{"type":"none"},"tools":[{"type":"web_search_20250305"}]}}`, false},
+		{"Anthropic automatic search", `{"tool_choice":{"type":"auto"},"tools":[{"type":"web_search_20250305"}]}`, true},
+		{"empty domain filters", `{"tools":[{"type":"web_search","filters":{}}]}`, true},
 		{"automatic search", `{"tool_choice":"auto","tools":[{"type":"web_search"}]}`, true},
 		{"required search", `{"tool_choice":"required","tools":[{"type":"web_search"}]}`, true},
 		{"Gemini search unchanged", `{"tool_choice":"none","tools":[{"googleSearch":{}}]}`, true},
@@ -57,9 +61,12 @@ func TestRequestsWebSearch(t *testing.T) {
 
 func TestExecutorRejectsUnsupportedSearchLimits(t *testing.T) {
 	for field, original := range map[string]string{
-		"allowed_domains": `{"tools":[{"type":"web_search_20250305","allowed_domains":["example.org"]}]}`,
-		"blocked_domains": `{"request":{"tools":[{"type":"web_search_20250305","blocked_domains":["example.org"]}]}}`,
-		"max_uses":        `{"tools":[{"type":"web_search"},{"type":"web_search_20250305","max_uses":5}]}`,
+		"allowed_domains":         `{"tools":[{"type":"web_search_20250305","allowed_domains":["example.org"]}]}`,
+		"blocked_domains":         `{"request":{"tools":[{"type":"web_search_20250305","blocked_domains":["example.org"]}]}}`,
+		"max_uses":                `{"tools":[{"type":"web_search"},{"type":"web_search_20250305","max_uses":5}]}`,
+		"filters":                 `{"tools":[{"type":"web_search","filters":["example.org"]}]}`,
+		"filters.allowed_domains": `{"tools":[{"type":"web_search","filters":{"allowed_domains":["example.org"]}}]}`,
+		"filters.blocked_domains": `{"request":{"tools":[{"type":"web_search","filters":{"blocked_domains":["example.org"]}}]}}`,
 	} {
 		body, err := json.Marshal(rpcExecutorRequest{
 			OriginalRequest: []byte(original),

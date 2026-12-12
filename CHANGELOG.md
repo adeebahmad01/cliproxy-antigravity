@@ -6,7 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Added
 
-- OpenAI and Anthropic web search tools enable agy's `search_web` unless `tool_choice` is `"none"`. Unsupported domain and usage limits return HTTP 400.
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400.
 
 ### Fixed
 

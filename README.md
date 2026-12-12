@@ -225,7 +225,7 @@ The model emits an internal `<function_calls>` block; the client API still uses 
 
 ### Web search
 
-Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` enable it unless `tool_choice` is `"none"`. These clients get URLs in the answer, not structured citations. If search is enabled, the plugin rejects `allowed_domains`, `blocked_domains`, and `max_uses` with HTTP 400 because agy cannot enforce them.
+Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` respect `tool_choice` (`"none"` or `{"type":"none"}`) and cite URLs in text. Active search tools with `max_uses`, `allowed_domains`, or `blocked_domains` (including under `filters`) return HTTP 400: agy cannot enforce them.
 
 Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
 
