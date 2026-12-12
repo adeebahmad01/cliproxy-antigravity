@@ -53,10 +53,10 @@ type searchTurn struct {
 	done         bool
 }
 
-// startSearchTurn returns nil when the client did not ask for Google Search. The hook is
+// startSearchTurn returns nil when the client did not ask for web search. The hook is
 // installed only when the reply can carry groundingMetadata.
 func startSearchTurn(req rpcExecutorRequest, cfg pluginConfig) *searchTurn {
-	if !requestsGoogleSearch(req.OriginalRequest) {
+	if !req.webSearch {
 		return nil
 	}
 	spool, err := ensureSearchSpoolDir()

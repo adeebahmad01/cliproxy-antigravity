@@ -226,10 +226,21 @@ func agyStateDir(home string) string {
 	return filepath.Join(home, ".gemini", "antigravity-cli")
 }
 
+// accountTokenPath prefers agy's unified token over a potentially stale legacy token.
+func accountTokenPath(home string) string {
+	dir := agyStateDir(home)
+	for _, name := range []string{"antigravity-oauth-token-unified", "antigravity-oauth-token"} {
+		path := filepath.Join(dir, name)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			return path
+		}
+	}
+	return ""
+}
+
 // accountSignedIn reports whether agy has stored a login under home.
 func accountSignedIn(home string) bool {
-	info, err := os.Stat(filepath.Join(agyStateDir(home), "antigravity-oauth-token"))
-	return err == nil && !info.IsDir() && info.Size() > 0
+	return accountTokenPath(home) != ""
 }
 
 var authDirState struct {
@@ -301,7 +312,7 @@ func detectAntigravityEmail() string {
 
 // emailFromHome reads the signed-in account's email from the agy state under home.
 func emailFromHome(home string) string {
-	tokenPath := filepath.Join(agyStateDir(home), "antigravity-oauth-token")
+	tokenPath := accountTokenPath(home)
 	if data, errRead := os.ReadFile(tokenPath); errRead == nil && len(data) > 0 {
 		var tokenData struct {
 			IDTokenEmail string `json:"id_token_email"`

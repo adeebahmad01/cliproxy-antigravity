@@ -1052,7 +1052,7 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
 		HasVideo:        requestHasVideo(chatReq),
-		WebSearch:       requestsGoogleSearch(req.OriginalRequest),
+		WebSearch:       req.webSearch,
 	}, requestedModel
 }
 

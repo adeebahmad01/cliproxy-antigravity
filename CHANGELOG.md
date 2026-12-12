@@ -6,6 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Added
 
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400.
 - Print mode now forwards `input_audio`, `video_url`/`input_video` and `file`/`input_file` blocks: agy attaches them natively, and staged files stay held until agy exits. Only media from the current turn is staged, so old attachments are not downloaded again on later turns. An attachment that fails to stage becomes `[Attachment unavailable]` and does not fail the request. Image refs in print mode must be `data:image/` or `https://`. In `mode: acp`, video goes to print mode, while audio and documents stay on ACP as resource links. A full ACP replay re-attaches earlier inline (base64 or data URL) attachments. Earlier remote attachments are replaced by a "not reloaded" marker (#58, by @ivanarifin).
 
 ### Fixed
