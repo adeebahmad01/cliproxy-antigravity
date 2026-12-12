@@ -4,13 +4,17 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
 ### Added
 
-- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400.
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400 (#83, by @maxdewald).
 - Print mode now forwards `input_audio`, `video_url`/`input_video` and `file`/`input_file` blocks: agy attaches them natively, and staged files stay held until agy exits. Only media from the current turn is staged, so old attachments are not downloaded again on later turns. An attachment that fails to stage becomes `[Attachment unavailable]` and does not fail the request. Image refs in print mode must be `data:image/` or `https://`. In `mode: acp`, video goes to print mode, while audio and documents stay on ACP as resource links. A full ACP replay re-attaches earlier inline (base64 or data URL) attachments. Earlier remote attachments are replaced by a "not reloaded" marker (#58, by @ivanarifin).
 
 ### Fixed
 
+- Accounts signed in with `agy` 1.5.30 or later are recognized: the plugin reads the unified OAuth state file when present and falls back to the legacy one, labeling the account with its email (#85, by @ivanarifin).
+- A client tool call whose complete JSON object or array argument is missing its parameter end tag is recovered when the value matches the declared schema shape. Free text, truncated or mismatched JSON still fail closed with `invalid_tool_call` (#84, by @XuanShine).
 - With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
 
 ## [0.12.0] - 2026-12-09
