@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 )
 
@@ -9,11 +10,6 @@ import (
 // grounding, in both REST (camelCase) and SDK (snake_case) spellings.
 var geminiSearchToolKeys = []string{"googleSearch", "google_search", "googleSearchRetrieval", "google_search_retrieval"}
 
-// decodeExecutorChatRequest decodes the chat-completions payload and records whether the
-// client asked for web search. CLIProxyAPI drops built-in search tools when it translates
-// a request to chat-completions, so the flag is read from the untranslated request.
-// With stripMeta (strip_client_metadata), transport header lines are dropped from system
-// and developer messages here, so print, acp and count_tokens all see the same messages.
 func decodeExecutorChatRequest(req rpcExecutorRequest, stripMeta bool) (chatCompletionRequest, error) {
 	chatReq, err := decodeChatRequest(req.Payload)
 	if err != nil {
@@ -22,45 +18,44 @@ func decodeExecutorChatRequest(req rpcExecutorRequest, stripMeta bool) (chatComp
 	if stripMeta {
 		stripClientMetadata(chatReq.Messages)
 	}
-	chatReq.WebSearch = requestsWebSearch(req.OriginalRequest)
+	chatReq.WebSearch = req.webSearch
 	return chatReq, nil
 }
 
-// requestsWebSearch reports whether a request body declares a built-in web search tool:
-// Gemini Google Search, directly or inside the {"request": {...}} envelope that Gemini CLI
-// clients send, or an OpenAI Responses or Anthropic Messages web_search tool.
-func requestsWebSearch(raw []byte) bool {
+// CLIProxyAPI drops built-in tools during translation, so check the original request.
+func requestsWebSearch(raw []byte) (bool, error) {
+	type searchFields struct {
+		Tools      []map[string]json.RawMessage `json:"tools"`
+		ToolChoice any                          `json:"tool_choice"`
+	}
 	var body struct {
-		Tools   json.RawMessage `json:"tools"`
-		Request *struct {
-			Tools json.RawMessage `json:"tools"`
-		} `json:"request"`
+		searchFields
+		Request searchFields `json:"request"`
 	}
 	if json.Unmarshal(raw, &body) != nil {
-		return false
+		return false, nil
 	}
-	if declaresWebSearch(body.Tools) {
-		return true
-	}
-	return body.Request != nil && declaresWebSearch(body.Request.Tools)
-}
-
-func declaresWebSearch(rawTools json.RawMessage) bool {
-	var tools []map[string]json.RawMessage
-	if json.Unmarshal(rawTools, &tools) != nil {
-		return false
-	}
-	for _, tool := range tools {
+	disabled := body.ToolChoice == "none" || body.Request.ToolChoice == "none"
+	enabled := false
+	for _, tool := range append(body.Tools, body.Request.Tools...) {
 		for _, key := range geminiSearchToolKeys {
 			if value, ok := tool[key]; ok && string(value) != "null" {
-				return true
+				enabled = true
 			}
 		}
-		// OpenAI Responses web_search(_preview) and Anthropic web_search_20250305.
 		var kind string
-		if json.Unmarshal(tool["type"], &kind) == nil && (kind == "web_search" || strings.HasPrefix(kind, "web_search_")) {
-			return true
+		if disabled || json.Unmarshal(tool["type"], &kind) != nil {
+			continue
 		}
+		if kind != "web_search" && !strings.HasPrefix(kind, "web_search_") {
+			continue
+		}
+		for _, field := range []string{"allowed_domains", "blocked_domains", "max_uses"} {
+			if value, ok := tool[field]; ok && string(value) != "null" {
+				return false, pError(errorCodeRequestScoped, "agy web search cannot enforce "+field, http.StatusBadRequest)
+			}
+		}
+		enabled = true
 	}
-	return false
+	return enabled, nil
 }

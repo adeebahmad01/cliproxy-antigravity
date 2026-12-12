@@ -1050,7 +1050,7 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
-		WebSearch:       requestsWebSearch(req.OriginalRequest),
+		WebSearch:       req.webSearch,
 	}, requestedModel
 }
 

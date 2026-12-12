@@ -27,7 +27,14 @@ func TestRequestsWebSearch(t *testing.T) {
 		{"openai function named googleSearch", `{"messages":[],"tools":[{"type":"function","function":{"name":"googleSearch"}}]}`, false},
 		{"openai responses web_search", `{"input":[],"tools":[{"type":"function","name":"f"},{"type":"web_search"}]}`, true},
 		{"openai responses web_search_preview", `{"input":[],"tools":[{"type":"web_search_preview","search_context_size":"low"}]}`, true},
-		{"anthropic web_search", `{"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":5}]}`, true},
+		{"anthropic web_search", `{"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, true},
+		{"search disabled", `{"tools":[{"type":"web_search"}],"tool_choice":"none"}`, false},
+		{"disabled in envelope", `{"request":{"tools":[{"type":"web_search_preview"}],"tool_choice":"none"}}`, false},
+		{"disabled outside envelope", `{"tool_choice":"none","request":{"tools":[{"type":"web_search"}]}}`, false},
+		{"disabled search needs no limits", `{"tool_choice":"none","tools":[{"type":"web_search_20250305","max_uses":1}]}`, false},
+		{"automatic search", `{"tool_choice":"auto","tools":[{"type":"web_search"}]}`, true},
+		{"required search", `{"tool_choice":"required","tools":[{"type":"web_search"}]}`, true},
+		{"Gemini search unchanged", `{"tool_choice":"none","tools":[{"googleSearch":{}}]}`, true},
 		{"openai function named web_search", `{"input":[],"tools":[{"type":"function","name":"web_search"}]}`, false},
 		{"other built-in type", `{"input":[],"tools":[{"type":"web_searcher"}]}`, false},
 		{"type not a string", `{"input":[],"tools":[{"type":["web_search"]}]}`, false},
@@ -41,19 +48,48 @@ func TestRequestsWebSearch(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := requestsWebSearch([]byte(tc.raw)); got != tc.want {
-				t.Fatalf("requestsWebSearch(%s) = %v, want %v", tc.raw, got, tc.want)
+			if got, err := requestsWebSearch([]byte(tc.raw)); err != nil || got != tc.want {
+				t.Fatalf("requestsWebSearch(%s) = %v, %v, want %v, nil", tc.raw, got, err, tc.want)
 			}
 		})
 	}
 }
 
+func TestExecutorRejectsUnsupportedSearchLimits(t *testing.T) {
+	for field, original := range map[string]string{
+		"allowed_domains": `{"tools":[{"type":"web_search_20250305","allowed_domains":["example.org"]}]}`,
+		"blocked_domains": `{"request":{"tools":[{"type":"web_search_20250305","blocked_domains":["example.org"]}]}}`,
+		"max_uses":        `{"tools":[{"type":"web_search"},{"type":"web_search_20250305","max_uses":5}]}`,
+	} {
+		body, err := json.Marshal(rpcExecutorRequest{
+			OriginalRequest: []byte(original),
+			StreamID:        "test",
+			Payload:         []byte(`{"model":"agy/m","messages":[{"role":"user","content":"news?"}]}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range []string{methodExecutorExecute, methodExecutorExecuteStream, methodExecutorCountTokens} {
+			_, err := handleMethod(method, body)
+			pe := asPluginError(err)
+			if pe.HTTPStatus != 400 || pe.Code != errorCodeRequestScoped || !strings.Contains(pe.Message, field) {
+				t.Errorf("%s with %s: expected request-scoped 400 naming the limit, got %+v", method, field, pe)
+			}
+		}
+	}
+}
+
 func TestDecodeExecutorChatRequestReadsSearchFromOriginalRequest(t *testing.T) {
 	payload := []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"news today?"}]}`)
-	searched, err := decodeExecutorChatRequest(rpcExecutorRequest{
-		Payload:         payload,
-		OriginalRequest: []byte(`{"contents":[{"role":"user","parts":[{"text":"news today?"}]}],"tools":[{"googleSearch":{}}]}`),
-	}, false)
+	body, err := json.Marshal(rpcExecutorRequest{Payload: payload, OriginalRequest: googleSearchTools})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := decodeExecutorRequest(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searched, err := decodeExecutorChatRequest(req, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +204,7 @@ func TestConvScopeSeparatesWebSearch(t *testing.T) {
 	cfg := pluginConfig{AccountHome: "/home/a", Workdir: "/w"}
 	payload := []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}`)
 	plain, _ := parseExecutionOptions(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload}, cfg)
-	searching, _ := parseExecutionOptions(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, OriginalRequest: []byte(`{"tools":[{"googleSearch":{}}]}`)}, cfg)
+	searching, _ := parseExecutionOptions(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, webSearch: true}, cfg)
 	if plain.WebSearch || !searching.WebSearch {
 		t.Fatalf("WebSearch must follow the original request's tools, got plain=%v search=%v", plain.WebSearch, searching.WebSearch)
 	}
@@ -193,7 +229,7 @@ func TestACPWebSearchTurnDoesNotReuseSessionWithoutSearch(t *testing.T) {
 	putConv(convKey(convScope(cfg, opts), nil, prior), &acpConv{client: client, sessionID: "no-search"})
 
 	payload := []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"search the news"}]}`)
-	searchReq := rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, OriginalRequest: []byte(`{"tools":[{"google_search":{}}]}`)}
+	searchReq := rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: payload, webSearch: true}
 	searchOpts := opts
 	searchOpts.WebSearch = true
 	plan, err := planACP(searchReq, searchOpts, cfg)

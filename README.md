@@ -225,7 +225,7 @@ The model emits an internal `<function_calls>` block; the client API still uses 
 
 ### Web search
 
-A request that declares a built-in search tool lets the model use agy's built-in `search_web` tool for that request: Gemini Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`), an OpenAI Responses `web_search` or `web_search_preview` tool, or an Anthropic `web_search_20250305` tool. CLIProxyAPI drops built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed. OpenAI and Anthropic clients get no structured citations; the answer cites its URLs in the text.
+Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` enable it unless `tool_choice` is `"none"`. These clients get URLs in the answer, not structured citations. If search is enabled, the plugin rejects `allowed_domains`, `blocked_domains`, and `max_uses` with HTTP 400 because agy cannot enforce them.
 
 Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
 

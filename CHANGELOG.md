@@ -6,7 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Added
 
-- OpenAI Responses `web_search` / `web_search_preview` and Anthropic `web_search_20250305` tools enable agy's `search_web`, like Gemini Google Search. The answer cites its URLs in the text.
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless `tool_choice` is `"none"`. Unsupported domain and usage limits return HTTP 400.
 
 ### Fixed
 
