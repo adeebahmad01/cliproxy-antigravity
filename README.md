@@ -43,7 +43,7 @@ Google Antigravity
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
-- Gemini Google Search requests (`googleSearch`) served by agy's own `search_web` tool, with `groundingMetadata`
+- Web search requests (Gemini `googleSearch`, OpenAI and Anthropic `web_search`) served by agy's own `search_web` tool, with `groundingMetadata` for Gemini clients
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
 - Antigravity usage-limit tracking (weekly and 5-hour quota per model group) via `agy usage --json`
 - Dynamic model discovery through `agy models`
@@ -223,9 +223,9 @@ The client application can execute the function and pass the result back with `r
 
 The model emits an internal `<function_calls>` block; the client API still uses JSON. Parameter names must be listed in the tool's `parameters.properties` and may appear only once per call. Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar, such as `oops` for an `integer`), cause a recognizable, leading tool attempt to return `invalid_tool_call` instead of emitting raw markup or running any of the calls. Ordinary prose and quoted examples outside a leading tool attempt remain text. This applies to any client using the bridge, in print and ACP modes. The plugin doesn't tell scalar types apart (`true` passes for an `integer`) or validate nested values; the client still validates arguments against its schema. Parameter tags are reserved: there is no way to escape a literal `</parameter>` inside a value, and text that looks like a second declared parameter can be interpreted as one. One leading and one trailing line break (LF or CRLF) are removed from each value; other whitespace is preserved in string values.
 
-### Google Search
+### Web search
 
-A Gemini request that declares Google Search (`googleSearch`, `google_search`, or the legacy `googleSearchRetrieval`) lets the model use agy's built-in `search_web` tool for that request. CLIProxyAPI drops Gemini built-in tools when it translates the request to chat-completions, so the plugin reads them from the original request. No configuration is needed.
+Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` respect `tool_choice` (`"none"` or `{"type":"none"}`) and cite URLs in text. Active search tools with `max_uses`, `allowed_domains`, or `blocked_domains` (including under `filters`) return HTTP 400: agy cannot enforce them.
 
 Every other request keeps the default policy, which tells the model it has no network tools. Search requests still forbid filesystem, shell, editor, browser, and URL-fetching tools, and `search_web` needs no permission grant, so `dangerously_skip_permissions` stays off. In `mode: acp`, a turn with search never continues a session opened without it, and the other way round.
 

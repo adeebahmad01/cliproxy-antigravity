@@ -212,6 +212,17 @@ type rpcExecutorRequest struct {
 	Metadata        map[string]any
 	StreamID        string `json:"stream_id,omitempty"`
 	HostCallbackID  string `json:"host_callback_id,omitempty"`
+	webSearch       bool
+}
+
+func decodeExecutorRequest(raw []byte) (rpcExecutorRequest, error) {
+	var req rpcExecutorRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, pError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	var err error
+	req.webSearch, err = requestsWebSearch(req.OriginalRequest)
+	return req, err
 }
 
 // modelRouteRequest is the subset of pluginapi.ModelRouteRequest the router needs.
@@ -341,9 +352,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(identifierResponse{Identifier: providerID})
 
 	case methodExecutorExecute:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode executor request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		resp, err := executeNonStream(req)
 		if err != nil {
@@ -352,9 +363,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(resp)
 
 	case methodExecutorExecuteStream:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode streaming executor request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", 500)
@@ -411,9 +422,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return okEnvelope(executorStreamResponse{Headers: headers})
 
 	case methodExecutorCountTokens:
-		var req rpcExecutorRequest
-		if err := json.Unmarshal(request, &req); err != nil {
-			return nil, pError("invalid_request", "could not decode count-tokens request: "+err.Error(), 400)
+		req, err := decodeExecutorRequest(request)
+		if err != nil {
+			return nil, err
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.

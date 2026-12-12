@@ -101,7 +101,7 @@ const goSearchResult = "The search for \"latest go\" returned the following summ
 var googleSearchTools = []byte(`{"tools":[{"googleSearch":{}}]}`)
 
 func geminiSearchRequest() rpcExecutorRequest {
-	return rpcExecutorRequest{Format: "gemini", Model: "agy/m", OriginalRequest: googleSearchTools}
+	return rpcExecutorRequest{Format: "gemini", Model: "agy/m", webSearch: true}
 }
 
 func TestSearchTurnInstallsHookInAccountHomeOnly(t *testing.T) {
@@ -381,7 +381,7 @@ func TestFailedSearchTurnLeavesNothingForTheNextTurn(t *testing.T) {
 func TestNonGeminiSearchTurnClearsItsRecords(t *testing.T) {
 	useTempStagingDir(t)
 	home := t.TempDir()
-	turn := startSearchTurn(rpcExecutorRequest{Format: "openai", OriginalRequest: googleSearchTools}, pluginConfig{AccountHome: home})
+	turn := startSearchTurn(rpcExecutorRequest{Format: "openai", webSearch: true}, pluginConfig{AccountHome: home})
 	if turn == nil || turn.grounding {
 		t.Fatal("a search turn with chat-completions output runs without grounding")
 	}

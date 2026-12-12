@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400.
+
 ### Fixed
 
 - With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
