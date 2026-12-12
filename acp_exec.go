@@ -26,8 +26,9 @@ const (
 
 // useACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversations.go handles native resumes and handoffs.
+// Video also uses print mode. ACP can receive audio and documents as resource links.
 func useACP(cfg pluginConfig, opts agyOptions) bool {
-	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == ""
+	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == "" && !opts.HasVideo
 }
 
 // remoteFetchClientOverride lets tests inject an HTTP client without bypassing SSRF tests.
@@ -190,7 +191,7 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 
 func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments)
+	prompt, err := buildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -221,6 +222,7 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 // message alone is over the limit, and the caller stages the full prompt instead.
 func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig, limit int) (string, int, error) {
 	msgs := chatReq.Messages
+	turnStart := currentTurnStart(msgs)
 	head := 0
 	for head < len(msgs) && canonRole(msgs[head].Role) == "system" {
 		head++
@@ -243,8 +245,14 @@ func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg plugin
 		}
 		trimmed := chatReq
 		trimmed.Messages = append(append(append([]chatMessage(nil), msgs[:head]...), chatMessage{Role: "user", Content: note}), msgs[head+drop:]...)
+		// Keep the original media boundary even if trimming removes the assistant
+		// message that separated historical attachments from the current turn.
+		trimmedTurnStart := turnStart
+		if turnStart > head {
+			trimmedTurnStart = head + 1 + max(0, turnStart-head-drop)
+		}
 		var none []acpPromptBlock
-		text, err := buildChatPromptWithAttachments(trimmed, opts.ConversationID, cfg.Workdir, false, &none)
+		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart)
 		return text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.

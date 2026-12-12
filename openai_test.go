@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,7 +22,9 @@ func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (str
 	if err != nil {
 		return "", err
 	}
-	return buildChatPrompt(req, nativeID, workdir)
+	prompt, refs, err := buildChatPromptTracked(req, nativeID, workdir)
+	releaseMediaRefs(refs)
+	return prompt, err
 }
 
 func TestBuildPromptPreservesConversationRoles(t *testing.T) {
@@ -571,10 +574,11 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged, err := buildChatPromptFor(req, "", "", true)
+	prompt, err := buildChatPrompt(req, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	staged := withStagedPreamble(prompt)
 	if !strings.Contains(staged, bridgeReadPolicyStaged) {
 		t.Fatal("staged prompt does not use the staged read policy")
 	}
@@ -1415,6 +1419,240 @@ func TestParseToolCallsNestedStringSchemas(t *testing.T) {
 	}
 }
 
+func TestWithStagedPreambleKeepsMediaReadPolicy(t *testing.T) {
+	media := bridgePreamble(false, true, false) + "hello"
+	staged := withStagedPreamble(media)
+	if !strings.HasPrefix(staged, bridgePreamble(true, true, false)) {
+		t.Fatal("media prompt did not upgrade to the staged+media read policy")
+	}
+	if !strings.HasSuffix(staged, "hello") {
+		t.Fatal("media prompt body changed while upgrading its read policy")
+	}
+
+	resumed := bridgeReadPolicyMedia + "hi"
+	if got := withStagedPreamble(resumed); !strings.HasPrefix(got, bridgeReadPolicyStagedMedia) || !strings.HasSuffix(got, "hi") {
+		t.Fatal("resumed media prompt did not upgrade its read policy")
+	}
+
+	plain := bridgePreamble(false, false, false) + "hi"
+	if got := withStagedPreamble(plain); !strings.HasPrefix(got, bridgePreamble(true, false, false)) {
+		t.Fatal("plain prompt did not upgrade to the staged read policy")
+	}
+}
+
+func TestOversizedPrintPromptFetchesMediaOnceAndAllowsItsPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempStagingDir(t)
+	workdir := t.TempDir()
+	binary := filepath.Join(workdir, "agy")
+	// Check the files from the child process, before executor cleanup runs.
+	const stub = `#!/bin/sh
+set -eu
+handoff=$(cat)
+request=$(printf '%s\n' "$handoff" | sed -n 's/^- read_file Path=\(.*\) StartLine=.*/\1/p' | sed -n '1p')
+media=$(printf '%s\n' "$handoff" | sed -n 's/^- "\(.*\.txt\)"$/\1/p')
+image=$(printf '%s\n' "$handoff" | sed -n 's/^- "\(.*\.png\)"$/\1/p')
+if [ -z "$request" ] || [ -z "$media" ] || [ -z "$image" ]; then exit 10; fi
+printf '%s\n' "$handoff" | grep -F 'After reading the request, read only the attachments listed below' >/dev/null
+if printf '%s\n' "$handoff" | grep -F 'Do not read any other file.' >/dev/null; then exit 11; fi
+grep -F 'only the files listed under Staged attachments' "$request" >/dev/null
+grep -F -- "- \"$media\"" "$request" >/dev/null
+grep -F -- "- \"$image\"" "$request" >/dev/null
+grep -F -- "@$media" "$request" >/dev/null
+[ "$(cat "$media")" = 'attachment contents' ]
+[ "$(cat "$image")" = 'inline image bytes' ]
+printf '%s\n' "$request" > seen-request
+printf '%s\n' '{"status":"SUCCESS","response":"read both attachments"}'
+`
+	if err := os.WriteFile(binary, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setConfig(pluginConfig{BinaryPath: binary, Mode: modePrint, Workdir: workdir, MaxPromptBytes: 20000})
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+
+	fetches := 0
+	prev := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetches++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("attachment contents\n")),
+		}, nil
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = prev })
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"` +
+		strings.Repeat("x", 30000) + `"},{"type":"input_file","file":{"filename":"attachment.txt","file_url":"https://example.test/attachment.txt"}},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString([]byte("inline image bytes")) + `"}}]}]}`)
+	res, err := executeNonStream(rpcExecutorRequest{Payload: payload})
+	if err != nil {
+		t.Fatalf("print execution failed: %v", err)
+	}
+	if fetches != 1 || res.Headers.Get(promptStagedHeader) == "" || !strings.Contains(string(res.Payload), "read both attachments") {
+		t.Fatalf("fetches=%d headers=%v reply=%s", fetches, res.Headers, res.Payload)
+	}
+	request, err := os.ReadFile(filepath.Join(workdir, "seen-request"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(strings.TrimSpace(string(request))); !os.IsNotExist(err) {
+		t.Fatalf("staged request was not removed: %v", err)
+	}
+}
+
+// Media attachments are staged under the workdir and then read by agy itself, so
+// the prompt must permit reading exactly the attachment paths it names instead
+// of carrying the no-read bridge policy.
+func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe this"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	prompt, err := testChatPrompt(t, payload, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("media prompt does not mention the staged attachment")
+	}
+}
+
+// Media turns inside a resumed conversation must keep attachment-scoped read
+// permission: agy already holds the previous turn's no-read instruction.
+func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	media := `{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}`
+
+	single := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err := testChatPrompt(t, single, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed single-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed single-message media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("resumed single-message media prompt does not mention the staged attachment")
+	}
+
+	multi := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err = testChatPrompt(t, multi, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed multi-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed multi-message media prompt still carries the no-read policy")
+	}
+
+	text := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hello"}]}`)
+	prompt, err = testChatPrompt(t, text, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed text prompt should not carry a bridge read policy")
+	}
+}
+
+// Print-mode media refs must stay held until agy exits, while auxiliary prompt
+// builds (token counting) must not pin the staged files.
+func TestPrintMediaCompatibility(t *testing.T) {
+	const payload = `{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"keep history"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4?signature=private"}}]},{"role":"assistant","content":"previous answer"},{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"file-abc"},{"type":"input_video","input_video":{"url":"https://example.test/current.mp4"}},{"type":"video_url","video_url":{"url":"https://example.test/broken.mp4?signature=private"}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]}]}`
+	var fetched []string
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetched = append(fetched, r.URL.Path)
+		if r.URL.Path != "/current.mp4" {
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("expired"))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"video/mp4"}}, Body: io.NopCloser(strings.NewReader("test video"))}, nil
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	req, err := decodeChatRequest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	if _, err := buildChatPrompt(req, "", workdir); err != nil || len(fetched) != 0 {
+		t.Fatalf("preview: err=%v fetched=%v", err, fetched)
+	}
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 2 || !strings.Contains(prompt, "[Earlier video attachment not reloaded]") || !strings.Contains(prompt, "keep history") || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "[Attached video]") || strings.Count(prompt, "[Attachment unavailable]") != 1 || strings.Contains(prompt, "signature=") {
+		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+	if len(fetched) != 2 || fetched[0] != "/current.mp4" || fetched[1] != "/broken.mp4" {
+		t.Fatalf("unexpected downloads: %v", fetched)
+	}
+	for _, path := range fetched {
+		if path == "/old.mp4" {
+			t.Fatal("historical media was downloaded again")
+		}
+	}
+	if ext := mediaExtension("application/octet-stream", "test.a\nb"); ext != ".bin" {
+		t.Fatalf("unsafe extension: %q", ext)
+	}
+}
+
+func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	req, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("tracked prompt does not mention the staged attachment")
+	}
+	if len(refs) != 1 {
+		t.Fatalf("staged refs = %d, want 1", len(refs))
+	}
+
+	mediaCacheMu.Lock()
+	held := activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 1 {
+		t.Fatalf("held refs = %d, want 1", held)
+	}
+
+	releaseMediaRefs(refs)
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("held refs after release = %d, want 0", held)
+	}
+
+	if _, err := buildChatPrompt(req, "", workdir); err != nil {
+		t.Fatal(err)
+	}
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("auxiliary build left %d refs held, want 0", held)
+	}
+}
+
 // Streaming clients require choices[].delta.tool_calls[].index on every call,
 // including the first one at index 0 (issue #77).
 func TestToolCallsMarshalIndex(t *testing.T) {
@@ -1443,6 +1681,60 @@ func TestToolCallsMarshalIndex(t *testing.T) {
 	}
 }
 
+func TestPrintMediaRefusesLocalImages(t *testing.T) {
+	for _, ref := range []string{t.TempDir(), "file://" + t.TempDir(), "relative.png"} {
+		payload := fmt.Sprintf(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]}]}`, ref)
+		prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+		if err != nil || strings.Contains(prompt, ref) || !strings.Contains(prompt, "[Attachment unavailable]") || !strings.Contains(prompt, "[Attached audio]") {
+			t.Fatalf("local image reference was not safely skipped: err=%v prompt=%q", err, prompt)
+		}
+	}
+}
+
+func TestMediaKeepsHistoricalInlineImagesWithoutFetchingURLs(t *testing.T) {
+	const payload = `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"image_url","image_url":{"url":"https://example.test/expired.png?sig=private"}}]},{"role":"assistant","content":"a dot"},{"role":"user","content":"what color?"}]}`
+	prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+	if err != nil || !strings.Contains(prompt, "[Attached image:") || !strings.Contains(prompt, "[Earlier image not reloaded]") || strings.Contains(prompt, "sig=private") {
+		t.Fatalf("image history was not preserved: err=%v prompt=%q", err, prompt)
+	}
+	req, err := decodeChatRequest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("historical image should not be fetched: %s", r.URL.Path)
+		return nil, errors.New("expired image URL")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	var attachments []acpPromptBlock
+	prompt, err = buildChatPromptWithAttachments(req, "", t.TempDir(), false, &attachments, nil)
+	if err != nil || len(attachments) != 1 || attachments[0]["type"] != "image" || !strings.Contains(prompt, "[Earlier image not reloaded]") {
+		t.Fatalf("ACP did not preserve image history: err=%v attachments=%v prompt=%q", err, attachments, prompt)
+	}
+}
+
+func TestPrintMediaSurvivesToolCallContinuation(t *testing.T) {
+	const payload = `{"messages":[{"role":"user","content":"earlier"},{"role":"assistant","tool_calls":[ ],"content":"answered"},{"role":"user","content":[{"type":"text","text":"SECOND REQUEST"},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}]}`
+	t.Run("stateless", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+		for _, want := range []string{"SECOND REQUEST", "[Attached audio]", "tool_call_id=call_1", bridgeReadPolicyMedia} {
+			if err != nil || !strings.Contains(prompt, want) {
+				t.Fatalf("stateless prompt missing %q: err=%v prompt=%q", want, err, prompt)
+			}
+		}
+	})
+	t.Run("native resume", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "resumed", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "--- message 1 role=tool tool_call_id=call_1 ---\nresult\n"
+		if prompt != want {
+			t.Fatalf("native resume should send only the new tool result; got %q, want %q", prompt, want)
+		}
+	})
+}
 func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit"><parameter name="change">`

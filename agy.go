@@ -64,6 +64,7 @@ type agyOptions struct {
 	ConversationID  string
 	ReasoningEffort string
 	HasTools        bool
+	HasVideo        bool
 	WebSearch       bool
 }
 
@@ -1050,8 +1051,26 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
+		HasVideo:        requestHasVideo(chatReq),
 		WebSearch:       req.webSearch,
 	}, requestedModel
+}
+
+// requestHasVideo reports whether the current turn needs print mode for video.
+func requestHasVideo(req chatCompletionRequest) bool {
+	for _, msg := range req.Messages[currentTurnStart(req.Messages):] {
+		var blocks []map[string]any
+		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			switch block["type"] {
+			case "video_url", "input_video":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func normalizeEffort(s string) string {
@@ -1623,30 +1642,51 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, err := buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	var prompt string
+	var mediaRefs []string
+	if applyPromptLimit {
+		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
+	} else {
+		prompt, err = buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	}
 	if err != nil {
+		releaseMediaRefs(mediaRefs)
 		return agyExecution{}, err
 	}
 	run := agyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	cleanup := make([]func(), 0, 2)
+	if len(mediaRefs) > 0 {
+		cleanup = append(cleanup, func() { releaseMediaRefs(mediaRefs) })
+	}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == promptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			for _, fn := range cleanup {
+				fn()
+			}
 			return agyExecution{}, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := buildChatPromptFor(chatReq, nativeID, cfg.Workdir, true)
-		if buildErr != nil {
-			return agyExecution{}, buildErr
-		}
+		// Reuse the rendered message body and its held attachments instead of
+		// downloading or staging them again to change the preamble.
+		staged := withStagedPreamble(prompt)
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
+			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0)
+		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, mediaRefs...)
 		run.stagedBytes = len(staged)
-		run.cleanup = func() { removeStagedPrompt(path) }
+		cleanup = append(cleanup, func() { removeStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {
 		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	}
+	if len(cleanup) > 0 {
+		run.cleanup = func() {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+		}
 	}
 	return run, nil
 }

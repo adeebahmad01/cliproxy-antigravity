@@ -34,7 +34,7 @@ Google Antigravity
 **v0.1** features:
 
 - `mode: print` (default): one-shot `agy -p` execution with signed account-bound conversation resumption (`agy.v1.*`), cross-account replay/handoff, and `max_prompt_bytes` oversized prompt staging
-- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits, plus audio/video/file attachment support (`input_audio`, `video_url`, `file`); `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker
+- `mode: acp` (opt-in): resident `agy acp` stdio server per account home with transcript-fingerprinted session reuse for prompt cache hits. `acp_max_workers` caps resident workers by evicting idle LRU ones, and an invalid-license cooldown retires that account's worker. Requests with a video attachment in the current turn are routed to `print` mode; a video from an earlier turn does not force it. Audio and file attachments use ACP resource links.
 - OpenAI Chat Completions-compatible text, vision, and multimodal requests
 - Non-streaming responses through `agy --output-format json` or `agy acp`
 - Streaming responses through `agy --output-format stream-json` or `agy acp` (`agent_message_chunk`, plus `agent_thought_chunk` reasoning summaries as `reasoning_content`; print mode has no thought text)
@@ -42,6 +42,7 @@ Google Antigravity
 - Multi-turn conversation resumption through `agy --conversation <id>`
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
+- Audio, video, and file attachments (`input_audio`, `video_url`, `file`) staged for `agy` to read natively, with no external decoder or transcription dependency
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
 - Web search requests (Gemini `googleSearch`, OpenAI and Anthropic `web_search`) served by agy's own `search_web` tool, with `groundingMetadata` for Gemini clients
 - Built-in model name aliasing (`gemini-3.8-flash-high`, `gemini-3.8-flash-low`, etc.)
@@ -196,6 +197,22 @@ Clients can pass images using OpenAI-format `image_url` blocks (including base64
 
 The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cache/images/` for `agy` to inspect.
 
+### Audio, Video, and File Attachments
+
+Requests with a `video_url` or `input_video` block in the current turn use `print` mode; a video from an earlier turn does not. In ACP mode, `input_audio`, `file`, and `input_file` blocks use resource links. In print mode, the plugin references staged attachments with `@path` mentions. Both modes stage the files under `<workdir>/.cliproxy_media/` (or `.cliproxy_media/` in the system temp directory when `workdir` is empty) and let `agy` read them without an external decoder. Print mode stages audio, video, and files only from the current turn, including when it resumes after a tool call. When ACP replays a full conversation (for example after a session miss), it also stages earlier inline (base64 or data URL) audio, video, and files as resource links; earlier remote URLs leave a placeholder and are not fetched again. Print mode accepts inline image data URLs and remote HTTPS images, not client-supplied local paths. Earlier inline images can be replayed from the request; earlier image URLs leave a placeholder and are not fetched again. In print mode, if a current attachment cannot be staged, the text and any usable attachments still reach `agy`. Token counting does not fetch or stage attachments.
+
+```json
+{
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "What does the video say?"},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA..."}}
+  ]
+}
+```
+
+`video_url` and `file.file_data` accept base64/data URLs, and `input_audio.data` accepts raw base64 or an audio data URL; `video_url.url` and `file.file_url` also accept remote HTTPS URLs. Audio, video, and file attachments are capped at 100 MB; print-mode images are capped at 20 MB. Unused staged files become eligible for removal after 24 hours, but expiry is checked only when another attachment is staged in the same directory, so files can remain until then. The plugin's prompts instruct `agy` to read only the listed attachments and, for oversized requests, the staged request file. The attachments are not fetched again when the request is staged. This is prompt guidance, not a filesystem allowlist or sandbox.
+
 ### Client-Side Tool Calling
 
 When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[]`, the plugin activates structured tool-calling mode. If the model invokes a tool, the response returns standard OpenAI `tool_calls`:
@@ -324,7 +341,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` or `error`, in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). `mode: acp` stages the full prompt, or only the new messages when it continues a reused session; it reports the staged size on non-streaming responses only, and it cancels a permission prompt for that read like any other unless `dangerously_skip_permissions` is set. |
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file that `agy` reads in full), `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying), or `trim`. With `trim`, a full `mode: acp` prompt drops the oldest messages after the system messages and the first user message until it fits, and marks the gap with a note; the newest messages stay complete and no file read round is needed. If the kept head and the newest message alone are still over the limit, or the request carries attachments, the full prompt is staged as with `stage`. Follow-ups on a reused session and `mode: print` also stage. Ignored when `max_prompt_bytes` is `0`. |
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
-| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home, reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache, and supports `input_audio`, `video_url`, and `file` attachments). Requests carrying a `conversation_id` stay on `print` mode. |
+| `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home and reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache). Requests with a `conversation_id` or a video attachment in the current turn use `print` mode. Audio and document attachments can stay on ACP as resource links. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |

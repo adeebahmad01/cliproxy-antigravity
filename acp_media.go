@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"time"
 )
+
+var errMissingMediaData = errors.New("attachment has no data")
 
 // agy acp ignores audio blocks and embedded resource blobs, but attaches a file given as a
 // resource_link, so audio, video and documents are written to the workdir and linked.
@@ -105,6 +108,34 @@ func ensurePrivateMediaDir(workdir string) (string, error) {
 }
 
 func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]bool) (acpPromptBlock, string, error) {
+	path, mimeType, err := stageACPMedia(block, workdir, requestKeep)
+	if err != nil {
+		return nil, "", err
+	}
+	link := acpPromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
+	return link, mediaLabel(mimeType), nil
+}
+
+// acpPrintMediaMention stages a media attachment and returns an @path mention
+// for agy's print mode. agy -p attaches @mentions natively (including audio
+// and video), so no local decoder or transcription engine is needed.
+func acpPrintMediaMention(block map[string]any, workdir string, mediaRefs *[]string) (string, string, error) {
+	path, mimeType, err := stageACPMedia(block, workdir, nil)
+	if err != nil {
+		return "", "", err
+	}
+	// agy reads the file after the prompt is built, so keep the cache ref until
+	// the caller releases it after execution. Releasing here would let the cache
+	// evict a large attachment before agy's read_file reaches it.
+	if mediaRefs != nil {
+		*mediaRefs = append(*mediaRefs, path)
+	} else {
+		releaseMediaRefs([]string{path})
+	}
+	return "@" + path, mediaLabel(mimeType), nil
+}
+
+func stageACPMedia(block map[string]any, workdir string, requestKeep map[string]bool) (string, string, error) {
 	kind, _ := block["type"].(string)
 	var data []byte
 	var mimeType, name string
@@ -114,54 +145,97 @@ func acpMediaBlock(block map[string]any, workdir string, requestKeep map[string]
 		audio, _ := block["input_audio"].(map[string]any)
 		encoded, _ := audio["data"].(string)
 		format, _ := audio["format"].(string)
-		if data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(encoded)); err != nil {
-			return nil, "", fmt.Errorf("invalid base64 audio: %w", err)
+		if strings.TrimSpace(encoded) == "" {
+			return "", "", errMissingMediaData
 		}
-		mimeType = sniffMediaType(data, "audio/"+format)
+		if strings.HasPrefix(strings.TrimSpace(encoded), "data:") {
+			data, mimeType, err = decodeMediaRef(encoded, "audio/"+format)
+		} else {
+			data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+			mimeType = sniffMediaType(data, "audio/"+format)
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("invalid audio attachment: %w", err)
+		}
 		if strings.EqualFold(format, "pcm16") && mimeType == "audio/pcm16" {
 			data, mimeType = wavFromPCM16(data), "audio/wav"
 		}
 	case "video_url", "input_video":
-		ref := nestedString(block, "video_url", "url")
-		if ref == "" {
-			ref, _ = block["url"].(string)
-		}
-		if ref == "" {
-			ref, _ = block["video_url"].(string)
-		}
-		if data, mimeType, err = decodeMediaRef(ref, "video/mp4"); err != nil {
-			return nil, "", err
+		if data, mimeType, err = decodeMediaRef(mediaBlockRef(block), "video/mp4"); err != nil {
+			return "", "", err
 		}
 	case "file", "input_file":
-		ref := nestedString(block, "file", "file_data")
-		if ref == "" {
-			ref, _ = block["file_data"].(string)
-		}
-		if ref == "" {
-			ref = nestedString(block, "file", "file_url")
-		}
 		name = nestedString(block, "file", "filename")
-		if data, mimeType, err = decodeMediaRef(ref, mimeFromName(name)); err != nil {
-			return nil, "", err
+		if data, mimeType, err = decodeMediaRef(mediaBlockRef(block), mimeFromName(name)); err != nil {
+			return "", "", err
 		}
 	default:
-		return nil, "", fmt.Errorf("unsupported media block %q", kind)
+		return "", "", fmt.Errorf("unsupported media block %q", kind)
 	}
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("empty %s attachment", kind)
+		return "", "", fmt.Errorf("empty %s attachment", kind)
 	}
 	if len(data) > acpMediaMaxBytes {
-		return nil, "", fmt.Errorf("attachment larger than %d bytes", acpMediaMaxBytes)
+		return "", "", fmt.Errorf("attachment larger than %d bytes", acpMediaMaxBytes)
 	}
 	path, err := stageMedia(data, mimeType, name, workdir, requestKeep)
 	if err != nil {
-		return nil, "", err
+		return "", "", err
 	}
 	if requestKeep != nil {
 		requestKeep[path] = true
 	}
-	link := acpPromptBlock{"type": "resource_link", "uri": "file://" + path, "name": filepath.Base(path), "mimeType": mimeType}
-	return link, mediaLabel(mimeType), nil
+	return path, mimeType, nil
+}
+
+// mediaBlockRef returns the data URL, base64 payload or remote URL carried by a
+// video or file block.
+func mediaBlockRef(block map[string]any) string {
+	kind, _ := block["type"].(string)
+	var candidates []func() string
+	switch kind {
+	case "video_url", "input_video":
+		candidates = []func() string{
+			func() string { return nestedString(block, "video_url", "url") },
+			func() string { return nestedString(block, "input_video", "url") },
+			func() string { return nestedString(block, "input_video", "data") },
+			func() string { s, _ := block["url"].(string); return s },
+			func() string { s, _ := block["video_url"].(string); return s },
+		}
+	case "file", "input_file":
+		candidates = []func() string{
+			func() string { return nestedString(block, "file", "file_data") },
+			func() string { s, _ := block["file_data"].(string); return s },
+			func() string { return nestedString(block, "file", "file_url") },
+		}
+	}
+	for _, c := range candidates {
+		if ref := c(); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
+// inlineMediaBlock reports whether a media block carries its bytes inline, so
+// re-staging it needs no network fetch.
+func inlineMediaBlock(block map[string]any) bool {
+	if kind, _ := block["type"].(string); kind == "input_audio" {
+		return true // input_audio is always base64 or a data URL.
+	}
+	ref := strings.ToLower(strings.TrimSpace(mediaBlockRef(block)))
+	return ref != "" && !strings.HasPrefix(ref, "http://") && !strings.HasPrefix(ref, "https://")
+}
+
+// mediaKindLabel names a media block type for history markers.
+func mediaKindLabel(kind string) string {
+	switch kind {
+	case "input_audio":
+		return "audio"
+	case "video_url", "input_video":
+		return "video"
+	}
+	return "file"
 }
 
 func nestedString(block map[string]any, outer, inner string) string {
@@ -174,7 +248,7 @@ func decodeMediaRef(ref, fallbackType string) ([]byte, string, error) {
 	ref = strings.TrimSpace(ref)
 	switch {
 	case ref == "":
-		return nil, "", fmt.Errorf("attachment has no data")
+		return nil, "", errMissingMediaData
 	case strings.HasPrefix(ref, "data:"):
 		comma := strings.IndexByte(ref, ',')
 		if comma < 0 || !strings.Contains(ref[:comma], ";base64") {
@@ -271,8 +345,10 @@ func mediaExtension(mimeType, name string) string {
 	if ext := mediaExtensions[strings.SplitN(mimeType, ";", 2)[0]]; ext != "" {
 		return ext
 	}
-	if ext := filepath.Ext(name); ext != "" && len(ext) <= 6 {
-		return strings.ToLower(ext)
+	if ext := strings.ToLower(filepath.Ext(name)); len(ext) > 1 && len(ext) <= 6 && strings.IndexFunc(ext[1:], func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) == -1 {
+		return ext
 	}
 	if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
 		return exts[0]

@@ -339,9 +339,159 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	if useACP(cfg, agyOptions{ConversationID: "agy.v1.abc"}) {
 		t.Fatal("requests with conversation_id must stay on print mode")
 	}
+	if useACP(cfg, agyOptions{HasVideo: true}) {
+		t.Fatal("video requests must stay on print mode")
+	}
 	cfg.Mode = modePrint
 	if useACP(cfg, agyOptions{}) {
 		t.Fatal("mode=print must not use ACP")
+	}
+}
+
+func TestACPMediaRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, block string
+		wantACP     bool
+		resource    bool
+	}{
+		{"text", `{"type":"text","text":"plain"}`, true, false},
+		{"image", `{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}`, true, false},
+		{"audio", `{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}`, true, true},
+		{"file", `{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"input_file", `{"type":"input_file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"video_url", `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}`, false, false},
+		{"input_video", `{"type":"input_video","input_video":{"data":"AA=="}}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+			payload := []byte(`{"messages":[{"role":"user","content":[` + tc.block + `]}]}`)
+			req := rpcExecutorRequest{Payload: payload}
+			opts, _ := parseExecutionOptions(req, cfg)
+			if useACP(cfg, opts) != tc.wantACP {
+				t.Fatalf("useACP = %v, want %v", !tc.wantACP, tc.wantACP)
+			}
+			if tc.resource {
+				chatReq, err := decodeChatRequest(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+				defer releaseMediaRefs(refs)
+				if err != nil || len(blocks) != 2 || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+					t.Fatalf("expected a staged ACP resource_link: blocks=%v refs=%v err=%v", blocks, refs, err)
+				}
+			}
+		})
+	}
+}
+
+func TestACPMediaRoutingIgnoresHistoricalVideo(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.test/expired.mp4"}},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]},{"role":"assistant","content":"reviewed"},{"role":"user","content":"follow-up"}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Error("an old video should not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachments []acpPromptBlock
+	prompt, err := buildChatPromptWithAttachments(chatReq, "", cfg.Workdir, false, &attachments, nil)
+	defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+	// Inline audio and files are replayed so a fresh ACP session still sees them;
+	// the remote video is not fetched again.
+	if err != nil || len(attachments) != 2 {
+		t.Fatalf("expected the inline historical audio and file to be replayed: err=%v attachments=%v", err, attachments)
+	}
+	for _, a := range attachments {
+		if a["type"] != "resource_link" {
+			t.Errorf("expected resource_link attachments, got %v", a)
+		}
+	}
+	if !strings.Contains(prompt, "[Earlier video attachment not reloaded]") {
+		t.Errorf("missing marker for historical remote video: %q", prompt)
+	}
+	for _, label := range []string{"audio", "file"} {
+		if strings.Contains(prompt, "[Earlier "+label+" attachment not reloaded]") {
+			t.Errorf("inline historical %s should be replayed, not marked: %q", label, prompt)
+		}
+	}
+}
+
+func TestACPHistoricalMediaReplay(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("historical remote media must not be fetched: %s", r.URL)
+		return nil, errors.New("expired")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	workdir := t.TempDir()
+	cases := []struct {
+		name, content, marker string
+		attachments           int
+	}{
+		{"audio", `[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"audio data URL", `[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"file data", `[{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]`, "", 1},
+		{"remote file", `[{"type":"file","file":{"filename":"a.pdf","file_url":"https://example.test/a.pdf"}}]`, "[Earlier file attachment not reloaded]", 0},
+		{"remote video", `[{"type":"input_video","input_video":{"url":"HTTPS://example.test/v.mp4"}}]`, "[Earlier video attachment not reloaded]", 0},
+		{"bad audio", `[{"type":"input_audio","input_audio":{"data":"!!not base64!!","format":"wav"}}]`, "[Earlier audio attachment not reloaded]", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := chatCompletionRequest{Messages: []chatMessage{
+				{Role: "user", Content: json.RawMessage(tc.content)},
+				{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+				{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+			}}
+			var attachments []acpPromptBlock
+			prompt, err := buildChatPromptWithAttachments(req, "", workdir, false, &attachments, nil)
+			defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			if err != nil || len(attachments) != tc.attachments {
+				t.Fatalf("err=%v attachments=%v", err, attachments)
+			}
+			if tc.marker != "" && !strings.Contains(prompt, tc.marker) {
+				t.Errorf("missing %q: %q", tc.marker, prompt)
+			}
+			if tc.marker == "" && !strings.Contains(prompt, "[Attached ") {
+				t.Errorf("replayed attachment not labelled: %q", prompt)
+			}
+		})
+	}
+}
+
+func TestPrintModeSkipsHistoricalInlineMedia(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`)},
+		{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+		{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "[Earlier audio attachment not reloaded]") {
+		t.Fatalf("print mode should keep skipping historical media: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+}
+
+func TestACPMediaRoutingIgnoresUnresolvedFileID(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"f1"},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Fatal("file_id must not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+	defer releaseMediaRefs(refs)
+	if err != nil || len(blocks) != 2 || !strings.Contains(fmt.Sprint(blocks[0]["text"]), "keep this") || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+		t.Fatalf("expected text and one usable file: blocks=%v refs=%v err=%v", blocks, refs, err)
 	}
 }
 
@@ -950,7 +1100,7 @@ func TestACPStagesOversizedFullPrompt(t *testing.T) {
 		t.Fatalf("staged file missing: %v", err)
 	}
 	// agy cuts inline input from the tail, so the end of the request is what staging must preserve.
-	if !strings.HasPrefix(string(staged), bridgePreamble(true, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+	if !strings.HasPrefix(string(staged), bridgePreamble(true, false, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
 		t.Fatalf("staged file must carry the staged read policy and the whole request, got %d bytes", len(staged))
 	}
 	if plan.stagedBytes != len(staged) {
@@ -1361,6 +1511,33 @@ func trimTestPlan(t *testing.T, cfg pluginConfig, body string) *acpPlan {
 	return &acpPlan{scope: convScope(cfg, opts), tools: chatReq.Tools, messages: chatReq.Messages, chatReq: chatReq, opts: opts, cfg: cfg}
 }
 
+func TestACPTrimDoesNotFetchHistoricalVideo(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("trim must not fetch historical video: %s", r.URL.Path)
+		return nil, errors.New("expired video")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	cfg := defaultConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 1200
+	cfg.MaxPromptAction = promptActionTrim
+	body := `{"messages":[{"role":"user","content":[{"type":"text","text":"first request"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4"}}]},{"role":"assistant","content":"` + strings.Repeat("x", 2400) + `"},{"role":"user","content":"follow-up"}]}`
+	p := trimTestPlan(t, cfg, body)
+	defer p.release()
+	blocks, refs, err := buildACPBlocks(p)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || len(blocks) != 1 || len(p.staged) != 0 {
+		t.Fatalf("expected an inline trimmed prompt with no attachments: err=%v blocks=%d refs=%v staged=%v", err, len(blocks), refs, p.staged)
+	}
+	text := fmt.Sprint(blocks[0]["text"])
+	for _, want := range []string{"first request", "[Earlier video attachment not reloaded]", "omitted", "follow-up"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("trimmed prompt missing %q: %q", want, text)
+		}
+	}
+}
+
 func TestACPTrimDropsMiddleNotTail(t *testing.T) {
 	setupFakeACP(t)
 	cfg := currentConfig()
@@ -1581,5 +1758,16 @@ func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
 	}
 	if streamCouldBeErrorBanner("individual quota reached is a dashboard metric") {
 		t.Fatal("ordinary prose should still stream")
+	}
+}
+
+func TestPrintModeMarksMissingAudioData(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"keep this"},{"type":"input_audio","input_audio":{"data":"","format":"wav"}},{"type":"input_file","file_id":"f1"}]`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "keep this") || strings.Count(prompt, "[Attachment unavailable]") != 1 {
+		t.Fatalf("missing audio should be marked unavailable and file IDs skipped: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
 }

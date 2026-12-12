@@ -378,7 +378,7 @@ func startsWithSlash(text string) bool {
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {
 	if !hasTools && len(messages) == 1 && canonRole(messages[0].Role) == "user" {
-		content, err := messageContent(messages[0].Content, workdir, attachments)
+		content, err := messageContent(messages[0].Content, workdir, attachments, nil, true)
 		if err != nil {
 			return "", err
 		}
@@ -389,7 +389,7 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 	}
 	var b strings.Builder
 	for i, msg := range messages {
-		content, err := messageContent(msg.Content, workdir, attachments)
+		content, err := messageContent(msg.Content, workdir, attachments, nil, true)
 		if err != nil {
 			return "", fmt.Errorf("message %d: %w", i+1, err)
 		}

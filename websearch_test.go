@@ -147,7 +147,7 @@ func TestWebSearchPromptAllowsOnlySearch(t *testing.T) {
 			t.Fatalf("web search prompt must mention %q:\n%s", want, prompt)
 		}
 	}
-	if !strings.HasPrefix(prompt, bridgePreamble(false, true)) {
+	if !strings.HasPrefix(prompt, bridgePreamble(false, false, true)) {
 		t.Fatalf("web search prompt must open with the web search preamble:\n%s", prompt)
 	}
 }
@@ -158,26 +158,20 @@ func TestStagedWebSearchPromptKeepsSearchAndSingleFileRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.WebSearch = true
-	built, err := buildChatPromptFor(req, "", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	inline, err := buildChatPrompt(req, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	restaged := withStagedPreamble(inline)
-	for name, staged := range map[string]string{"built staged": built, "restaged inline": restaged} {
-		if !strings.HasPrefix(staged, bridgePreamble(true, true)) {
-			t.Fatalf("%s prompt lost the staged web search preamble:\n%s", name, staged)
-		}
-		if !strings.Contains(staged, "search_web") || !strings.Contains(staged, "read only that file") {
-			t.Fatalf("%s prompt must allow search_web and still limit reads to the staged file:\n%s", name, staged)
-		}
+	staged := withStagedPreamble(inline)
+	if !strings.HasPrefix(staged, bridgePreamble(true, false, true)) {
+		t.Fatalf("staged prompt lost the staged web search preamble:\n%s", staged)
+	}
+	if !strings.Contains(staged, "search_web") || !strings.Contains(staged, "read only that file") {
+		t.Fatalf("staged prompt must allow search_web and still limit reads to the staged file:\n%s", staged)
 	}
 	plain, _ := decodeChatRequest([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	plainInline, _ := buildChatPrompt(plain, "", "")
-	if !strings.HasPrefix(withStagedPreamble(plainInline), bridgePreamble(true, false)) {
+	if !strings.HasPrefix(withStagedPreamble(plainInline), bridgePreamble(true, false, false)) {
 		t.Fatal("restaging a prompt without web search must keep the plain staged preamble")
 	}
 }
@@ -247,7 +241,7 @@ func TestACPWebSearchTurnDoesNotReuseSessionWithoutSearch(t *testing.T) {
 		t.Fatalf("web search turn reused session %q opened without web search", plan.reuse.sessionID)
 	}
 	fresh, _ := plan.full[0]["text"].(string)
-	if !strings.HasPrefix(fresh, bridgePreamble(false, true)) {
+	if !strings.HasPrefix(fresh, bridgePreamble(false, false, true)) {
 		t.Fatalf("fresh web search session must open with the web search preamble:\n%s", fresh)
 	}
 
