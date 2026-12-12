@@ -23,7 +23,7 @@ echo "paste the authorization code below:"
 read code
 if [ "$code" = "good-code" ]; then
   mkdir -p "$HOME/.gemini/antigravity-cli"
-  printf '{"id_token_email":"new@example.com"}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  printf '{"id_token_email":"new@example.com"}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
   sleep 30
 else
   echo "Invalid authorization code"
