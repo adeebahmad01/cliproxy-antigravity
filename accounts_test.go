@@ -122,13 +122,49 @@ func TestExecutorRequestDecodesAuthMetadata(t *testing.T) {
 	}
 }
 
+func TestAgyAccountTokenSelection(t *testing.T) {
+	home := t.TempDir()
+	dir := agyStateDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("antigravity-oauth-token-unified-session", `{"id_token_email":"session@example.com"}`)
+	write("antigravity-oauth-token-unified", "")
+	if accountSignedIn(home) {
+		t.Fatal("empty token and session sidecar must not count as a saved login")
+	}
+	signInAccount(t, home, "legacy@example.com")
+	if got := emailFromHome(home); !accountSignedIn(home) || got != "legacy@example.com" {
+		t.Fatalf("empty unified token should fall back to legacy; email = %q", got)
+	}
+	write("antigravity-oauth-token-unified", `{"id_token_email":"current@example.com"}`)
+	if got := emailFromHome(home); !accountSignedIn(home) || got != "current@example.com" {
+		t.Fatalf("expected unified account email, got %q", got)
+	}
+	write("antigravity-oauth-token-unified", `{}`)
+	write("settings.json", `{"email":"settings@example.com"}`)
+	if got := emailFromHome(home); got != "settings@example.com" {
+		t.Fatalf("expected settings fallback, not a stale legacy email; got %q", got)
+	}
+}
+
 func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // default home is not signed in
 	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	authDir := t.TempDir()
 	accountsDir := t.TempDir()
 	signInAccount(t, filepath.Join(accountsDir, "work"), "work@example.com")
-	signInAccount(t, filepath.Join(accountsDir, "personal"), "me@example.com")
+	personalHome := filepath.Join(accountsDir, "account-manual.test")
+	signInAccount(t, personalHome, "me@example.com")
+	if err := os.Rename(filepath.Join(agyStateDir(personalHome), "antigravity-oauth-token"), filepath.Join(agyStateDir(personalHome), "antigravity-oauth-token-unified")); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.MkdirAll(filepath.Join(accountsDir, "not-signed-in"), 0o755)
 
 	cfg := defaultConfig()
@@ -143,6 +179,11 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	work := files["antigravity-work@example.com.json"]
 	if work == nil || work["type"] != "agy" || work["home"] != filepath.Join(accountsDir, "work") {
 		t.Fatalf("work auth file = %#v", work)
+	}
+
+	personal := files["antigravity-me@example.com.json"]
+	if personal == nil || personal["email"] != "me@example.com" || personal["label"] != "me@example.com" || personal["home"] != personalHome {
+		t.Fatalf("unified auth file should use the signed-in email: %#v", personal)
 	}
 
 	// A second sync must not duplicate accounts that already have an auth file.
