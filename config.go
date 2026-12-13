@@ -76,7 +76,7 @@ const (
 	promptActionTrim       = "trim"
 	defaultMaxPromptBytes  = 150000
 	defaultStreamKeepalive = "15s"
-	minStreamKeepalive     = 15 * time.Second
+	minStreamKeepalive     = 2 * time.Second
 	// The previous fixed ACP session reuse values, kept as defaults.
 	defaultACPSessionIdleTTL   = 30 * time.Minute
 	defaultACPSessionCacheSize = 256
@@ -466,7 +466,7 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			if d == 0 {
 				cfg.StreamKeepaliveInterval = ""
 			} else if d < minStreamKeepalive {
-				return pluginConfig{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 15s (or 0s to disable)", lineNo+1, value)
+				return pluginConfig{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 2s (or 0s to disable)", lineNo+1, value)
 			} else {
 				cfg.StreamKeepaliveInterval = value
 			}

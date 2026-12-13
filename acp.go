@@ -849,6 +849,10 @@ func (c *acpClient) notify(method string, params any) {
 }
 
 func (c *acpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.callWithWriteSignal(ctx, method, params, nil)
+}
+
+func (c *acpClient) callWithWriteSignal(ctx context.Context, method string, params any, written chan<- struct{}) (json.RawMessage, error) {
 	id := c.next.Add(1)
 	ch := make(chan acpReply, 1)
 	c.mu.Lock()
@@ -861,6 +865,9 @@ func (c *acpClient) call(ctx context.Context, method string, params any) (json.R
 	if err := c.writeWithTimeout(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, acpWriteTimeout); err != nil {
 		c.forget(id)
 		return nil, err
+	}
+	if written != nil {
+		close(written)
 	}
 	select {
 	case r := <-ch:
@@ -1076,6 +1083,7 @@ func acpUsageToAgy(raw json.RawMessage) agyUsage {
 	}
 }
 
+var errACPCancelConfirmed = errors.New("ACP confirmed cancellation before answer text")
 var errACPClientGone = errors.New("client stream closed")
 
 func drainACP(limit time.Duration) {
@@ -1127,10 +1135,13 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, err
 		}
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
+	result, conv, err, retryable := runACPWithRetention(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
 	var violation *structuredTOSError
+	if err == errACPCancelConfirmed {
+		return result, nil, errACPClientGone
+	}
 	if err != nil && !errors.As(err, &violation) && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
@@ -1149,6 +1160,10 @@ func sessionGone(err error) bool {
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
 func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+	return runACPWithRetention(ctx, cfg, opts, blocks, onUpdate, onPromptStart, reuse, nil)
+}
+
+func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv, plan *acpPlan) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	if reuse != nil {
@@ -1185,6 +1200,14 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		onPromptStart()
 	}
 	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	if err == errACPCancelConfirmed {
+		if plan != nil && len(plan.staged) == 0 {
+			c.unregister(sessionID)
+			plan.retainConv(&acpConv{client: c, sessionID: sessionID}, "", nil, false)
+			return result, nil, err, false
+		}
+		err = errACPClientGone
+	}
 	if err != nil {
 		c.closeSession(sessionID)
 		result.ConversationID = sessionID
@@ -1211,6 +1234,14 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
 func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
+	// Keep the reply registered until the CLI acknowledges cancellation, not just
+	// until the downstream context ends. The select below owns the deadline.
+	if ctx.Err() != nil {
+		return agyResult{}, ctx.Err(), false
+	}
+	rpcCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	written := make(chan struct{})
 	done := make(chan acpPromptOutcome, 1)
 	go func() {
 		defer func() {
@@ -1218,15 +1249,34 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				done <- acpPromptOutcome{err: fmt.Errorf("acp prompt panic: %v", r)}
 			}
 		}()
-		raw, err := c.call(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
+		raw, err := c.callWithWriteSignal(rpcCtx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks}, written)
 		done <- acpPromptOutcome{raw: raw, err: err}
 	}()
 
 	var text strings.Builder
-	cancelTurn := func() {
+	cancelTurn := func() error {
+		// Never send cancel ahead of the prompt on a busy worker.
+		select {
+		case <-written:
+		case <-done:
+			return errACPClientGone
+		case <-time.After(acpCancelGrace):
+			return errACPClientGone
+		}
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
+		confirmed := waitPrompt(done)
+		if confirmed && text.Len() == 0 && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			for _, u := range sink.drain() {
+				if u.Kind == "agent_message_chunk" && u.Text != "" {
+					return errACPClientGone
+				}
+			}
+			return errACPCancelConfirmed
+		}
+		return errACPClientGone
 	}
 	handle := func(items []acpUpdate) error {
+		var deliveryErr error
 		for _, u := range items {
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
@@ -1234,20 +1284,18 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			if u.Kind == "agent_message_chunk" {
 				text.WriteString(u.Text)
 			}
-			if err := onUpdate(u); err != nil {
-				return err
+			if deliveryErr == nil {
+				deliveryErr = onUpdate(u)
 			}
 		}
-		return nil
+		return deliveryErr
 	}
 
 	for {
 		select {
 		case <-sink.notify:
 			if err := handle(sink.drain()); err != nil {
-				cancelTurn()
-				waitPrompt(done)
-				return agyResult{}, errACPClientGone, false
+				return agyResult{}, cancelTurn(), false
 			}
 		case out := <-done:
 			if err := handle(sink.drain()); err != nil {
@@ -1255,7 +1303,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			if out.err != nil {
 				if ctx.Err() != nil {
-					cancelTurn()
+					if errors.Is(ctx.Err(), context.Canceled) {
+						return agyResult{}, errACPClientGone, false
+					}
 					return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 				}
 				classified := c.classifyErr(out.err)
@@ -1285,8 +1335,10 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			noteAccountCooldownFromError(c.home, err)
 			return result, err, false
 		case <-ctx.Done():
-			cancelTurn()
-			waitPrompt(done)
+			disconnect := cancelTurn()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return agyResult{}, disconnect, false
+			}
 			return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 		}
 	}
@@ -1298,9 +1350,17 @@ type acpPromptOutcome struct {
 }
 
 // waitPrompt lets a cancelled turn settle so the session can be closed cleanly.
-func waitPrompt(done <-chan acpPromptOutcome) {
+func waitPrompt(done <-chan acpPromptOutcome) bool {
 	select {
-	case <-done:
+	case out := <-done:
+		var res struct {
+			StopReason string `json:"stopReason"`
+		}
+		confirmed := out.err == nil && json.Unmarshal(out.raw, &res) == nil && res.StopReason == "cancelled"
+		log.Printf("cliproxy-antigravity: ACP cancel confirmed=%t", confirmed)
+		return confirmed
 	case <-time.After(acpCancelGrace):
+		log.Print("cliproxy-antigravity: ACP cancel acknowledgement timed out")
+		return false
 	}
 }

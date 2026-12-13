@@ -52,6 +52,13 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_CANCEL_REASON" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pending"}}}}\n' "$sid"
+        IFS= read -r cancel || exit 1
+        case "$cancel" in *session/cancel*) ;; *) exit 2;; esac
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$id" "$ACP_CANCEL_REASON"
+        continue
+      fi
       if [ -n "$ACP_TEST_TOS_ERROR" ]; then
         if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
