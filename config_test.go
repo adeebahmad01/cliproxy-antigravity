@@ -281,6 +281,7 @@ stream_keepalive_interval: 15s
 		"stream_keepalive_interval: 10s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
+		"acp_defer_stream_start: nope\n",
 		"strip_client_metadata: not-a-bool\n",
 	} {
 		if _, err := parsePluginConfig([]byte(bad)); err == nil {
@@ -288,6 +289,10 @@ stream_keepalive_interval: 15s
 		}
 	}
 
+	deferred, err := parsePluginConfig([]byte("acp_defer_stream_start: true\n"))
+	if err != nil || !deferred.ACPDeferStreamStart || def.ACPDeferStreamStart {
+		t.Fatalf("expected opt-in ACP deferred stream start, got %+v, err=%v", deferred, err)
+	}
 	stripped, err := parsePluginConfig([]byte("strip_client_metadata: true\n"))
 	if err != nil || !stripped.StripClientMetadata {
 		t.Fatalf("expected strip_client_metadata: true to parse, got cfg=%+v err=%v", stripped, err)
