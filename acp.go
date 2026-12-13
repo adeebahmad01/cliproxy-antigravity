@@ -1138,6 +1138,9 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		}
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
 	}
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
 

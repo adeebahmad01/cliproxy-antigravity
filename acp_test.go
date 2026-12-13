@@ -63,6 +63,10 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
         sleep 0.06
       fi
+      if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then
+        ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON
+      fi
+      first_reply_sent=1
       if [ -n "$ACP_TEST_REPLY_JSON" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
