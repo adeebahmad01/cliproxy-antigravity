@@ -365,13 +365,41 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	search := startSearchTurn(req, cfg)
 	defer search.end()
 	out.reportSearch(search)
-	keepaliveInterval := streamKeepaliveInterval(cfg)
+	acpCtx, acpCancel := context.WithCancel(context.Background())
+	defer acpCancel()
+	startKeepalive := func() {
+		out.startKeepalive(streamKeepaliveInterval(cfg), func(error) { acpCancel() })
+	}
+	// The host stops considering other accounts after the first payload, even
+	// if it was just a role, an empty keepalive or an ACP reasoning update.
+	deferred := cfg.ACPDeferStreamStart
+	var thoughts strings.Builder
+	flushThoughts := func() error {
+		deferred = false
+		if thoughts.Len() == 0 {
+			return nil
+		}
+		err := out.emit(map[string]any{"reasoning_content": thoughts.String()}, nil, nil)
+		thoughts.Reset()
+		return err
+	}
 	var streamed strings.Builder
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	onUpdate := func(u acpUpdate) error {
 		if u.Kind == "agent_thought_chunk" {
+			if deferred {
+				const maxDeferredThoughtBytes = 64 << 10
+				if len(u.Text) <= maxDeferredThoughtBytes-thoughts.Len() {
+					thoughts.WriteString(u.Text)
+					return nil
+				}
+				if err := flushThoughts(); err != nil {
+					return err
+				}
+				startKeepalive()
+			}
 			return out.emit(map[string]any{"reasoning_content": u.Text}, nil, nil)
 		}
 		streamed.WriteString(u.Text)
@@ -394,19 +422,27 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			// emitted as success.
 			return nil
 		}
+		if deferred {
+			if err := flushThoughts(); err != nil {
+				return err
+			}
+			startKeepalive()
+		}
 		emittedLen = streamed.Len()
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
-	acpCtx, acpCancel := context.WithCancel(context.Background())
-	defer acpCancel()
 	result, conv, err := runACP(
 		acpCtx,
 		cfg,
 		opts,
 		plan,
 		onUpdate,
-		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
+		func() {
+			if !deferred {
+				startKeepalive()
+			}
+		},
 		func() bool { return !out.hasSent() },
 	)
 	search.setConversation(result.ConversationID)
@@ -448,6 +484,12 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			out.closeError(emptyResponseError())
 		}
 		return
+	}
+	if deferred {
+		if err := flushThoughts(); err != nil {
+			out.closeError(err)
+			return
+		}
 	}
 	if isToolCall {
 		if err := out.emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {

@@ -59,6 +59,10 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
         continue
       fi
+      if [ "$ACP_TEST_DELAY_AFTER_THOUGHT" = "1" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
+        sleep 0.06
+      fi
       if [ -n "$ACP_TEST_REPLY_JSON" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
@@ -184,6 +188,61 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	reply := strings.Index(s, `"content":"acp ok (`)
 	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
 		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestACPDeferredStreamStart(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, code string
+		status            int
+	}{
+		{"capacity", "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model test on the server)", "agy_upstream_unavailable", 503},
+		{"quota", "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 30m.", "agy_rate_limit", 429},
+		{"malformed", malformedEditCall, "invalid_tool_call", 502},
+		{"text", "answer", "", 0},
+		{"tool", `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			reply, _ := json.Marshal(tc.reply)
+			t.Setenv("ACP_TEST_DELAY_AFTER_THOUGHT", "1")
+			t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+			cfg, _, _, _ := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "acp@example.com")
+			cfg.ACPDeferStreamStart = true
+			prevEmit, prevClose, prevInterval := chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride
+			t.Cleanup(func() {
+				chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride = prevEmit, prevClose, prevInterval
+			})
+			streamKeepaliveOverride = 5 * time.Millisecond
+			var stream strings.Builder
+			chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+			var closeErr error
+			chatStreamClose = func(_ string, err error) { closeErr = err }
+			req := rpcExecutorRequest{StreamID: "deferred", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}],"tools":[` + typedEditTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+			if tc.code != "" {
+				pe := asPluginError(closeErr)
+				if pe.Code != tc.code || pe.HTTPStatus != tc.status || stream.Len() != 0 {
+					t.Fatalf("want %s/%d before any payload, got %s/%d after %d bytes", tc.code, tc.status, pe.Code, pe.HTTPStatus, stream.Len())
+				}
+				if tc.status == 429 && pe.RetryAfterSeconds != 1800 {
+					t.Fatalf("lost quota reset: %+v", pe)
+				}
+				return
+			}
+			want := `"content":"answer"`
+			if tc.name == "tool" {
+				want = `"tool_calls":[`
+			}
+			text := stream.String()
+			thought := `"reasoning_content":"planning"`
+			before, _, _ := strings.Cut(text, thought)
+			if closeErr != nil || strings.Count(text, thought) != 1 || strings.Count(text, want) != 1 || strings.Index(text, thought) > strings.Index(text, want) || strings.Contains(before, `"content":""`) {
+				t.Fatalf("unexpected response: err=%v stream=%.400s", closeErr, text)
+			}
+		})
 	}
 }
 

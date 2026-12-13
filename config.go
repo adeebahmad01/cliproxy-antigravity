@@ -34,6 +34,7 @@ type pluginConfig struct {
 	MaxPromptBytes          int
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
+	ACPDeferStreamStart     bool
 	Mode                    string
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
 	ACPMaxWorkers       int
@@ -475,6 +476,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: mode must be acp or print", lineNo+1)
 			}
 			cfg.Mode = mode
+		case "acp_defer_stream_start":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_defer_stream_start must be true or false", lineNo+1)
+			}
+			cfg.ACPDeferStreamStart = parsed
 		case "acp_max_workers":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed < 0 {
