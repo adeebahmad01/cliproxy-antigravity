@@ -59,6 +59,7 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string

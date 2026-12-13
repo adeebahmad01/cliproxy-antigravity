@@ -19,7 +19,7 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 	for attempt := 1; attempt <= cfg.ToolCallRepairAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			closeConvs([]*acpConv{conv})
-			return result, nil, err
+			return result, nil, classifyAgyError(err, "")
 		}
 		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason)
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
