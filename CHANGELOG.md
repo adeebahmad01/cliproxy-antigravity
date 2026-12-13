@@ -4,6 +4,12 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
+
+### Added
+
+- `acp_defer_stream_start` (default `false`): in ACP streams, keepalives and initial reasoning are held until the first answer text or a validated tool call, so CLIProxyAPI can still retry an eligible capacity, quota or malformed tool call error on another account before any payload is sent. Once buffered reasoning passes 64 KiB, normal streaming resumes. A silent first turn can run into client or proxy idle timeouts, so allow enough idle time (#87, by @ivanarifin).
+
 ## [0.13.0] - 2026-12-12
 
 ### Added
