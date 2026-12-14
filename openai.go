@@ -206,7 +206,20 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	prefix := func() string {
-		media := mediaRefs != nil && len(*mediaRefs) > 0
+		// Print mode stages media into mediaRefs; ACP mode links it as resource_link
+		// attachments. Either way the model must be allowed to read those files.
+		var mediaPaths []string
+		if mediaRefs != nil {
+			mediaPaths = append(mediaPaths, *mediaRefs...)
+		}
+		if attachments != nil {
+			for _, p := range mediaPathsFromBlocks(*attachments) {
+				if !slices.Contains(mediaPaths, p) {
+					mediaPaths = append(mediaPaths, p)
+				}
+			}
+		}
+		media := len(mediaPaths) > 0
 		var b strings.Builder
 		if convID == "" {
 			b.WriteString(bridgePreamble(staged, media, req.WebSearch))
@@ -216,7 +229,7 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 			b.WriteString(webSearchTurnNote)
 		}
 		if media {
-			writeAttachmentPaths(&b, "Staged attachments:", *mediaRefs)
+			writeAttachmentPaths(&b, "Staged attachments:", mediaPaths)
 			b.WriteByte('\n')
 		}
 		return b.String()
@@ -467,8 +480,19 @@ func stagedReadChunks(text string) []readChunk {
 const maxReadPlanCalls = 64
 
 // writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
-func writeReadPlan(b *strings.Builder, path, text string) {
-	writeReadPlanWithMedia(b, path, text, nil)
+func writeReadPlan(b *strings.Builder, path, text string, mediaPaths []string) {
+	writeReadPlanWithMedia(b, path, text, mediaPaths)
+	if len(mediaPaths) > 0 {
+		writeAttachmentPaths(b, "Allowed attachment paths (and no others):", mediaPaths)
+	}
+}
+
+func writeHandoffRestriction(b *strings.Builder, mediaPaths []string) {
+	if len(mediaPaths) > 0 {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading the request file and those listed attachments.\n")
+	} else {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	}
 }
 
 func writeReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []string) {
@@ -495,10 +519,7 @@ func writeReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []
 func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
-	writeReadPlanWithMedia(&b, path, staged, mediaPaths)
-	if len(mediaPaths) > 0 {
-		writeAttachmentPaths(&b, "Allowed attachment paths (and no others):", mediaPaths)
-	}
+	writeReadPlan(&b, path, staged, mediaPaths)
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
@@ -506,11 +527,7 @@ func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...stri
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	if len(mediaPaths) > 0 {
-		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading the request file and those listed attachments.\n")
-	} else {
-		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
-	}
+	writeHandoffRestriction(&b, mediaPaths)
 	return b.String()
 }
 
