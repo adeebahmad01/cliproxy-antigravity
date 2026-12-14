@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-func TestACPAudioAttachmentGetsMediaReadPolicy(t *testing.T) {
-	workdir := t.TempDir()
+func audioPolicyFixture(t *testing.T) (chatCompletionRequest, []byte) {
+	t.Helper()
 	// Mono PCM, 8 kHz, 16 bits, two silent samples.
 	wav := []byte("RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00\x00\x00\x00\x00")
 	content, err := json.Marshal([]map[string]any{
@@ -21,6 +21,12 @@ func TestACPAudioAttachmentGetsMediaReadPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := chatCompletionRequest{Messages: []chatMessage{{Role: "user", Content: content}}}
+	return req, wav
+}
+
+func TestACPAudioAttachmentGetsMediaReadPolicy(t *testing.T) {
+	workdir := t.TempDir()
+	req, wav := audioPolicyFixture(t)
 	t.Run("reused", func(t *testing.T) {
 		cfg := defaultConfig()
 		cfg.Workdir = workdir
@@ -70,5 +76,56 @@ func TestACPTextOnlyKeepsNoFileAccessPolicy(t *testing.T) {
 	}
 	if !strings.Contains(prompt, bridgeReadPolicy) || strings.Contains(prompt, "Staged attachments:") {
 		t.Fatalf("text turn must keep the strict policy:\n%s", prompt)
+	}
+}
+
+func TestACPOversizedHandoffPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reused, audio bool
+	}{
+		{"initial/audio", false, true}, {"reused/audio", true, true},
+		{"initial/text", false, false}, {"reused/text", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Workdir = t.TempDir()
+			cfg.MaxPromptBytes = 1
+			cfg.MaxPromptAction = promptActionStage
+			req, _ := audioPolicyFixture(t)
+			if !tc.audio {
+				req.Messages[0].Content = json.RawMessage(`"Hello"`)
+			}
+			p := &acpPlan{cfg: cfg, chatReq: req}
+			defer p.release()
+			var blocks []acpPromptBlock
+			var err error
+			if tc.reused {
+				p.messages = append([]chatMessage{{Role: "assistant", Content: json.RawMessage(`"Ready"`)}}, req.Messages...)
+				err = p.planFollowUp(&acpConv{}, 0, "")
+				blocks = p.follow
+			} else {
+				blocks, err = p.ensureFull()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p.staged) != 1 || len(blocks) == 0 {
+				t.Fatal("expected one staged prompt and a handoff")
+			}
+			text, _ := blocks[0]["text"].(string)
+			if !strings.Contains(text, p.staged[0]) {
+				t.Fatal("missing request path")
+			}
+			paths := mediaPathsFromBlocks(blocks)
+			const heading = "Allowed attachment paths (and no others):"
+			if tc.audio {
+				if len(paths) != 1 || !strings.Contains(text, heading) || !strings.Contains(text, paths[0]) || !strings.Contains(text, "read only the attachments listed") || strings.Contains(text, "the one exception") || strings.Contains(text, "beyond reading that file") || strings.Contains(text, "Do not read any other file.") {
+					t.Fatalf("missing or contradictory attachment scope: %s", text)
+				}
+			} else if len(paths) != 0 || strings.Contains(text, heading) || !strings.Contains(text, "Do not read any other file.") || !strings.Contains(text, "beyond reading that file") {
+				t.Fatalf("expected request-only scope: %s", text)
+			}
+		})
 	}
 }
