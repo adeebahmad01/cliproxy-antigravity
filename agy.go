@@ -1454,6 +1454,9 @@ func agyAccountNotEligibleError(msg string) error {
 	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
 }
 
+// Match only the complete CLI warning, not explanations mentioning a 404.
+const agyNotFoundBanner = "not_found (code 404): requested entity was not found."
+
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
 // as its assistant message (a leading ⚠ banner) instead of failing the turn.
 // The account-level checks are anchored to the known upstream banner wording so
@@ -1468,7 +1471,7 @@ func agyErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
 		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
 		(strings.HasPrefix(body, agyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
-	return agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
+	return body == agyNotFoundBanner || agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
 		agyTOSViolation(body) || agyLicenseUnavailable(body)
 }
 
@@ -1501,6 +1504,9 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
+	}
+	if strings.HasPrefix(msg, "⚠") && agyWarningBody(msg) == agyNotFoundBanner {
+		return pRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)
 	}
 
 	if hasStructured {

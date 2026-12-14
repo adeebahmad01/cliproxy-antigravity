@@ -323,6 +323,14 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	// NOT_FOUND is classified only as an exact standalone banner, so release
+	// the hold as soon as non-space text follows it.
+	if strings.HasPrefix(agyNotFoundBanner, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, agyNotFoundBanner); ok {
+		return strings.TrimSpace(after) == ""
+	}
 	for _, prefix := range [...]string{
 		"no capacity available for model ",
 		"our servers are experiencing high traffic",
