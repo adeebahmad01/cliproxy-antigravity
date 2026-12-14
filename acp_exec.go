@@ -326,6 +326,7 @@ func streamCouldBeErrorBanner(lower string) bool {
 		"no capacity available for model ",
 		"our servers are experiencing high traffic",
 		"unavailable (code 503)",
+		agyNotFoundBanner,
 		agyLicensePrefix,
 		agyEligibilityPrefix,
 		agyTOsBannerPrefix,
