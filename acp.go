@@ -848,18 +848,26 @@ func (c *acpClient) notify(method string, params any) {
 	_ = c.writeWithTimeout(context.Background(), map[string]any{"jsonrpc": "2.0", "method": method, "params": params}, acpCancelGrace)
 }
 
-func (c *acpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+func (c *acpClient) beginCall(ctx context.Context, method string, params any) (int64, <-chan acpReply, error) {
 	id := c.next.Add(1)
 	ch := make(chan acpReply, 1)
 	c.mu.Lock()
 	if !c.alive() {
 		c.mu.Unlock()
-		return nil, c.deadErr
+		return 0, nil, c.deadErr
 	}
 	c.pending[id] = ch
 	c.mu.Unlock()
 	if err := c.writeWithTimeout(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, acpWriteTimeout); err != nil {
 		c.forget(id)
+		return 0, nil, err
+	}
+	return id, ch, nil
+}
+
+func (c *acpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	id, ch, err := c.beginCall(ctx, method, params)
+	if err != nil {
 		return nil, err
 	}
 	select {
@@ -1100,7 +1108,7 @@ func drainACP(limit time.Duration) {
 
 // runACP executes one prompt on the resident agy for cfg's account. onUpdate, when set, receives
 // each agent_message_chunk and agent_thought_chunk as it streams; returning an error from it cancels the ACP turn.
-func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onUpdate func(acpUpdate) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
+func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onUpdate func(acpUpdate) error, onKeepaliveReady func(), canRetry func() bool) (agyResult, *acpConv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -1127,7 +1135,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, err
 		}
 	}
-	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse)
+	result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, wrapped, onKeepaliveReady, reuse)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
 	var violation *structuredTOSError
@@ -1136,7 +1144,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onKeepaliveReady, nil)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
@@ -1148,7 +1156,7 @@ func sessionGone(err error) bool {
 
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onKeepaliveReady func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	if reuse != nil {
@@ -1181,12 +1189,15 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 	}
 
 	sink := c.register(sessionID)
-	if onPromptStart != nil {
-		onPromptStart()
-	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg.ACPFirstResponseTimeout, onKeepaliveReady)
 	if err != nil {
-		c.closeSession(sessionID)
+		if err == errACPFirstResponseTimeout {
+			// A silent agent may also ignore session/close. Never cache this session.
+			c.unregister(sessionID)
+			safeGo("closeTimedOutSession", func() { c.closeSession(sessionID) })
+		} else {
+			c.closeSession(sessionID)
+		}
 		result.ConversationID = sessionID
 		return result, nil, err, retryable
 	}
@@ -1209,20 +1220,32 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 	}, nil
 }
 
+var errACPFirstResponseTimeout = pRetryableError("agy_timeout", "Antigravity ACP first response timed out", http.StatusGatewayTimeout)
+
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
-	done := make(chan acpPromptOutcome, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- acpPromptOutcome{err: fmt.Errorf("acp prompt panic: %v", r)}
-			}
-		}()
-		raw, err := c.call(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
-		done <- acpPromptOutcome{raw: raw, err: err}
-	}()
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, firstTimeout time.Duration, onKeepaliveReady func()) (agyResult, error, bool) {
+	if firstTimeout <= 0 && onKeepaliveReady != nil {
+		onKeepaliveReady()
+	}
+	// Finish writing before timing the response so cancellation cannot overtake the prompt.
+	id, done, err := c.beginCall(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
+	if err != nil {
+		if ctx.Err() != nil {
+			return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
+		}
+		return agyResult{}, c.wrapErr(err), !c.alive()
+	}
+	defer c.forget(id)
+	var timer *time.Timer
+	var timeout <-chan time.Time
+	if firstTimeout > 0 {
+		timer = time.NewTimer(firstTimeout)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 
 	var text strings.Builder
+	heldWhitespace := false
 	cancelTurn := func() {
 		c.notify("session/cancel", map[string]any{"sessionId": sessionID})
 	}
@@ -1231,8 +1254,26 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
 			}
+			if timeout != nil {
+				if strings.TrimSpace(u.Text) == "" {
+					if u.Kind == "agent_message_chunk" {
+						text.WriteString(u.Text)
+						heldWhitespace = true
+					}
+					continue
+				}
+				timer.Stop()
+				timeout = nil
+				if onKeepaliveReady != nil {
+					onKeepaliveReady()
+				}
+			}
 			if u.Kind == "agent_message_chunk" {
 				text.WriteString(u.Text)
+				if heldWhitespace {
+					u.Text = text.String()
+					heldWhitespace = false
+				}
 			}
 			if err := onUpdate(u); err != nil {
 				return err
@@ -1241,64 +1282,77 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		return nil
 	}
 
+	var out acpReply
+wait:
 	for {
+		expired := false
 		select {
 		case <-sink.notify:
-			if err := handle(sink.drain()); err != nil {
-				cancelTurn()
-				waitPrompt(done)
-				return agyResult{}, errACPClientGone, false
-			}
-		case out := <-done:
-			if err := handle(sink.drain()); err != nil {
-				return agyResult{}, errACPClientGone, false
-			}
-			if out.err != nil {
-				if ctx.Err() != nil {
-					cancelTurn()
-					return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
-				}
-				classified := c.classifyErr(out.err)
-				var violation *structuredTOSError
-				if errors.As(classified, &violation) {
-					// Contradictory entitlement or eligibility output is not ToS evidence.
-					if message := text.String(); agyLicenseUnavailable(message) || agyAccountNotEligible(message) {
-						classified = classifyAgyError(errors.New(strings.TrimSpace(message)), "")
-					}
-				}
-				noteAccountCooldownFromError(c.home, classified)
-				return agyResult{}, classified, !c.alive()
-			}
-			var res struct {
-				StopReason string          `json:"stopReason"`
-				Usage      json.RawMessage `json:"usage"`
-			}
-			_ = json.Unmarshal(out.raw, &res)
-			if res.StopReason == "cancelled" {
-				return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
-			}
-			if res.StopReason == "refusal" {
-				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
-			}
-			usage := acpUsageToAgy(res.Usage)
-			result, err := acpTurnResult(sessionID, text.String(), usage)
-			noteAccountCooldownFromError(c.home, err)
-			return result, err, false
+		case <-timeout:
+			expired = true
+		case out = <-done:
+			break wait
 		case <-ctx.Done():
 			cancelTurn()
-			waitPrompt(done)
 			return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 		}
+		// A queued update or completed RPC wins a simultaneous timer tick.
+		if err := handle(sink.drain()); err != nil {
+			cancelTurn()
+			waitPrompt(done)
+			return agyResult{}, errACPClientGone, false
+		}
+		if expired && timeout != nil {
+			select {
+			case out = <-done:
+				break wait
+			default:
+				cancelTurn()
+				if ctx.Err() != nil {
+					return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
+				}
+				return agyResult{}, errACPFirstResponseTimeout, false
+			}
+		}
 	}
-}
-
-type acpPromptOutcome struct {
-	raw json.RawMessage
-	err error
+	if err := handle(sink.drain()); err != nil {
+		return agyResult{}, errACPClientGone, false
+	}
+	if out.err != nil {
+		if ctx.Err() != nil {
+			cancelTurn()
+			return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
+		}
+		classified := c.classifyErr(out.err)
+		var violation *structuredTOSError
+		if errors.As(classified, &violation) {
+			// Contradictory entitlement or eligibility output is not ToS evidence.
+			if message := text.String(); agyLicenseUnavailable(message) || agyAccountNotEligible(message) {
+				classified = classifyAgyError(errors.New(strings.TrimSpace(message)), "")
+			}
+		}
+		noteAccountCooldownFromError(c.home, classified)
+		return agyResult{}, classified, !c.alive()
+	}
+	var res struct {
+		StopReason string          `json:"stopReason"`
+		Usage      json.RawMessage `json:"usage"`
+	}
+	_ = json.Unmarshal(out.result, &res)
+	if res.StopReason == "cancelled" {
+		return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
+	}
+	if res.StopReason == "refusal" {
+		return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+	}
+	usage := acpUsageToAgy(res.Usage)
+	result, err := acpTurnResult(sessionID, text.String(), usage)
+	noteAccountCooldownFromError(c.home, err)
+	return result, err, false
 }
 
 // waitPrompt lets a cancelled turn settle so the session can be closed cleanly.
-func waitPrompt(done <-chan acpPromptOutcome) {
+func waitPrompt(done <-chan acpReply) {
 	select {
 	case <-done:
 	case <-time.After(acpCancelGrace):

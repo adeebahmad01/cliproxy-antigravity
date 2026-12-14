@@ -52,6 +52,18 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      if [ -n "$ACP_TEST_FIRST_KIND" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"%s","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_FIRST_KIND" "$ACP_TEST_FIRST_TEXT"
+        if [ "$ACP_TEST_SILENT" = 1 ]; then
+          continue
+        fi
+        sleep 0.4
+        if [ "$ACP_TEST_FIRST_KIND" = agent_thought_chunk ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}\n' "$sid"
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
       if [ -n "$ACP_TEST_TOS_ERROR" ]; then
         if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
@@ -77,6 +89,9 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
+      ;;
+    session/cancel)
+      printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       ;;
     session/close)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
@@ -188,6 +203,95 @@ func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
 	reply := strings.Index(s, `"content":"acp ok (`)
 	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
 		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestACPFirstResponseTimeout(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "nonstream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			useTempModelCache(t)
+			t.Setenv("ACP_TEST_FIRST_KIND", "agent_thought_chunk")
+			t.Setenv("ACP_TEST_FIRST_TEXT", `" \t\u00a0"`)
+			t.Setenv("ACP_TEST_SILENT", "1")
+			base, _, _, log := setupFakeACP(t)
+			cfg, err := parsePluginConfig([]byte("mode: acp\nacp_first_response_timeout: 150ms\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.BinaryPath, cfg.Workdir, cfg.AccountHome = base.BinaryPath, base.Workdir, t.TempDir()
+			signInAccount(t, cfg.AccountHome, "acp@example.com")
+			prevEmit, prevClose, prevInterval := chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride
+			t.Cleanup(func() {
+				chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride = prevEmit, prevClose, prevInterval
+			})
+			streamKeepaliveOverride = 5 * time.Millisecond
+			var payload bytes.Buffer
+			chatStreamEmitChunk = func(_ string, b []byte) error { payload.Write(b); return nil }
+			chatStreamClose = func(_ string, e error) { err = e }
+			req := rpcExecutorRequest{StreamID: "silent", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`)}
+			start := time.Now()
+			if stream {
+				executeStreamACP(req, cfg, agyOptions{})
+			} else {
+				_, _, err = executeNonStreamACP(req, cfg, agyOptions{})
+			}
+			if err == nil || asPluginError(err).Code != "agy_timeout" || asPluginError(err).HTTPStatus != 504 || !asPluginError(err).Retryable || payload.Len() != 0 || time.Since(start) > 2*time.Second {
+				t.Fatalf("error=%v bytes=%d elapsed=%v", err, payload.Len(), time.Since(start))
+			}
+			for deadline := time.Now().Add(time.Second); ; {
+				raw, _ := os.ReadFile(log)
+				if bytes.Count(raw, []byte(`"method":"session/prompt"`)) == 1 && bytes.Count(raw, []byte(`"method":"session/cancel"`)) == 1 && bytes.Count(raw, []byte(`"sessionId":"sess-1"`)) == 2 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("want one prompt and matching cancel: %s", raw)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestACPFirstResponseProgress(t *testing.T) {
+	for _, tc := range []struct{ name, kind, text, want string }{
+		{"thought", "agent_thought_chunk", "planning", `"reasoning_content":"planning"`},
+		{"answer", "agent_message_chunk", "answer", `"content":"answer"`},
+		{"tool", "agent_message_chunk", `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`, `"tool_calls":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			text, _ := json.Marshal(tc.text)
+			t.Setenv("ACP_TEST_FIRST_KIND", tc.kind)
+			t.Setenv("ACP_TEST_FIRST_TEXT", string(text))
+			cfg, _, _, _ := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "acp@example.com")
+			cfg.ACPFirstResponseTimeout = 200 * time.Millisecond
+			cfg.ACPDeferStreamStart = true
+			req := rpcExecutorRequest{StreamID: "progress", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}],"tools":[` + typedEditTool + `]}`)}
+			opts := agyOptions{HasTools: true}
+			result, _, err := executeNonStreamACP(req, cfg, opts)
+			if err != nil || result.Response == "" {
+				t.Fatalf("nonstream response=%q err=%v", result.Response, err)
+			}
+			prevEmit, prevClose, prevInterval := chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride
+			t.Cleanup(func() {
+				chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride = prevEmit, prevClose, prevInterval
+			})
+			streamKeepaliveOverride = 5 * time.Millisecond
+			var payload strings.Builder
+			chatStreamEmitChunk = func(_ string, b []byte) error { payload.Write(b); return nil }
+			chatStreamClose = func(_ string, e error) { err = e }
+			executeStreamACP(req, cfg, opts)
+			before, _, found := strings.Cut(payload.String(), tc.want)
+			if err != nil || !found || strings.Contains(before, `"content":""`) {
+				t.Fatalf("stream=%s err=%v", payload.String(), err)
+			}
+		})
 	}
 }
 

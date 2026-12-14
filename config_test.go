@@ -281,6 +281,8 @@ stream_keepalive_interval: 15s
 		"stream_keepalive_interval: 10s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
+		"acp_first_response_timeout: nope\n",
+		"acp_first_response_timeout: -1s\n",
 		"acp_defer_stream_start: nope\n",
 		"strip_client_metadata: not-a-bool\n",
 	} {
@@ -289,6 +291,10 @@ stream_keepalive_interval: 15s
 		}
 	}
 
+	off, err := parsePluginConfig([]byte("acp_first_response_timeout: 0s\n"))
+	if err != nil || off.ACPFirstResponseTimeout != 0 || def.ACPFirstResponseTimeout != 0 {
+		t.Fatalf("expected opt-in ACP first response timeout, got %+v, err=%v", off, err)
+	}
 	deferred, err := parsePluginConfig([]byte("acp_defer_stream_start: true\n"))
 	if err != nil || !deferred.ACPDeferStreamStart || def.ACPDeferStreamStart {
 		t.Fatalf("expected opt-in ACP deferred stream start, got %+v, err=%v", deferred, err)
