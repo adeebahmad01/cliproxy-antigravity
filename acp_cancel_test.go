@@ -32,6 +32,9 @@ func TestACPDisconnectRetention(t *testing.T) {
 			if plan("changed").reuse != nil {
 				t.Fatal("reused edited turn")
 			}
+			if plan("ne xt").reuse != nil {
+				t.Fatal("reused whitespace-edited turn")
+			}
 			p := plan("next")
 			if (p.reuse != nil) != (reason == "cancelled") {
 				t.Fatalf("unexpected reuse for %s", reason)
