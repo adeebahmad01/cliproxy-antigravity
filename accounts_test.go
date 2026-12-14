@@ -319,7 +319,7 @@ func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
 	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
 		return agyLimits{}, pError("agy_upstream_error", "upstream unavailable", 502)
 	}
-	markLimitsStale()
+	markAccountLimitsStale(pluginConfig{AccountHome: home})
 	if result, err := handleMethod(methodQuotaFetch, req); err != nil || result == nil {
 		t.Fatalf("quota fetch with ordinary failure should still use cached data: %s, %v", result, err)
 	}
@@ -327,7 +327,7 @@ func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
 	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
 		return agyLimits{}, agyQuotaVerificationError("Verify your account to continue")
 	}
-	markLimitsStale()
+	markAccountLimitsStale(pluginConfig{AccountHome: home})
 	if result, err := handleMethod(methodQuotaFetch, req); result != nil || !isAgyQuotaVerificationError(err) {
 		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
 	}

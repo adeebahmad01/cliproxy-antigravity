@@ -54,13 +54,11 @@ type agyUsageCommandOutput struct {
 
 // exhausted reports whether an enabled bucket has no quota left and has not reset yet.
 func (b agyLimitBucket) exhausted(now time.Time) bool {
-	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction > 0 {
+	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction != 0 {
 		return false
 	}
-	if reset, ok := b.resetAt(); ok && !reset.After(now) {
-		return false
-	}
-	return true
+	reset, ok := b.resetAt()
+	return ok && reset.After(now)
 }
 
 func (b agyLimitBucket) resetAt() (time.Time, bool) {
@@ -71,42 +69,37 @@ func (b agyLimitBucket) resetAt() (time.Time, bool) {
 	return t, err == nil
 }
 
-// groupModelSlugs returns slugified model names from "Models within this group: A, B, C".
-func (g agyLimitGroup) groupModelSlugs() []string {
-	desc := g.Description
-	if idx := strings.IndexByte(desc, ':'); idx >= 0 {
-		desc = desc[idx+1:]
-	}
-	var slugs []string
-	for _, name := range strings.Split(desc, ",") {
-		if slug := slugifyModelLabel(stripEffortLabel(name)); slug != "" {
-			slugs = append(slugs, slug)
-		}
-	}
-	return slugs
+func quotaModelSlug(model string) string {
+	slug := slugifyModelLabel(model)
+	return strings.TrimSuffix(stripEffortSuffix(slug), "-thinking")
 }
 
-// groupForModel finds the limit group whose model list matches the native agy model,
-// e.g. "claude-opus-4-6-thinking" belongs to the group listing "Claude Opus 4.6".
+// Only an explicit, unambiguous usage list establishes shared quota. A model
+// sharing a prefix with a listed model may belong to a different group.
 func (l *agyLimits) groupForModel(nativeModel string) *agyLimitGroup {
-	if l == nil {
+	slug := quotaModelSlug(nativeModel)
+	if l == nil || slug == "" || slug == "default" {
 		return nil
 	}
-	slug := slugifyModelLabel(nativeModel)
-	if slug == "" {
-		return nil
-	}
-	var best *agyLimitGroup
-	bestLen := 0
+	var match *agyLimitGroup
 	for i := range l.Groups {
-		for _, candidate := range l.Groups[i].groupModelSlugs() {
-			if (slug == candidate || strings.HasPrefix(slug, candidate+"-")) && len(candidate) > bestLen {
-				best = &l.Groups[i]
-				bestLen = len(candidate)
+		group := &l.Groups[i]
+		label, names, ok := strings.Cut(group.Description, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(label), "Models within this group") {
+			continue
+		}
+		for _, name := range strings.Split(names, ",") {
+			if quotaModelSlug(name) != slug {
+				continue
 			}
+			if match != nil {
+				return nil
+			}
+			match = group
+			break
 		}
 	}
-	return best
+	return match
 }
 
 func parseAgyUsageOutput(raw []byte) (agyLimits, error) {
@@ -243,7 +236,7 @@ type limitsCache struct {
 	binaryPath string
 	lastErr    error
 	stale      bool
-	refreshing bool
+	refreshing chan struct{}
 }
 
 // limitsState holds one cache per account home ("" is the CLIProxyAPI process HOME).
@@ -292,73 +285,76 @@ func peekLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
 	return c.limits, c.fetchedAt, c.lastErr
 }
 
-// markLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.
-func markLimitsStale() {
-	limitsState.Lock()
-	defer limitsState.Unlock()
-	for _, c := range limitsState.byHome {
-		c.Lock()
-		c.stale = true
-		c.Unlock()
-	}
-}
-
 func (c *limitsCache) needsRefreshLocked(cfg pluginConfig) bool {
 	return c.stale || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
 }
 
-func (c *limitsCache) store(cfg pluginConfig, limits agyLimits, err error) {
-	c.Lock()
-	defer c.Unlock()
-	binaryChanged := c.binaryPath != cfg.BinaryPath
-	c.refreshing = false
-	c.fetchedAt = time.Now()
-	c.binaryPath = cfg.BinaryPath
-	c.stale = false
-	c.lastErr = err
-	if err == nil {
-		c.limits = &limits
-	} else if binaryChanged {
-		c.limits = nil
+// Start one probe for all readers. Consume the stale flag at launch, not
+// completion: a generation error during the probe requires another snapshot.
+func (c *limitsCache) refreshLocked(cfg pluginConfig) chan struct{} {
+	if c.refreshing != nil {
+		return c.refreshing
 	}
+	done := make(chan struct{})
+	c.refreshing = done
+	c.stale = false
+	fetch := fetchLimitsFunc
+	go func() {
+		limits, err := fetch(cfg)
+		c.Lock()
+		defer c.Unlock()
+		if err == nil {
+			c.limits = &limits
+		} else if c.binaryPath != cfg.BinaryPath {
+			c.limits = nil
+		}
+		c.binaryPath = cfg.BinaryPath
+		c.fetchedAt = time.Now()
+		c.lastErr = err
+		c.refreshing = nil
+		close(done)
+	}()
+	return done
 }
 
-// currentLimits returns the cached limits, refreshing synchronously when they are stale.
-func currentLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+// Management waits for a probe, headers never wait, and enforcement has one
+// time budget even when a concurrent invalidation requires a second probe.
+func lookupLimits(cfg pluginConfig, wait time.Duration) (*agyLimits, time.Time, error) {
 	c := limitsCacheFor(cfg)
-	c.Lock()
-	if !c.needsRefreshLocked(cfg) {
-		limits, fetchedAt, lastErr := c.limits, c.fetchedAt, c.lastErr
-		c.Unlock()
-		return limits, fetchedAt, lastErr
-	}
-	c.refreshing = true
-	c.Unlock()
-
-	limits, err := fetchLimitsFunc(cfg)
-	c.store(cfg, limits, err)
-
+	var timeout <-chan time.Time
 	c.Lock()
 	defer c.Unlock()
+refresh:
+	for attempts := 0; attempts < 2 && (c.refreshing != nil || c.needsRefreshLocked(cfg)); attempts++ {
+		done := c.refreshLocked(cfg)
+		if wait == 0 {
+			break
+		}
+		if wait > 0 && timeout == nil {
+			timeout = time.After(wait)
+		}
+		c.Unlock()
+		select {
+		case <-done:
+			c.Lock()
+		case <-timeout:
+			c.Lock()
+			break refresh
+		}
+	}
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}, nil
+	}
 	return c.limits, c.fetchedAt, c.lastErr
 }
 
-// cachedLimits never blocks on agy: it returns what is cached and refreshes in the background.
+func currentLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+	return lookupLimits(cfg, -1)
+}
+
 func cachedLimits(cfg pluginConfig) *agyLimits {
-	c := limitsCacheFor(cfg)
-	c.Lock()
-	defer c.Unlock()
-	if c.needsRefreshLocked(cfg) && !c.refreshing {
-		c.refreshing = true
-		go func() {
-			limits, err := fetchLimitsFunc(cfg)
-			c.store(cfg, limits, err)
-		}()
-	}
-	if c.binaryPath != cfg.BinaryPath {
-		return nil
-	}
-	return c.limits
+	limits, _, _ := lookupLimits(cfg, 0)
+	return limits
 }
 
 // checkModelLimits rejects a request up front when the model's quota group is known to be exhausted.
@@ -366,7 +362,11 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {
 		return nil
 	}
-	group := cachedLimits(cfg).groupForModel(nativeModel)
+	if strings.TrimSpace(nativeModel) == "" {
+		return nil
+	}
+	limits, _, _ := lookupLimits(cfg, 750*time.Millisecond)
+	group := limits.groupForModel(nativeModel)
 	if group == nil {
 		return nil
 	}
@@ -376,11 +376,9 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 			continue
 		}
 		msg := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(b.Window, b.ID), group.Name)
-		retryAfter := 0
-		if reset, ok := b.resetAt(); ok {
-			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
-			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
-		}
+		reset, _ := b.resetAt()
+		msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
+		retryAfter := int(math.Ceil(reset.Sub(now).Seconds()))
 		err := &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
 		return err
 	}

@@ -170,7 +170,7 @@ func TestLimitsCacheRefresh(t *testing.T) {
 	if *calls != 1 {
 		t.Fatalf("fresh cache should not refetch, calls = %d", *calls)
 	}
-	markLimitsStale()
+	markAccountLimitsStale(cfg)
 	_, _, _ = currentLimits(cfg)
 	if *calls != 2 {
 		t.Fatalf("stale cache should refetch, calls = %d", *calls)
@@ -283,5 +283,186 @@ func TestParsePluginConfigLimits(t *testing.T) {
 	}
 	if def := defaultConfig(); !def.LimitsTracking || def.EnforceLimits {
 		t.Fatalf("unexpected defaults: %#v", def)
+	}
+}
+
+func TestSharedQuotaColdAndScopedRefresh(t *testing.T) {
+	limits := fixtureLimits(t)
+	calls := stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	cfg.AccountHome = t.TempDir()
+	other := cfg
+	other.AccountHome = t.TempDir()
+	_, _, _ = currentLimits(other)
+	if err := checkModelLimits(cfg, "claude-opus-4-6-thinking"); err == nil {
+		t.Error("cold gate missed confirmed exhaustion")
+		return
+	}
+	if err := checkModelLimits(cfg, "gpt-oss-120b-high"); err == nil || *calls != 2 {
+		t.Fatalf("shared bucket not reused: err=%v calls=%d", err, *calls)
+	}
+	classifyAgyErrorForAccount(cfg, errors.New("Individual quota reached. Resets in 8h."), "")
+	_, _, _ = currentLimits(other)
+	if *calls != 2 {
+		t.Fatal("generation invalidated another account")
+	}
+	available := fixtureLimits(t)
+	available.Groups[1].Buckets[0].ResetTime = "2000-01-01T00:00:00Z"
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) { return available, nil }
+	if err := checkModelLimits(cfg, "claude-sonnet-4-6"); err != nil {
+		t.Fatalf("stale exhaustion survived recovery: %v", err)
+	}
+	classifyAgyErrorForAccount(cfg, errors.New("too many requests"), "")
+	if err := checkModelLimits(cfg, "claude-sonnet-4-6"); err != nil {
+		t.Fatalf("generic rate limit became a group cooldown: %v", err)
+	}
+}
+
+func TestSharedQuotaExactMembership(t *testing.T) {
+	limits := fixtureLimits(t)
+	limits.Groups[0].Description += ", Claude Sonnet 4.6 (High)"
+	stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	_, _, _ = currentLimits(cfg)
+	for _, model := range []string{"claude-opus-4-6-preview-high", "claude-sonnet-4-6-low", "gemini-3.8-flash", ""} {
+		if err := checkModelLimits(cfg, model); err != nil {
+			t.Errorf("unconfirmed or unrelated %q blocked: %v", model, err)
+		}
+	}
+	cfg.LimitsTracking = false
+	if err := checkModelLimits(cfg, "gpt-oss-120b-high"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedQuotaRefreshDuringGenerationError(t *testing.T) {
+	limits := fixtureLimits(t)
+	stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	started, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-release
+			return agyLimits{}, nil
+		}
+		return limits, nil
+	}
+	cachedLimits(cfg)
+	<-started
+	classifyAgyErrorForAccount(cfg, errors.New("Individual quota reached. Resets in 1h."), "")
+	close(release)
+	if err := checkModelLimits(cfg, "gpt-oss-120b-medium"); err == nil {
+		t.Fatal("refresh started before generation error swallowed invalidation")
+	}
+	if calls != 2 {
+		t.Fatalf("got %d probes, want one before and one after error", calls)
+	}
+}
+
+func TestSharedQuotaBoundedColdProbe(t *testing.T) {
+	limits := fixtureLimits(t)
+	stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	release := make(chan struct{})
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		<-release
+		return limits, nil
+	}
+	result := make(chan error, 1)
+	go func() { result <- checkModelLimits(cfg, "gpt-oss-120b-high") }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("cold timeout: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("gate waited for hung usage command")
+	}
+	close(release)
+	_, _, _ = currentLimits(cfg)
+	if err := checkModelLimits(cfg, "gpt-oss-120b-low"); err == nil {
+		t.Fatal("late result not cached")
+	}
+}
+
+func TestSharedQuotaInvalidBucket(t *testing.T) {
+	negative := -1.0
+	for _, b := range []agyLimitBucket{
+		{RemainingFraction: &negative, ResetTime: "2099-01-01T00:00:00Z"},
+		{RemainingFraction: new(float64)},
+		{RemainingFraction: new(float64), ResetTime: "bad"},
+		{RemainingFraction: new(float64), ResetTime: "2099-01-01T00:00:00Z", Disabled: true},
+		{ResetTime: "2099-01-01T00:00:00Z"},
+	} {
+		if b.exhausted(time.Now()) {
+			t.Errorf("unconfirmed exhaustion: %+v", b)
+		}
+	}
+}
+
+func TestSharedQuotaConcurrentStaleReaders(t *testing.T) {
+	available := fixtureLimits(t)
+	available.Groups[1].Buckets[0].Disabled = true
+	stubLimits(t, available, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	_, _, _ = currentLimits(cfg)
+	limits := fixtureLimits(t)
+	calls := 0
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		calls++
+		return limits, nil
+	}
+	noteAccountCooldownFromError(cfg.AccountHome, pError("agy_rate_limit", "quota", 429))
+	results := make(chan error, 16)
+	for range cap(results) {
+		go func() { results <- checkModelLimits(cfg, "gpt-oss-120b-low") }()
+	}
+	for range cap(results) {
+		if err := <-results; err == nil {
+			t.Error("stale positive quota let generation through")
+		}
+	}
+	if calls != 1 {
+		t.Errorf("got %d refreshes, want 1", calls)
+	}
+}
+
+func TestRateLimitInvalidatesBothProcessHomeSnapshots(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	other := t.TempDir()
+	stubLimits(t, agyLimits{}, nil)
+	calls := map[string]int{}
+	fetchLimitsFunc = func(cfg pluginConfig) (agyLimits, error) {
+		calls[cfg.AccountHome]++
+		return agyLimits{Description: cfg.AccountHome}, nil
+	}
+	check := func(want int) {
+		t.Helper()
+		for _, key := range []string{"", home, other} {
+			cfg := defaultConfig()
+			cfg.AccountHome = key
+			limits, _, err := currentLimits(cfg)
+			if err != nil || limits == nil || limits.Description != key {
+				t.Fatalf("wrong snapshot for %q: %+v, %v", key, limits, err)
+			}
+		}
+		if calls[""] != want || calls[home] != want || calls[other] != 1 {
+			t.Fatalf("want %d probes per process-home scope and 1 unrelated, got %v", want, calls)
+		}
+	}
+	check(1)
+	for i, source := range []string{"", home} {
+		noteAccountCooldownFromError(source, pError("agy_rate_limit", "quota", 429))
+		check(i + 2)
 	}
 }

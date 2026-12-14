@@ -333,8 +333,8 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `sandbox` | `false` | Adds Antigravity's `--sandbox` flag. |
 | `reasoning_effort` | empty | Default reasoning effort passed to `--effort` (`low`, `medium`, `high`, `xhigh`, `max`). |
 | `limits_tracking` | `true` | Track Antigravity usage limits by running `agy usage --json` (no tokens consumed). |
-| `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). Limits are also refreshed after any quota error. |
-| `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting `agy`. Off by default because paid plans may continue on AI credits after a limit is reached. |
+| `limits_refresh_interval` | `1m` | How long cached limits stay fresh (minimum `10s`). A generation rate-limit error marks only that account for refresh on the next lookup. |
+| `enforce_limits` | `false` | Reject requests with HTTP 429 (`agy_quota_exhausted`, retryable) when the model's quota group is known to be exhausted, without starting generation. Off by default because paid plans may continue on AI credits after a limit is reached. |
 | `model_api_max_retries` | unset | Inherits `AGY_CLI_MODEL_API_MAX_RETRIES` unless explicitly configured. Setting `0` disables internal retries. |
 | `auto_disable_tos` | `false` | For a structured `TOS_VIOLATION` or `SERVICE_SUSPENDED` rejection, ask the host to disable matching `agy` auth for the explicit account `home`. Return `agy_tos_disabled` (retryable HTTP 503) only after confirming that at least one matching record exists and none remain enabled. Otherwise return the original `tos_violation` (HTTP 403). In streaming mode, the host can retry within the same request only before the first chunk, including a keepalive. Plain-text banners and eligibility rejections do not disable credentials. |
 | `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns `agy_license_unavailable` (retryable HTTP 503, 30-second cooldown) by default. Set to `true` to return a non-retryable HTTP 403 instead. Despite the setting name, neither result disables the credential, regardless of `auto_disable_tos`. |
@@ -381,6 +381,10 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
 - **CLIProxyAPI quota API** — the plugin implements the `quota_provider` capability (`quota.fetch`), so the host's `/v0/management/quota/*` and `/v0/management/plugins/cliproxy-antigravity/quota` endpoints work for any auth record whose provider is `agy` (they require an `auth_index`).
 
 If `agy usage` reports that the account must be verified, quota refresh returns the non-retryable `agy_validation_required` plugin error instead of stale quota. The message includes the Google verification link if `agy` supplies a valid one. This does not disable the account or change chat handling. How this error appears in the native panel is up to the CLIProxyAPI host and UI.
+
+With both `limits_tracking` and `enforce_limits` enabled, ACP and print requests (streaming or not) check quota before generation. The plugin matches the native model against the explicit `Models within this group:` list, ignoring known effort and thinking suffixes. A zero remaining fraction in an enabled bucket with a future reset blocks every listed model for that account. Unknown or ambiguous models and prefix-only matches are not blocked. A generic 429 or capacity error alone cannot establish group exhaustion.
+
+On a cold or stale cache, requests wait up to 750 ms for a shared usage probe. If the probe is slow or fails, the plugin uses the last known limits until their reset, or allows generation if it has no confirmed exhaustion. A slow probe continues in the background. A successful refresh replaces the previous limits, so recovery can take effect before reset.
 
 Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antigravity's own error report, so CLIProxyAPI can cool down and retry correctly. When `enforce_limits` rejects a request, the error also carries `retry_after_seconds` until the bucket resets, which CLIProxyAPI turns into a `Retry-After` header.
 
