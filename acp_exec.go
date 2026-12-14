@@ -207,12 +207,13 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 		}
 		// When nothing can be dropped far enough, applyPromptLimit stages the untrimmed prompt below.
 	}
-	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false); err != nil {
-		releaseMediaRefs(mediaPathsFromBlocks(attachments))
+	paths := mediaPathsFromBlocks(attachments)
+	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false, paths); err != nil {
+		releaseMediaRefs(paths)
 		return nil, nil, err
 	}
 	blocks := []acpPromptBlock{{"type": "text", "text": prompt}}
-	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), nil
+	return append(blocks, attachments...), paths, nil
 }
 
 // trimMiddleForACP fits a full ACP prompt under limit by dropping the oldest messages after the
@@ -322,6 +323,14 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	// NOT_FOUND is classified only as an exact standalone banner, so release
+	// the hold as soon as non-space text follows it.
+	if strings.HasPrefix(agyNotFoundBanner, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, agyNotFoundBanner); ok {
+		return strings.TrimSpace(after) == ""
+	}
 	for _, prefix := range [...]string{
 		"no capacity available for model ",
 		"our servers are experiencing high traffic",
