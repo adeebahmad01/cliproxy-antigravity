@@ -305,6 +305,15 @@ func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 	var attachments []acpPromptBlock
 	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	if err == nil {
+		// A reused session was opened under the no-file-access policy, so a follow-up
+		// that links media must grant reading exactly those staged files.
+		if paths := mediaPathsFromBlocks(attachments); len(paths) > 0 {
+			var b strings.Builder
+			b.WriteString(bridgePolicy(false, true, p.opts.WebSearch))
+			writeAttachmentPaths(&b, "Staged attachments:", paths)
+			b.WriteByte('\n')
+			note = b.String() + note
+		}
 		text, err = p.applyPromptLimit(note+text, len(p.messages)-(last+1), true)
 	}
 	if err != nil {

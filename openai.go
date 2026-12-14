@@ -206,7 +206,20 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	prefix := func() string {
-		media := mediaRefs != nil && len(*mediaRefs) > 0
+		// Print mode stages media into mediaRefs; ACP mode links it as resource_link
+		// attachments. Either way the model must be allowed to read those files.
+		var mediaPaths []string
+		if mediaRefs != nil {
+			mediaPaths = append(mediaPaths, *mediaRefs...)
+		}
+		if attachments != nil {
+			for _, p := range mediaPathsFromBlocks(*attachments) {
+				if !slices.Contains(mediaPaths, p) {
+					mediaPaths = append(mediaPaths, p)
+				}
+			}
+		}
+		media := len(mediaPaths) > 0
 		var b strings.Builder
 		if convID == "" {
 			b.WriteString(bridgePreamble(staged, media, req.WebSearch))
@@ -216,7 +229,7 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 			b.WriteString(webSearchTurnNote)
 		}
 		if media {
-			writeAttachmentPaths(&b, "Staged attachments:", *mediaRefs)
+			writeAttachmentPaths(&b, "Staged attachments:", mediaPaths)
 			b.WriteByte('\n')
 		}
 		return b.String()
