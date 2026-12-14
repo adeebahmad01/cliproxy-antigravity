@@ -330,8 +330,16 @@ func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 
 // retryKey fingerprints a whole submitted transcript for a session kept after an empty reply. The
 // scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+// The new turn's content is also hashed verbatim: convKey drops whitespace so echoed replies match,
+// but a whitespace-only edit to the unanswered turn is a different request and must not reuse it.
 func retryKey(scope string, tools []json.RawMessage, messages []chatMessage) string {
-	return convKey(scope+"\x00empty-retry", tools, messages)
+	h := sha256.New()
+	h.Write([]byte(convKey(scope+"\x00empty-retry", tools, messages)))
+	for _, m := range messages[lastAssistantIndex(messages)+1:] {
+		h.Write([]byte{0})
+		h.Write([]byte(canonContent(m.Content)))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
