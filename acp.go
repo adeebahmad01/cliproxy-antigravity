@@ -1115,6 +1115,22 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	ctx, cancel := context.WithTimeout(parentCtx, commandTimeout(cfg))
 	defer cancel()
 
+	// Reserve the successful initial worker before its per-turn release can
+	// trigger eviction. Failed attempts retain nothing across a full replay.
+	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+		var held *acpClient
+		opts.holdForRepair = func(c *acpClient) {
+			c.busy.Add(1)
+			held = c
+		}
+		defer func() {
+			if held != nil {
+				held.busy.Add(-1)
+				trimACPAfterWork()
+			}
+		}()
+	}
+
 	emitted := false
 	wrapped := func(u acpUpdate) error {
 		if onUpdate == nil {
@@ -1148,6 +1164,10 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, fullErr
 		}
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+	}
+	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+		opts.holdForRepair = nil
+		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
@@ -1214,6 +1234,9 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		return result, nil, err, retryable
 	}
 	c.unregister(sessionID)
+	if opts.holdForRepair != nil {
+		opts.holdForRepair(c)
+	}
 	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
 }
 
