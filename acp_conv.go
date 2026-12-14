@@ -161,6 +161,7 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
+	canRepair func() bool // Streaming only: false after answer text is sent.
 	full      []acpPromptBlock
 	hasFull   bool
 	follow    []acpPromptBlock

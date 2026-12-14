@@ -126,6 +126,7 @@ plugins:
       workdir: "/absolute/path/to/your/project"
       mode: "print" # print (default) or acp
       acp_max_workers: 0 # 0 = one resident per account (no cap)
+      tool_call_repair_attempts: 2 # ACP only; 0 disables repair
       print_timeout: "30m"
       dangerously_skip_permissions: false
       sandbox: false
@@ -345,6 +346,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `acp_defer_stream_start` | `false` | In ACP streams, delay keepalives and buffer initial reasoning until the first answer text or a validated tool call. This lets CLIProxyAPI retry eligible errors (e.g. quota, capacity or malformed tool calls) before any payload is sent. Above 64 KiB of reasoning, normal streaming resumes. No plugin-side retries are added. Host retry limits and account availability still apply. Allow enough client/proxy idle time for a silent first turn and retries. |
 | `stream_keepalive_interval` | `15s` | Optional duration (minimum `15s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
 | `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home and reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache). Requests with a `conversation_id` or a video attachment in the current turn use `print` mode. Audio and document attachments can stay on ACP as resource links. |
+| `tool_call_repair_attempts` | `2` | Extra same-session ACP turns for rejected tool calls before any answer text or calls have been sent (0–5). Uses the original timeout. Only a parsed tool call can replace the rejected reply. Additional turns can incur token charges. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |

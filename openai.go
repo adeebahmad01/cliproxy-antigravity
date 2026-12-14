@@ -861,6 +861,10 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 // decodeToolReply separates rejected tool attempts from ordinary text without
 // exposing arguments in either logs or the client error.
 func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
+	return decodeToolReplyReason(response, tools, nil)
+}
+
+func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]openAIToolCall, bool, error) {
 	names := toolNamesFromSpecs(tools)
 	calls, reason := parseToolCallsWithReason(response, tools, names)
 	if len(calls) > 0 || len(names) == 0 {
@@ -878,6 +882,9 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				if rejection != nil {
+					*rejection = reason
+				}
 				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
 				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}

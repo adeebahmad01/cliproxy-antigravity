@@ -441,6 +441,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
+	plan.canRepair = func() bool { return emittedLen == 0 }
 	result, conv, err := runACP(
 		acpCtx,
 		cfg,
