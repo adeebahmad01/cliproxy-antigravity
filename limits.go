@@ -236,7 +236,10 @@ type limitsCache struct {
 	binaryPath string
 	lastErr    error
 	stale      bool
-	refreshing chan struct{}
+	// invalidated stays set from markAccountLimitsStale until a probe that
+	// started afterwards finishes, so enforcement keeps waiting for it.
+	invalidated bool
+	refreshing  chan struct{}
 }
 
 // limitsState holds one cache per account home ("" is the CLIProxyAPI process HOME).
@@ -311,6 +314,7 @@ func (c *limitsCache) refreshLocked(cfg pluginConfig) chan struct{} {
 		c.binaryPath = cfg.BinaryPath
 		c.fetchedAt = time.Now()
 		c.lastErr = err
+		c.invalidated = c.stale
 		c.refreshing = nil
 		close(done)
 	}()
@@ -326,7 +330,7 @@ func lookupLimits(cfg pluginConfig, wait time.Duration) (*agyLimits, time.Time, 
 	defer c.Unlock()
 	// Only a cold or invalidated cache is worth blocking for. A snapshot that
 	// merely aged past the refresh interval is served while it refreshes.
-	if wait > 0 && c.limits != nil && !c.stale && c.binaryPath == cfg.BinaryPath {
+	if wait > 0 && c.limits != nil && !c.stale && !c.invalidated && c.binaryPath == cfg.BinaryPath {
 		wait = 0
 	}
 refresh:
