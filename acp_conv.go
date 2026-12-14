@@ -161,6 +161,7 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
+	canRepair func() bool // Streaming only: false after answer text is sent.
 	full      []acpPromptBlock
 	hasFull   bool
 	follow    []acpPromptBlock
@@ -209,7 +210,7 @@ func (p *acpPlan) release() {
 }
 
 // applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
-func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (string, error) {
+func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool, paths []string) (string, error) {
 	limit := p.cfg.MaxPromptBytes
 	if limit <= 0 || len(text) <= limit {
 		return text, nil
@@ -222,7 +223,7 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (st
 		log.Printf("cliproxy-antigravity: rejecting oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
 		return "", promptTooLargeErrorWithContext(len(text), limit, messages, tools)
 	}
-	if !followUp {
+	if !followUp || len(paths) > 0 {
 		text = withStagedPreamble(text)
 	}
 	path, err := writePromptFile(text)
@@ -233,9 +234,9 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool) (st
 	p.stagedBytes = len(text)
 	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
 	if followUp {
-		return followUpHandoffPrompt(path, text, tools > 0), nil
+		return followUpHandoffPrompt(path, text, tools > 0, paths...), nil
 	}
-	return fileHandoffPromptFor(path, text, tools > 0), nil
+	return fileHandoffPromptFor(path, text, tools > 0, paths...), nil
 }
 
 func convScope(cfg pluginConfig, opts agyOptions) string {
@@ -305,7 +306,17 @@ func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 	var attachments []acpPromptBlock
 	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	if err == nil {
-		text, err = p.applyPromptLimit(note+text, len(p.messages)-(last+1), true)
+		// A reused session was opened under the no-file-access policy, so a follow-up
+		// that links media must grant reading exactly those staged files.
+		paths := mediaPathsFromBlocks(attachments)
+		if len(paths) > 0 {
+			var b strings.Builder
+			b.WriteString(bridgePolicy(false, true, p.opts.WebSearch))
+			writeAttachmentPaths(&b, "Staged attachments:", paths)
+			b.WriteByte('\n')
+			note = b.String() + note
+		}
+		text, err = p.applyPromptLimit(note+text, len(p.messages)-(last+1), true, paths)
 	}
 	if err != nil {
 		releaseMediaRefs(mediaPathsFromBlocks(attachments))
@@ -319,8 +330,16 @@ func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 
 // retryKey fingerprints a whole submitted transcript for a session kept after an empty reply. The
 // scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+// The new turn's content is also hashed verbatim: convKey drops whitespace so echoed replies match,
+// but a whitespace-only edit to the unanswered turn is a different request and must not reuse it.
 func retryKey(scope string, tools []json.RawMessage, messages []chatMessage) string {
-	return convKey(scope+"\x00empty-retry", tools, messages)
+	h := sha256.New()
+	h.Write([]byte(convKey(scope+"\x00empty-retry", tools, messages)))
+	for _, m := range messages[lastAssistantIndex(messages)+1:] {
+		h.Write([]byte{0})
+		h.Write([]byte(canonContent(m.Content)))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
@@ -412,17 +431,21 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 }
 
 // followUpHandoffPrompt is sent on a reused session, which already holds the tool contract and history.
-func followUpHandoffPrompt(path, staged string, hasTools bool) string {
+func followUpHandoffPrompt(path, staged string, hasTools bool, mediaPaths ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "READ THIS FIRST: the next messages of this conversation (%d bytes) are stored in the file %s .\n", len(staged), path)
-	writeReadPlan(&b, path, staged)
-	b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
+	writeReadPlan(&b, path, staged, mediaPaths)
+	if len(mediaPaths) == 0 {
+		b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
+	} else {
+		b.WriteString("Only this request file and the listed attachments are exceptions to the earlier file restriction for this turn.\n")
+	}
 	if hasTools {
 		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the <function_calls> block as instructed earlier.\n")
 	} else {
 		b.WriteString("Then continue the conversation from those messages and answer directly without leaving the reply empty.\n")
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	writeHandoffRestriction(&b, mediaPaths)
 	return b.String()
 }
 

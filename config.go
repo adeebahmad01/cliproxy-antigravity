@@ -37,9 +37,10 @@ type pluginConfig struct {
 	ACPDeferStreamStart     bool
 	Mode                    string
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
-	ACPMaxWorkers       int
-	ConvDebugFile       string
-	StripClientMetadata bool
+	ACPMaxWorkers          int
+	ToolCallRepairAttempts int
+	ConvDebugFile          string
+	StripClientMetadata    bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
 	// are usually single prompts. ACPSessionCacheSize caps the stored sessions.
@@ -53,10 +54,11 @@ type pluginConfig struct {
 
 func defaultConfig() pluginConfig {
 	return pluginConfig{
-		BinaryPath:            "agy",
-		PrintTimeout:          "30m",
-		LimitsTracking:        true,
-		LimitsRefreshInterval: "1m",
+		BinaryPath:             "agy",
+		ToolCallRepairAttempts: 2,
+		PrintTimeout:           "30m",
+		LimitsTracking:         true,
+		LimitsRefreshInterval:  "1m",
 
 		MaxPromptBytes:          defaultMaxPromptBytes,
 		MaxPromptAction:         promptActionStage,
@@ -76,7 +78,7 @@ const (
 	promptActionTrim       = "trim"
 	defaultMaxPromptBytes  = 150000
 	defaultStreamKeepalive = "15s"
-	minStreamKeepalive     = 15 * time.Second
+	minStreamKeepalive     = 2 * time.Second
 	// The previous fixed ACP session reuse values, kept as defaults.
 	defaultACPSessionIdleTTL   = 30 * time.Minute
 	defaultACPSessionCacheSize = 256
@@ -466,7 +468,7 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			if d == 0 {
 				cfg.StreamKeepaliveInterval = ""
 			} else if d < minStreamKeepalive {
-				return pluginConfig{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 15s (or 0s to disable)", lineNo+1, value)
+				return pluginConfig{}, fmt.Errorf("line %d: invalid stream_keepalive_interval %q: must be at least 2s (or 0s to disable)", lineNo+1, value)
 			} else {
 				cfg.StreamKeepaliveInterval = value
 			}
@@ -482,6 +484,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: acp_defer_stream_start must be true or false", lineNo+1)
 			}
 			cfg.ACPDeferStreamStart = parsed
+		case "tool_call_repair_attempts":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 || parsed > 5 {
+				return pluginConfig{}, fmt.Errorf("line %d: tool_call_repair_attempts must be an integer from 0 to 5", lineNo+1)
+			}
+			cfg.ToolCallRepairAttempts = parsed
 		case "acp_max_workers":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed < 0 {

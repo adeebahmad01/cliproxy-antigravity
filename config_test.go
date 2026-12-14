@@ -278,7 +278,7 @@ stream_keepalive_interval: 15s
 		"max_prompt_bytes: -1\n",
 		"max_prompt_bytes: 1024\n",
 		"max_prompt_action: drop\n",
-		"stream_keepalive_interval: 10s\n",
+		"stream_keepalive_interval: 1s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
 		"acp_defer_stream_start: nope\n",
