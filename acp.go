@@ -1236,8 +1236,11 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
-	if ctx.Err() != nil {
-		return agyResult{}, ctx.Err(), false
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return agyResult{}, errACPClientGone, false
+		}
+		return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 	}
 	rpcCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
