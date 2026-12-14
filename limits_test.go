@@ -392,6 +392,32 @@ func TestSharedQuotaBoundedColdProbe(t *testing.T) {
 	}
 }
 
+func TestSharedQuotaAgedCacheDoesNotWait(t *testing.T) {
+	limits := fixtureLimits(t)
+	stubLimits(t, limits, nil)
+	cfg := defaultConfig()
+	cfg.EnforceLimits = true
+	_, _, _ = currentLimits(cfg)
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	c.fetchedAt = time.Now().Add(-2 * limitsRefreshInterval(cfg))
+	c.Unlock()
+	release := make(chan struct{})
+	defer close(release)
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		<-release
+		return limits, nil
+	}
+	start := time.Now()
+	err := checkModelLimits(cfg, "gpt-oss-120b-high")
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Errorf("aged cache waited %s for refresh", elapsed)
+	}
+	if err == nil {
+		t.Error("aged cache ignored known exhaustion")
+	}
+}
+
 func TestSharedQuotaInvalidBucket(t *testing.T) {
 	negative := -1.0
 	for _, b := range []agyLimitBucket{

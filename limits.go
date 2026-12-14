@@ -324,6 +324,11 @@ func lookupLimits(cfg pluginConfig, wait time.Duration) (*agyLimits, time.Time, 
 	var timeout <-chan time.Time
 	c.Lock()
 	defer c.Unlock()
+	// Only a cold or invalidated cache is worth blocking for. A snapshot that
+	// merely aged past the refresh interval is served while it refreshes.
+	if wait > 0 && c.limits != nil && !c.stale && c.binaryPath == cfg.BinaryPath {
+		wait = 0
+	}
 refresh:
 	for attempts := 0; attempts < 2 && (c.refreshing != nil || c.needsRefreshLocked(cfg)); attempts++ {
 		done := c.refreshLocked(cfg)
