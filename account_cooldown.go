@@ -138,12 +138,23 @@ func noteAccountCooldownFromError(home string, err error) {
 		return
 	}
 	var pe *pluginError
-	if !errors.As(err, &pe) || !pe.Retryable {
+	if !errors.As(err, &pe) {
 		return
 	}
-	switch pe.Code {
-	case "agy_license_unavailable":
-	default:
+	if pe.Code == "agy_rate_limit" {
+		markAccountLimitsStale(pluginConfig{AccountHome: home})
+		// Explicit HOME can isolate the keyring. Invalidate both views of
+		// the process home without sharing their credentials or snapshots.
+		if processHome, err := os.UserHomeDir(); err == nil && processHome != "" {
+			if home == "" {
+				markAccountLimitsStale(pluginConfig{AccountHome: filepath.Clean(processHome)})
+			} else if filepath.Clean(home) == filepath.Clean(processHome) {
+				markAccountLimitsStale(pluginConfig{})
+			}
+		}
+		return
+	}
+	if !pe.Retryable || pe.Code != "agy_license_unavailable" {
 		return
 	}
 	d := time.Duration(pe.RetryAfterSeconds) * time.Second

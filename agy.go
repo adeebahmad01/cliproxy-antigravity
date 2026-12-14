@@ -1535,7 +1535,6 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			}
 			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
-			markLimitsStale()
 			// Structured quota errors still carry the reset wording; attach it as
 			// the cooldown so the host rests this credential until the quota renews
 			// instead of retrying a dead account on every request.
@@ -1563,7 +1562,6 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 	case !hasStructured && agyAccountNotEligible(msg):
 		return agyAccountNotEligibleError(msg)
 	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"):
-		markLimitsStale()
 		// An exhausted individual quota can report days until reset; cool the
 		// credential until then so every request does not retry a dead account.
 		if reset := agyQuotaReset(msg); reset > 0 {

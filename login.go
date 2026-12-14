@@ -599,6 +599,7 @@ func markAccountLimitsStale(cfg pluginConfig) {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	c.stale = true
+	c.invalidated = true
 	c.Unlock()
 }
 
