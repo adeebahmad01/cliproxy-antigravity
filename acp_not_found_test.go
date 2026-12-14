@@ -16,6 +16,9 @@ func TestACPNotFoundBanner(t *testing.T) {
 				break
 			}
 		}
+		if streamHeldForLeadingBanner(text+"This is an example.", 0) {
+			t.Errorf("held trailing explanation after %q", text)
+		}
 		_, err := acpTurnResult("test", text, agyUsage{})
 		pe := asPluginError(err)
 		if pe.Code != "agy_upstream_not_found" || pe.HTTPStatus != 502 || !pe.Retryable {
