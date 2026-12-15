@@ -63,6 +63,9 @@ func TestTOSFailoverPolicy(t *testing.T) {
 	}{
 		{"tos", "failed", `AGY_ERROR: {"reason":"TOS_VIOLATION","status":"PERMISSION_DENIED"}`, agyTOSDisabledCode, 503, 1, true, false},
 		{"suspension", "failed", `AGY_ERROR: {"reason":"SERVICE_SUSPENDED","error_code":403}`, agyTOSDisabledCode, 503, 1, true, false},
+		{"contact support", "failed", `AGY_ERROR: {"reason":"TOS_VIOLATION_CONTACT_SUPPORT","status":"PERMISSION_DENIED"}`, agyTOSDisabledCode, 503, 1, true, false},
+		{"workspace contact support", "failed", `AGY_ERROR: {"reason":"WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT","error_code":403}`, agyTOSDisabledCode, 503, 1, true, false},
+		{"near miss reason", "failed", `AGY_ERROR: {"reason":"TOS_VIOLATION_PENDING","status":"PERMISSION_DENIED"}`, "agy_permission_denied", 403, 0, true, true},
 		{"opt out", "failed", `AGY_ERROR: {"reason":"TOS_VIOLATION"}`, "agy_permission_denied", 403, 0, false, true},
 		{"text", testTOSBanner, "", "agy_permission_denied", 403, 0, true, true},
 		{"bare reason", "SERVICE_SUSPENDED", "", "agy_permission_denied", 403, 0, true, true},
@@ -87,6 +90,39 @@ func TestTOSFailoverPolicy(t *testing.T) {
 			disabled := tc.code == agyTOSDisabledCode
 			if (len(*saves) > 0) != disabled || isDisabledAgyAuth(raw, cfg.AccountHome) != disabled || !strings.Contains(string(raw), `"extra":"keep me"`) {
 				t.Fatalf("saves = %v, auth = %s", *saves, raw)
+			}
+		})
+	}
+}
+
+// A text-only banner never disables the account, but with auto_disable_tos on
+// the error must say that the operator has to review it (#91).
+func TestTOSFailoverTextBannerFlagsManualReview(t *testing.T) {
+	const banner = "⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product. Submit Appeal: https://antigravity.google.com/appeal"
+	for _, tc := range []struct {
+		name, msg, stderr string
+		autoDisable, note bool
+	}{
+		{"text banner", banner, "", true, true},
+		{"structured banner without reason", "failed", `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":` + string(mustJSON(t, banner)) + `}`, true, true},
+		{"opted out", banner, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.AccountHome = t.TempDir()
+			cfg.AutoDisableTOS = tc.autoDisable
+			path, saves := setupTOSAuth(t, cfg)
+			got := classifyAgyErrorForAccount(cfg, errors.New(tc.msg), tc.stderr)
+			expectTOSResult(t, got, "agy_permission_denied", 403, 0)
+			if msg := asPluginError(got).Message; strings.Contains(msg, agyTOSManualReviewNote) != tc.note {
+				t.Fatalf("message = %q, want manual review note = %t", msg, tc.note)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(*saves) != 0 || isDisabledAgyAuth(raw, cfg.AccountHome) {
+				t.Fatalf("text banner disabled the auth: saves = %v, auth = %s", *saves, raw)
 			}
 		})
 	}
@@ -372,6 +408,7 @@ func TestTOSFailoverACP(t *testing.T) {
 			licenseBanner             bool
 		}{
 			{"structured", "request denied", `{"reason":"SERVICE_SUSPENDED"}`, agyTOSDisabledCode, 503, 1, false},
+			{"contact support reason", "request denied", `{"reason":"TOS_VIOLATION_CONTACT_SUPPORT","status":"PERMISSION_DENIED"}`, agyTOSDisabledCode, 503, 1, false},
 			{"text only", testTOSBanner, `null`, "agy_permission_denied", 403, 0, false},
 			{"quoted JSON", testTOSBanner, `"{\"reason\":\"TOS_VIOLATION\"}"`, "agy_permission_denied", 403, 0, false},
 			{"license", testLicenseBanner, `{"reason":"TOS_VIOLATION"}`, "agy_license_unavailable", 403, 0, false},

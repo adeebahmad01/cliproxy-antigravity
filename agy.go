@@ -1407,10 +1407,12 @@ func agyLicenseUnavailable(msg string) bool {
 }
 
 // isAgyTOSReason reports whether an upstream policy reason means the account
-// has been deactivated for a Terms of Service violation.
+// has been deactivated for a Terms of Service violation. The *_CONTACT_SUPPORT
+// values are the reason codes the agy CLI itself recognizes (#91).
 func isAgyTOSReason(reason string) bool {
 	switch strings.ToUpper(strings.TrimSpace(reason)) {
-	case "TOS_VIOLATION", "SERVICE_SUSPENDED":
+	case "TOS_VIOLATION", "SERVICE_SUSPENDED",
+		"TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
 		return true
 	}
 	return false
@@ -1430,6 +1432,24 @@ func agyTOSViolationError(msg string, autoDisable bool) error {
 		return pError(tosViolationCode, msg, http.StatusForbidden)
 	}
 	return pError("agy_permission_denied", msg, http.StatusForbidden)
+}
+
+// unconfirmedTOSError marks a ToS banner that carried no structured reason.
+// It never authorizes a disable; it only lets the caller flag manual review.
+type unconfirmedTOSError struct{ error }
+
+func (e *unconfirmedTOSError) Unwrap() error { return e.error }
+
+const agyTOSManualReviewNote = " (auto_disable_tos: no structured suspension reason was returned, so this account was left enabled; review and disable it manually)"
+
+// agyUnconfirmedTOSError reports a text-only ToS banner. Banner text is not
+// evidence for a permanent disable, so with auto_disable_tos on, the message
+// says that the operator must act instead.
+func agyUnconfirmedTOSError(msg string) error {
+	if currentConfig().AutoDisableTOS {
+		msg = nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation") + agyTOSManualReviewNote
+	}
+	return &unconfirmedTOSError{agyTOSViolationError(msg, false)}
 }
 
 func agyLicenseUnavailableError(msg string, terminal bool) error {
@@ -1524,7 +1544,7 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			}
 			return classified
 		case agyTOSViolation(structured.ShortError):
-			return agyTOSViolationError(structured.ShortError, false)
+			return agyUnconfirmedTOSError(structured.ShortError)
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the
 			// retryable flag, but do not force a 120s credential cooldown for
@@ -1556,7 +1576,7 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 
 	switch {
 	case !hasStructured && agyTOSViolation(msg):
-		return agyTOSViolationError(msg, false)
+		return agyUnconfirmedTOSError(msg)
 	case !hasStructured && agyLicenseUnavailable(msg):
 		return agyLicenseUnavailableError(msg, currentConfig().AutoDisableInvalidLicense)
 	case !hasStructured && agyAccountNotEligible(msg):
