@@ -1426,6 +1426,17 @@ func agyTOSViolation(msg string) bool {
 	return isAgyTOSReason(msg) || (strings.HasPrefix(lower, agyTOsBannerPrefix) && strings.Contains(lower, "terms of service"))
 }
 
+// agyTOSBannerLine returns the first line of msg that is a ToS banner. Error
+// text and stderr are joined, so the banner need not start the message.
+func agyTOSBannerLine(msg string) string {
+	for _, line := range strings.Split(msg, "\n") {
+		if agyTOSViolation(line) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
 func agyTOSViolationError(msg string, autoDisable bool) error {
 	msg = nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation")
 	if autoDisable {
@@ -1545,6 +1556,8 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			return classified
 		case agyTOSViolation(structured.ShortError):
 			return agyUnconfirmedTOSError(structured.ShortError)
+		case agyTOSBannerLine(msg) != "":
+			return agyUnconfirmedTOSError(agyTOSBannerLine(msg))
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the
 			// retryable flag, but do not force a 120s credential cooldown for

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -105,9 +106,14 @@ func TestTOSFailoverTextBannerFlagsManualReview(t *testing.T) {
 	}{
 		{"text banner", banner, "", true, true},
 		{"structured banner without reason", "failed", `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403,"short_error":` + string(mustJSON(t, banner)) + `}`, true, true},
+		{"stderr banner with reasonless AGY_ERROR", "failed", banner + "\n" + `AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403}`, true, true},
 		{"opted out", banner, "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			previousLog := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previousLog) })
 			cfg := defaultConfig()
 			cfg.AccountHome = t.TempDir()
 			cfg.AutoDisableTOS = tc.autoDisable
@@ -116,6 +122,9 @@ func TestTOSFailoverTextBannerFlagsManualReview(t *testing.T) {
 			expectTOSResult(t, got, "agy_permission_denied", 403, 0)
 			if msg := asPluginError(got).Message; strings.Contains(msg, agyTOSManualReviewNote) != tc.note {
 				t.Fatalf("message = %q, want manual review note = %t", msg, tc.note)
+			}
+			if strings.Contains(logs.String(), "left enabled for manual review") != tc.note {
+				t.Fatalf("log = %q, want manual review log = %t", logs.String(), tc.note)
 			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
@@ -446,6 +455,9 @@ func TestTOSFailoverACP(t *testing.T) {
 					_, _, got = executeNonStreamACP(req, cfg, opts)
 				}
 				expectTOSResult(t, got, tc.code, tc.status, tc.delay)
+				if wantNote := strings.HasPrefix(tc.message, "⚠ This service"); strings.Contains(asPluginError(got).Message, agyTOSManualReviewNote) != wantNote {
+					t.Fatalf("message = %q, want manual review note = %t", asPluginError(got).Message, wantNote)
+				}
 				if (len(*saves) > 0) != (tc.code == agyTOSDisabledCode) {
 					t.Fatalf("host saves = %v", *saves)
 				}
