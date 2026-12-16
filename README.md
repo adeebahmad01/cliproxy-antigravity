@@ -328,6 +328,34 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 
 ## Configuration
 
+### Trying the ACP changes together
+
+The following is an **opt-in trial profile**, not a change to the defaults. Merge these fields under `plugins.configs.cliproxy-antigravity` in a test instance:
+
+```yaml
+mode: acp
+acp_defer_stream_start: true
+acp_stream_grace_period: "3s"
+acp_first_response_timeout: "45s"
+acp_small_prompt_timeout: "25s"
+acp_inactivity_timeout: "60s"
+max_prompt_action: stage
+acp_hybrid_staging: true
+acp_reference_repeated_results: true
+acp_repair_jsx_spaces: true
+tool_call_repair_attempts: 2
+# acp_cache_metrics_file: "/absolute/private/directory/acp-cache.jsonl"
+```
+
+- **Streaming:** choose `0s` for the grace period if preserving early failover matters more than showing reasoning. A positive value releases only real upstream reasoning, not a synthetic heartbeat. A tool call is still buffered until parsed. First visible answer, first reasoning and total duration are different measurements.
+- **Timeouts:** the deadlines apply per prompt attempt, not to the whole client request. Progress resets the inactivity deadline, not the overall command timeout. Initial keepalives are held while waiting for first progress. A watchdog timeout requests cancellation and detaches the affected resident from the pool; existing active turns drain before shutdown. Cancellation and close can add time. Replacement attempts can cost quota. Set the three deadlines to `0s` to disable them.
+- **Prompt handling:** hybrid delivery uses the existing private staging directory and permission model. Keep permission checks enabled. Repeated-result references change what the model reads; test literal output and tool quality before broad rollout. No automatic summarization or context trimming is enabled by this profile.
+- **Measurement:** use a private directory and rotate the optional JSONL log externally. The writer skips symlinks, non-regular files and, on Unix, existing files with group/other permissions. These metrics are separate from `conv_debug_file`, which **does** contain message excerpts. A session hit means the plugin sent a continuation, not that the upstream served a cache hit. For a weighted cache rate, divide the sum of cached tokens by the sum of prompt tokens over records with available usage. This is not a quota or cost estimate.
+
+Without the new options, reordered declarations of the same tools can reuse a session, disabled conversation debugging avoids building transcript descriptions, and native print usage includes cache reads in the OpenAI prompt count. The last change may increase reported token totals; it does not cause extra inference.
+
+### Field reference
+
 | Field | Default | Description |
 | --- | --- | --- |
 | `binary_path` | `agy` | Official Antigravity CLI executable or absolute path. |
@@ -351,6 +379,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `tool_call_repair_attempts` | `2` | Extra same-session ACP turns for rejected tool calls before any answer text or calls have been sent (0–5). Uses the original timeout. Only a parsed tool call can replace the rejected reply. Additional turns can incur token charges. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
+| `acp_repair_jsx_spaces` | `false` | With ACP tool repair enabled, try escaping the quotes in literal JSX `{" "}` inside malformed JSON strings in explicitly closed object/array parameters. Reparse the entire batch before accepting it. Other failures use the existing model-assisted repair path. This is not general JSON repair or full JSON Schema validation. |
 | `acp_reference_repeated_results` | `false` | Experimental. Within a single all-text tool result batch on a reused ACP turn (`stage` mode), or on oversized text-only hybrid ACP replays, replace exact duplicate plain-text tool bodies of at least 4096 bytes with references to their first message. Retains all headers, tool calls and original session keys. Changes the model-visible representation; disable for literal transcript reproduction. |
 | `acp_small_prompt_timeout` | `0s` | Optional shorter first-progress deadline for fresh inline text-only prompts up to 120000 bytes when the normal first-response timer is enabled. Does not shorten a warm session, replay, repair or staged request. Zero inherits the normal deadline. |
 | `acp_first_response_timeout` | `0s` | Optional ACP prompt deadline until the first nonblank answer, thought or tool event. Zero disables. Use with deferred streaming to allow failover before sending any payload. |
