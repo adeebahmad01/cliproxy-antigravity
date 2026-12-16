@@ -4,9 +4,11 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-16
+
 ### Fixed
 
-- With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT`, which the agy CLI itself recognizes, now disable the matching auth like `TOS_VIOLATION`. A Terms of Service banner without a structured reason still never disables an account. It now returns an error noting that the account was left enabled for manual review, and logs the account home (#91).
+- With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT`, which the agy CLI itself recognizes, now disable the matching auth like `TOS_VIOLATION`. A Terms of Service banner without a structured reason still never disables an account; with `auto_disable_tos` enabled it now returns an error noting that the account was left enabled for manual review, and logs the account home. With the option off, behaviour is unchanged, including retryable quota errors (#97).
 
 ## [0.15.0] - 2026-12-15
 
