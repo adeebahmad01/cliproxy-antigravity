@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -198,5 +199,29 @@ func TestACPRetryFullReplayIsRecorded(t *testing.T) {
 	}
 	if metric["cache"] != "retry_full_replay" {
 		t.Fatalf("retry metric = %#v", metric)
+	}
+}
+
+func TestMetricsRejectPublicFileAndSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	path := t.TempDir() + "/metrics"
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	appendACPCacheMetric(path, "fresh", nil, nil)
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	appendACPCacheMetric(path+".link", "fresh", nil, nil)
+	if b, err := os.ReadFile(path); err != nil || len(b) != 0 {
+		t.Fatalf("unsafe metrics write: %v", err)
 	}
 }

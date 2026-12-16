@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -50,10 +51,23 @@ func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage, fol
 	}
 	acpCacheMetricsMu.Lock()
 	defer acpCacheMetricsMu.Unlock()
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	// Never append to a link, device or publicly readable log. Check the
+	// opened file too, in case the administrator rotated it between calls.
+	info, err := os.Lstat(path)
+	flags := os.O_APPEND | os.O_WRONLY
+	if os.IsNotExist(err) {
+		flags |= os.O_CREATE | os.O_EXCL
+	} else if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	f, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || (info != nil && !os.SameFile(info, opened)) || (runtime.GOOS != "windows" && opened.Mode().Perm()&0077 != 0) {
+		return
+	}
 	_, _ = f.Write(append(line, '\n'))
 }
