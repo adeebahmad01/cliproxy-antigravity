@@ -1556,7 +1556,7 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			return classified
 		case agyTOSViolation(structured.ShortError):
 			return agyUnconfirmedTOSError(structured.ShortError)
-		case agyTOSBannerLine(msg) != "":
+		case currentConfig().AutoDisableTOS && agyTOSBannerLine(msg) != "":
 			return agyUnconfirmedTOSError(agyTOSBannerLine(msg))
 		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
 			// Keep recognized capacity failures retryable even if agy omits the

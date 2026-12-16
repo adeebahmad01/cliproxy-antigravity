@@ -137,6 +137,43 @@ func TestTOSFailoverTextBannerFlagsManualReview(t *testing.T) {
 	}
 }
 
+// With auto_disable_tos off, a ToS banner in the joined error text must not
+// replace a structured quota error: behaviour is unchanged (#97 review).
+func TestTOSBannerDoesNotReplaceQuotaErrorWhenOptedOut(t *testing.T) {
+	stderr := testTOSBanner + "\n" + `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}`
+	for _, tc := range []struct {
+		name        string
+		autoDisable bool
+		code        string
+		status      int
+		retryable   bool
+	}{
+		{"opted out keeps quota error", false, "agy_rate_limit", 429, true},
+		{"opted in flags manual review", true, "agy_permission_denied", 403, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.AccountHome = t.TempDir()
+			cfg.AutoDisableTOS = tc.autoDisable
+			path, saves := setupTOSAuth(t, cfg)
+			got := asPluginError(classifyAgyErrorForAccount(cfg, errors.New("failed"), stderr))
+			if got.Code != tc.code || got.HTTPStatus != tc.status || got.Retryable != tc.retryable {
+				t.Fatalf("error = %+v, want %s/%d retryable=%t", got, tc.code, tc.status, tc.retryable)
+			}
+			if strings.Contains(got.Message, agyTOSManualReviewNote) != tc.autoDisable {
+				t.Fatalf("message = %q, want manual review note = %t", got.Message, tc.autoDisable)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(*saves) != 0 || isDisabledAgyAuth(raw, cfg.AccountHome) {
+				t.Fatalf("banner disabled the auth: saves = %v, auth = %s", *saves, raw)
+			}
+		})
+	}
+}
+
 func TestTOSFailoverAuthSelection(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.AutoDisableTOS = true
