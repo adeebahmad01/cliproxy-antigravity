@@ -27,8 +27,16 @@ type hostAuthSaveRequest struct {
 }
 
 func handleTOSFailover(home string, err error) error {
+	if !currentConfig().AutoDisableTOS {
+		return err
+	}
+	var unconfirmed *unconfirmedTOSError
+	if errors.As(err, &unconfirmed) {
+		log.Printf("cliproxy-antigravity: ToS failover: account home %q returned a Terms of Service banner without a structured suspension reason; left enabled for manual review", home)
+		return err
+	}
 	var violation *structuredTOSError
-	if !errors.As(err, &violation) || !currentConfig().AutoDisableTOS {
+	if !errors.As(err, &violation) {
 		return err
 	}
 	disabled, saveErr := disableAgyAuthForHome(currentAuthDir(), home)
