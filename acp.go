@@ -1235,10 +1235,10 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	}
 
 	sink := c.register(sessionID)
-	if onPromptStart != nil {
+	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
+	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace)
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
@@ -1385,6 +1385,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				if errors.Is(ctx.Err(), context.Canceled) {
 					return agyResult{}, disconnect, false
 				}
+				c.retireAfterStall()
 				log.Printf("cliproxy-antigravity: ACP %s timeout", watch.phase)
 				return agyResult{}, pRetryableError("agy_timeout", "Antigravity ACP "+watch.phase+" timeout", http.StatusGatewayTimeout), false
 			}

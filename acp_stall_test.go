@@ -21,7 +21,7 @@ func TestACPProgressGuard(t *testing.T) {
         partial) update agent_message_chunk '<function_calls>'; sleep 0.35 ;;
         thought) update agent_thought_chunk planning; sleep 0.35 ;;
         progress) for i in 1 2 3 4 5; do update agent_message_chunk x; sleep 0.06; done ;;
-        tool) for i in 1 2 3 4 5; do update tool_call_update pending; sleep 0.06; done ;;
+        tool) for i in 1 2 3 4 5; do update tool_call pending; sleep 0.06; done ;;
         off) sleep 0.35 ;;
       esac
       if [ -n "$ACP_CANCEL_REASON" ]; then`, 1)
@@ -51,6 +51,10 @@ func TestACPProgressGuard(t *testing.T) {
 				conv.client.closeSession(conv.sessionID)
 				return
 			}
+			if worker := livePooledACP(cfg); worker != nil {
+				releaseACPReservation(worker)
+				t.Error("timed out worker still available for reuse")
+			}
 			pe := asPluginError(err)
 			if conv != nil || retry || pe.HTTPStatus != 504 || !pe.Retryable || !strings.Contains(pe.Message, tc.expect) {
 				t.Fatalf("expected %s timeout, got %v", tc.expect, err)
@@ -69,5 +73,28 @@ func TestACPProgressGuardInvalidConfig(t *testing.T) {
 				t.Errorf("accepted %s %s", k, v)
 			}
 		}
+	}
+}
+
+func TestACPSilentStartHoldsKeepalive(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "test@example.com")
+	cfg.ACPFirstResponseTimeout = 100 * time.Millisecond
+	script := strings.Replace(fakeACPAgy, "    session/prompt)", "    session/prompt)\n      sleep 0.3", 1)
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldEmit, oldClose, interval := chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride = oldEmit, oldClose, interval })
+	streamKeepaliveOverride = 5 * time.Millisecond
+	var sent int
+	var failure error
+	chatStreamEmitChunk = func(_ string, raw []byte) error { sent += len(raw); return nil }
+	chatStreamClose = func(_ string, e error) { failure = e }
+	executeStreamACP(rpcExecutorRequest{StreamID: "silent", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`)}, cfg, agyOptions{})
+	if sent != 0 || asPluginError(failure).HTTPStatus != 504 {
+		t.Fatalf("sent %d bytes, error %v", sent, failure)
 	}
 }

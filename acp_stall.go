@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -92,4 +93,24 @@ func (p *acpPlan) firstDeadline(cfg pluginConfig, blocks []acpPromptBlock) time.
 		return normal
 	}
 	return min(normal, cfg.ACPSmallPromptTimeout)
+}
+
+// Detach only the worker that stalled. A replacement may already have been
+// installed, and unrelated active sessions on the same process must drain.
+func (c *acpClient) retireAfterStall() {
+	acpPool.Lock()
+	if acpPool.clients[c.key] != c {
+		acpPool.Unlock()
+		return
+	}
+	delete(acpPool.clients, c.key)
+	acpPool.Unlock()
+	safeGo("retireStalledACP", func() {
+		for c.busy.Load() > 0 && c.alive() {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if c.alive() {
+			c.shutdown(errors.New("agy acp progress timeout"))
+		}
+	})
 }

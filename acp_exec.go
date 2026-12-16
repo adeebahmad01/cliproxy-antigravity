@@ -409,7 +409,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	var streamed strings.Builder
 	graceElapsed := false
 	releaseReasoning := func() error {
-		if !deferred || strings.TrimSpace(thoughts.String()) == "" || streamHeldForLeadingBanner(streamed.String(), 0) && strings.TrimSpace(streamed.String()) != "" {
+		if !deferred || strings.TrimSpace(thoughts.String()) == "" || (streamed.Len() > 0 && streamHeldForLeadingBanner(streamed.String(), 0)) {
 			return nil
 		}
 		if err := flushThoughts(); err != nil {
@@ -425,6 +425,15 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	onUpdate := func(u acpUpdate) error {
+		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.hasSent() {
+			if strings.TrimSpace(u.Text) == "" {
+				if u.Kind == "agent_message_chunk" {
+					streamed.WriteString(u.Text)
+				}
+				return nil
+			}
+			startKeepalive()
+		}
 		if u.Kind == "agent_thought_chunk" {
 			if deferred {
 				const maxDeferredThoughtBytes = 64 << 10
