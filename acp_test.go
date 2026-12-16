@@ -33,6 +33,7 @@ if [ "$1" != "acp" ]; then
 fi
 echo "$$" >> "$ACP_PID_LOG"
 session_n=0
+failed_reused_prompt=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -52,6 +53,15 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *follow*) fail_reused_prompt=1 ;;
+        *) fail_reused_prompt=0 ;;
+      esac
+      if [ "$ACP_TEST_FAIL_REUSED_PROMPT" = "1" ] && [ "$fail_reused_prompt" = "1" ] && [ "$failed_reused_prompt" = "0" ]; then
+        failed_reused_prompt=1
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"session not found"}}\n' "$id"
+        continue
+      fi
       if [ -n "$ACP_CANCEL_REASON" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pending"}}}}\n' "$sid"
         IFS= read -r cancel || exit 1

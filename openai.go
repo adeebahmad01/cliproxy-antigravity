@@ -186,10 +186,10 @@ func currentTurnStart(messages []chatMessage) int {
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
-	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages))
+	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages), nil)
 }
 
-func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, layout *replayLayout) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// The native session already saw the last assistant message, even if
@@ -252,6 +252,10 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	for i, msg := range messages {
+		// Record real message boundaries rather than searching untrusted transcript text.
+		if layout != nil && i > 0 && canonRole(msg.Role) != "tool" {
+			layout.boundaries = append(layout.boundaries, b.Len())
+		}
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
@@ -275,6 +279,9 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.results = append(layout.results, resultSpan{b.Len(), len(content), i + 1})
+			}
 			b.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				b.WriteByte('\n')
@@ -318,7 +325,14 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 	}
 
-	return prefix() + b.String(), nil
+	head := prefix()
+	if layout != nil {
+		layout.head = len(head)
+		for i := range layout.boundaries {
+			layout.boundaries[i] += len(head)
+		}
+	}
+	return head + b.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -850,7 +864,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names)
+				return parseInvokes(body, tools, names, nil)
 			}
 			return nil, "unclosed_wrapper"
 		}
@@ -908,7 +922,7 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 	return *cursor
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -976,6 +990,13 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openA
 				kind = parameterJSONKind(value[0])
 			}
 			valid := json.Valid([]byte(value))
+			if fixes != nil && !valid && !recovered && kinds == kind && (kind == parameterArray || kind == parameterObject) {
+				if fixed, ok := escapeJSXSpace(value); ok {
+					start := valueStart + strings.Index(text[valueStart:valueEnd], value)
+					*fixes = append(*fixes, parameterFix{start, start + len(value), fixed})
+					value, valid = fixed, true
+				}
+			}
 			// Infer a missing delimiter only for a complete JSON container
 			// matching a declared container shape. Do not repair free text,
 			// ambiguous schemas, or truncated JSON.

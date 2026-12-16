@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	lastUsage *acpCacheMetricsUsage
 	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
 	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
 	idleTTL time.Duration
@@ -161,19 +163,21 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair func() bool // Streaming only: false after answer text is sent.
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	canRepair     func() bool // Streaming only: false after answer text is sent.
+	full          []acpPromptBlock
+	hasFull       bool
+	follow        []acpPromptBlock
+	reuse         *acpConv
+	scope         string
+	tools         []json.RawMessage
+	messages      []chatMessage
+	chatReq       chatCompletionRequest
+	opts          agyOptions
+	cfg           pluginConfig
+	debug         string
+	cacheMetric   string
+	followupSaved int
+	mediaRefs     []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
 	stagedBytes int
@@ -263,6 +267,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
+		plan.cacheMetric = "fresh"
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if _, err := plan.ensureFull(); err != nil {
 			return nil, err
@@ -274,6 +279,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
 	if conv := takeConv(rkey); conv != nil {
+		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
 			restoreConv(rkey, conv)
@@ -283,8 +289,15 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
-	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
-		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+	if conv != nil {
+		plan.cacheMetric = "lookup_reuse"
+	} else {
+		plan.cacheMetric = "full_replay"
+	}
+	if plan.debug != "" {
+		convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
+			"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+	}
 	if conv != nil {
 		if err := plan.planFollowUp(conv, last, ""); err != nil {
 			restoreConv(key, conv)
@@ -304,7 +317,11 @@ const emptyRetryNote = "[The previous attempt at this turn ended without a reply
 // planFollowUp continues conv with only the messages after index last, prefixed by note.
 func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 	var attachments []acpPromptBlock
-	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
+	messages := p.messages[last+1:]
+	if p.cfg.ACPReferenceRepeatedResults && len(p.tools) > 0 && note == "" && p.cfg.MaxPromptAction == promptActionStage {
+		messages, p.followupSaved = referenceBatchDuplicates(messages)
+	}
+	text, err := buildFollowUpPrompt(messages, len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	if err == nil {
 		// A reused session was opened under the no-file-access policy, so a follow-up
 		// that links media must grant reading exactly those staged files.
@@ -377,8 +394,10 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
 	key := convKey(p.scope, p.tools, history)
-	convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
-		"scope": p.scope, "msgs": describeMessages(history)})
+	if p.debug != "" {
+		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
+			"scope": p.scope, "msgs": describeMessages(history)})
+	}
 	putConv(key, conv)
 }
 
@@ -458,8 +477,15 @@ func convKey(scope string, tools []json.RawMessage, messages []chatMessage) stri
 		h.Write([]byte{0})
 	}
 	write(scope)
-	for _, t := range tools {
-		write(canonJSON(t))
+	// A client may enumerate the same functions in a different order on each turn.
+	// Sort only the fingerprint, never the prompt or the transcript itself.
+	specs := make([]string, len(tools))
+	for i, t := range tools {
+		specs[i] = canonJSON(t)
+	}
+	sort.Strings(specs)
+	for _, spec := range specs {
+		write(spec)
 	}
 	write("\x1e")
 	for _, m := range messages {
@@ -539,7 +565,9 @@ func canonToolCalls(raw json.RawMessage) []string {
 // canonJSON re-encodes JSON with sorted object keys; invalid JSON is returned trimmed.
 func canonJSON(raw json.RawMessage) string {
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // Schema limits and tool arguments can exceed float64 precision.
+	if !json.Valid(raw) || dec.Decode(&v) != nil {
 		return strings.TrimSpace(string(raw))
 	}
 	out, _ := json.Marshal(v)
