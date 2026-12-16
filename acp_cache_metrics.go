@@ -12,10 +12,16 @@ type acpCacheMetricsUsage struct {
 	CachedReadTokens *int `json:"cachedReadTokens"`
 }
 
+type followupMetric struct {
+	idle         time.Duration
+	previous     *acpCacheMetricsUsage
+	bytes, saved int
+}
+
 var acpCacheMetricsMu sync.Mutex
 
 // appendACPCacheMetric records aggregate ACP cache and token usage without request data.
-func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage) {
+func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage, follow *followupMetric) {
 	if path == "" {
 		return
 	}
@@ -28,6 +34,15 @@ func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage) {
 	if available {
 		event["prompt_tokens"] = *usage.InputTokens + *usage.CachedReadTokens
 		event["cached_tokens"] = *usage.CachedReadTokens
+	}
+	if follow != nil {
+		event["idle_ms"] = follow.idle.Milliseconds()
+		event["followup_bytes"] = follow.bytes
+		event["duplicate_bytes_saved"] = follow.saved
+		if prev := follow.previous; prev != nil && prev.InputTokens != nil && prev.CachedReadTokens != nil {
+			event["previous_prompt_tokens"] = *prev.InputTokens + *prev.CachedReadTokens
+			event["previous_cached_tokens"] = *prev.CachedReadTokens
+		}
 	}
 	line, err := json.Marshal(event)
 	if err != nil {

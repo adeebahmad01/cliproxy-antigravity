@@ -1151,6 +1151,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, err
 		}
 	}
+	var follow *followupMetric
+	if reuse != nil && cfg.ACPCacheMetricsFile != "" && !reuse.lastUsed.IsZero() {
+		follow = &followupMetric{idle: time.Since(reuse.lastUsed), previous: reuse.lastUsage, saved: plan.followupSaved}
+		for _, block := range blocks {
+			if text, ok := block["text"].(string); ok {
+				follow.bytes += len(text)
+			}
+		}
+	}
 	result, conv, err, retryable := runACPWithRetention(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
@@ -1164,6 +1173,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, fullErr
 		}
 		plan.cacheMetric = "retry_full_replay"
+		follow = nil
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
 	}
 	if err == nil && result.Status == "SUCCESS" {
@@ -1171,7 +1181,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if outcome == "" {
 			outcome = "fresh"
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage)
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
 	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
@@ -1245,7 +1255,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if opts.holdForRepair != nil {
 		opts.holdForRepair(c)
 	}
-	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+	return result, &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage}, nil, false
 }
 
 // acpTurnResult converts a completed ACP turn into a plugin result. A leading

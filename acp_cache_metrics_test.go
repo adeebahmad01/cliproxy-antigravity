@@ -27,8 +27,8 @@ func intPointer(v int) *int { return &v }
 
 func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)})
-	appendACPCacheMetric(path, "retry_full_replay", nil)
+	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)}, nil)
+	appendACPCacheMetric(path, "retry_full_replay", nil, nil)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +63,7 @@ func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 
 func TestAppendACPCacheMetricTreatsEmptyUsageAsUnavailable(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{})
+	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{}, nil)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestAppendACPCacheMetricTreatsEmptyUsageAsUnavailable(t *testing.T) {
 
 func TestAppendACPCacheMetricTreatsNullTokenCountsAsUnavailable(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0)})
+	appendACPCacheMetric(path, "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0)}, nil)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestAppendACPCacheMetricTreatsNullTokenCountsAsUnavailable(t *testing.T) {
 
 func TestAppendACPCacheMetricPreservesReportedZeroUsage(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)})
+	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)}, nil)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +152,12 @@ func TestACPSuccessfulTurnsWriteCacheMetrics(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
 		t.Fatal(err)
+	}
+	if _, ok := first["idle_ms"]; ok {
+		t.Fatal("fresh request must not report a previous turn")
+	}
+	if gap, ok := second["idle_ms"].(float64); !ok || gap < 0 || second["followup_bytes"] != float64(6) || second["previous_prompt_tokens"] != float64(15) || second["previous_cached_tokens"] != float64(5) {
+		t.Errorf("missing previous-turn measurements: %v", second)
 	}
 	if second["cache"] != "lookup_reuse" {
 		t.Fatalf("second turn metrics = %#v", second)

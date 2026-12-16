@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -82,4 +83,40 @@ func (l *replayLayout) referenceDuplicates(prompt string) string {
 	b.WriteString(prompt[pos:])
 	log.Printf("cliproxy-antigravity: ACP replay repeated_results=%d saved_bytes=%d", count, saved)
 	return b.String()
+}
+
+// Reference only earlier results in this exact batch. The model may have
+// compacted previous turns, so references across turns would be unsafe.
+func referenceBatchDuplicates(messages []chatMessage) ([]chatMessage, int) {
+	if len(messages) < 2 {
+		return messages, 0
+	}
+	for _, m := range messages {
+		if canonRole(m.Role) != "tool" || m.ToolCallID == "" || len(m.Content) == 0 || m.Content[0] != '"' {
+			return messages, 0
+		}
+	}
+	seen := make(map[string]int, len(messages))
+	saved := 0
+	for i, m := range messages {
+		if len(m.Content) < 4096 {
+			continue
+		}
+		var body string
+		if json.Unmarshal(m.Content, &body) != nil || len(strings.TrimRight(body, "\n")) < 4096 {
+			continue
+		}
+		first, ok := seen[body]
+		if !ok {
+			seen[body] = i + 1
+			continue
+		}
+		ref := fmt.Sprintf("[This output is byte-for-byte identical to tool result %d in this batch. Use that complete output here too.]", first)
+		if saved == 0 {
+			messages = append([]chatMessage(nil), messages...)
+		}
+		messages[i].Content, _ = json.Marshal(ref)
+		saved += len(strings.TrimRight(body, "\n")) - len(ref)
+	}
+	return messages, saved
 }

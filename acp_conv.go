@@ -23,6 +23,7 @@ type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	lastUsage *acpCacheMetricsUsage
 	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
 	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
 	idleTTL time.Duration
@@ -162,20 +163,21 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair   func() bool // Streaming only: false after answer text is sent.
-	full        []acpPromptBlock
-	hasFull     bool
-	follow      []acpPromptBlock
-	reuse       *acpConv
-	scope       string
-	tools       []json.RawMessage
-	messages    []chatMessage
-	chatReq     chatCompletionRequest
-	opts        agyOptions
-	cfg         pluginConfig
-	debug       string
-	cacheMetric string
-	mediaRefs   []string
+	canRepair     func() bool // Streaming only: false after answer text is sent.
+	full          []acpPromptBlock
+	hasFull       bool
+	follow        []acpPromptBlock
+	reuse         *acpConv
+	scope         string
+	tools         []json.RawMessage
+	messages      []chatMessage
+	chatReq       chatCompletionRequest
+	opts          agyOptions
+	cfg           pluginConfig
+	debug         string
+	cacheMetric   string
+	followupSaved int
+	mediaRefs     []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
 	stagedBytes int
@@ -313,7 +315,11 @@ const emptyRetryNote = "[The previous attempt at this turn ended without a reply
 // planFollowUp continues conv with only the messages after index last, prefixed by note.
 func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
 	var attachments []acpPromptBlock
-	text, err := buildFollowUpPrompt(p.messages[last+1:], len(p.tools) > 0, p.cfg.Workdir, &attachments)
+	messages := p.messages[last+1:]
+	if p.cfg.ACPReferenceRepeatedResults && len(p.tools) > 0 && note == "" && p.cfg.MaxPromptAction == promptActionStage {
+		messages, p.followupSaved = referenceBatchDuplicates(messages)
+	}
+	text, err := buildFollowUpPrompt(messages, len(p.tools) > 0, p.cfg.Workdir, &attachments)
 	if err == nil {
 		// A reused session was opened under the no-file-access policy, so a follow-up
 		// that links media must grant reading exactly those staged files.
