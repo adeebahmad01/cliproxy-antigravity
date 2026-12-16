@@ -33,6 +33,7 @@ type pluginConfig struct {
 	// inline prompt truncation cliff); set to 0 to disable.
 	MaxPromptBytes          int
 	MaxPromptAction         string
+	ACPHybridStaging        bool
 	StreamKeepaliveInterval string
 	ACPDeferStreamStart     bool
 	Mode                    string
@@ -501,6 +502,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ConvDebugFile = expandHome(value)
 		case "acp_cache_metrics_file":
 			cfg.ACPCacheMetricsFile = expandHome(value)
+		case "acp_hybrid_staging":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_hybrid_staging must be true or false", lineNo+1)
+			}
+			cfg.ACPHybridStaging = parsed
 		case "strip_client_metadata":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

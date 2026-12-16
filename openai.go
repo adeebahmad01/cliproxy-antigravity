@@ -186,10 +186,10 @@ func currentTurnStart(messages []chatMessage) int {
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
-	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages))
+	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages), nil)
 }
 
-func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int) (string, error) {
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, boundaries *[]int) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// The native session already saw the last assistant message, even if
@@ -252,6 +252,10 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	for i, msg := range messages {
+		// Record real message boundaries rather than searching untrusted transcript text.
+		if boundaries != nil && i > 0 && canonRole(msg.Role) != "tool" {
+			*boundaries = append(*boundaries, b.Len())
+		}
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
@@ -318,7 +322,13 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 	}
 
-	return prefix() + b.String(), nil
+	head := prefix()
+	if boundaries != nil {
+		for i := range *boundaries {
+			(*boundaries)[i] += len(head)
+		}
+	}
+	return head + b.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.

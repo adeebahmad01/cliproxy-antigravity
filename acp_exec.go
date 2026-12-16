@@ -191,7 +191,11 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 
 func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil)
+	var boundaries *[]int
+	if p.cfg.ACPHybridStaging && p.cfg.MaxPromptAction == promptActionStage && p.cfg.MaxPromptBytes > 0 && p.opts.ConversationID == "" && lastAssistantIndex(p.chatReq.Messages) >= 0 {
+		boundaries = new([]int)
+	}
+	prompt, err := renderChatPrompt(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil, currentTurnStart(p.chatReq.Messages), boundaries)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,6 +210,11 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 			prompt = trimmed
 		}
 		// When nothing can be dropped far enough, applyPromptLimit stages the untrimmed prompt below.
+	}
+	if boundaries != nil && len(attachments) == 0 && len(prompt) > p.cfg.MaxPromptBytes {
+		if hybrid, ok := p.hybridHandoff(prompt, *boundaries); ok {
+			return []acpPromptBlock{{"type": "text", "text": hybrid}}, nil, nil
+		}
 	}
 	paths := mediaPathsFromBlocks(attachments)
 	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false, paths); err != nil {
@@ -253,7 +262,7 @@ func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg plugin
 			trimmedTurnStart = head + 1 + max(0, turnStart-head-drop)
 		}
 		var none []acpPromptBlock
-		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart)
+		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart, nil)
 		return text, drop, err
 	}
 	// Binary search for the fewest dropped messages that fit.
