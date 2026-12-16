@@ -605,6 +605,7 @@ func pluginRegistration() registration {
 				{Name: "tool_call_repair_attempts", Type: "integer", Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for malformed tool calls (0–5; 0 disables repair)."},
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
+				{Name: "acp_repair_jsx_spaces", Type: "boolean", Default: false, Description: "Try a local JSON escape correction for literal JSX spaces before model-assisted repair."},
 				{Name: "acp_reference_repeated_results", Type: "boolean", Default: false, Description: "Reference identical large text tool results in oversized hybrid ACP replays and within a single follow-up tool batch."},
 				{Name: "acp_small_prompt_timeout", Type: "string", Default: "0s", Description: "Optional shorter initial silence limit for fresh inline ACP text prompts up to 120000 bytes."},
 				{Name: "acp_first_response_timeout", Type: "string", Default: "0s", Description: "Maximum time without initial ACP text, reasoning or tool progress (0 disables)."},

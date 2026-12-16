@@ -18,7 +18,15 @@ func TestACPLocalRepair(t *testing.T) {
 			t.Setenv("ACP_TEST_REPLY_JSON", string(bad))
 			t.Setenv("ACP_REPAIR_JSON", `"not a correction"`)
 			cfg, _, _, path := setupFakeACP(t)
-			cfg.AccountHome = t.TempDir()
+			parsed, err := parsePluginConfig([]byte("acp_repair_jsx_spaces: true"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed.AccountHome = t.TempDir()
+			parsed.BinaryPath = cfg.BinaryPath
+			parsed.Mode = cfg.Mode
+			parsed.Workdir = cfg.Workdir
+			cfg = parsed
 			signInAccount(t, cfg.AccountHome, "acp@example.com")
 			req := rpcExecutorRequest{StreamID: "repair", Payload: []byte(`{"messages":[{"role":"user","content":"edit"}],"tools":[` + typedEditTool + `]}`)}
 			opts := agyOptions{HasTools: true}
@@ -65,5 +73,14 @@ func TestJSXRepairBoundaries(t *testing.T) {
 	}
 	if _, n := repairJSXReply(msg, tools); n != 0 {
 		t.Fatal("wrong container")
+	}
+}
+
+func TestJSXRepairOptIn(t *testing.T) {
+	if defaultConfig().ACPRepairJSXSpaces {
+		t.Fatal("local rewriting enabled by default")
+	}
+	if _, err := parsePluginConfig([]byte("acp_repair_jsx_spaces: sometimes")); err == nil {
+		t.Fatal("accepted invalid toggle")
 	}
 }

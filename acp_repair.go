@@ -17,7 +17,7 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 	if rejected == nil {
 		return result, conv, nil
 	}
-	if reason == "invalid_parameter_value" && ctx.Err() == nil {
+	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := repairJSXReply(result.Response, tools); count > 0 {
 			result.Response = fixed

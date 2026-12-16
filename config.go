@@ -34,6 +34,7 @@ type pluginConfig struct {
 	MaxPromptBytes              int
 	MaxPromptAction             string
 	ACPReferenceRepeatedResults bool
+	ACPRepairJSXSpaces          bool
 	ACPHybridStaging            bool
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
@@ -521,6 +522,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ConvDebugFile = expandHome(value)
 		case "acp_cache_metrics_file":
 			cfg.ACPCacheMetricsFile = expandHome(value)
+		case "acp_repair_jsx_spaces":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_repair_jsx_spaces must be true or false", lineNo+1)
+			}
+			cfg.ACPRepairJSXSpaces = parsed
 		case "acp_reference_repeated_results":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {
