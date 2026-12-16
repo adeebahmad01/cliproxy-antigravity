@@ -1237,6 +1237,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if onPromptStart != nil {
 		onPromptStart()
 	}
+	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg)
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {

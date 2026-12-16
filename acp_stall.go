@@ -80,3 +80,16 @@ func (w *acpProgress) finish(report bool) {
 	now := time.Now()
 	log.Printf("cliproxy-antigravity: ACP progress elapsed_ms=%d first_thought_ms=%d first_answer_ms=%d max_gap_ms=%d answer_bytes=%d thought_bytes=%d tool_events=%d", ms(now), ms(w.firstThought), ms(w.firstAnswer), max(w.maxGap, now.Sub(w.last)).Milliseconds(), w.answerBytes, w.thoughtBytes, w.toolEvents)
 }
+
+// Don't abandon a warm conversation or a costly replay on the short startup deadline.
+func (p *acpPlan) firstDeadline(cfg pluginConfig, blocks []acpPromptBlock) time.Duration {
+	normal := cfg.ACPFirstResponseTimeout
+	if p == nil || p.cacheMetric != "fresh" || p.reuse != nil || p.stagedBytes != 0 || len(blocks) != 1 || cfg.ACPSmallPromptTimeout <= 0 || normal <= 0 || p.opts.WebSearch {
+		return normal
+	}
+	text, ok := blocks[0]["text"].(string)
+	if !ok || blocks[0]["type"] != "text" || len(text) > 120000 {
+		return normal
+	}
+	return min(normal, cfg.ACPSmallPromptTimeout)
+}
