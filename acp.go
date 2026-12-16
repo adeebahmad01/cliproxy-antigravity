@@ -1185,6 +1185,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
+		opts.onStreamGrace = nil
 		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
@@ -1238,7 +1239,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		onPromptStart()
 	}
 	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace)
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -1275,7 +1276,7 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, cfg pluginConfig) (agyResult, error, bool) {
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, cfg pluginConfig, onGrace func() error) (agyResult, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
 	if err := ctx.Err(); err != nil {
@@ -1302,6 +1303,13 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	watch := acpProgress{start: start, last: start, idle: cfg.ACPInactivityTimeout, phase: "first response"}
 	defer watch.finish(cfg.ACPCacheMetricsFile != "")
 	watch.arm(cfg.ACPFirstResponseTimeout)
+	// Run the grace callback on the update loop, never concurrently with output or cancellation.
+	var grace <-chan time.Time
+	if onGrace != nil && cfg.ACPStreamGracePeriod > 0 {
+		timer := time.NewTimer(cfg.ACPStreamGracePeriod)
+		defer timer.Stop()
+		grace = timer.C
+	}
 	var text strings.Builder
 	cancelTurn := func() error {
 		// Never send cancel ahead of the prompt on a busy worker.
@@ -1349,6 +1357,18 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 				return agyResult{}, cancelTurn(), false
 			}
 			continue
+		case <-grace:
+			grace = nil
+			select {
+			case out = <-done:
+			default:
+				if ctx.Err() == nil {
+					if err := onGrace(); err != nil {
+						return agyResult{}, cancelTurn(), false
+					}
+				}
+				continue
+			}
 		case <-watch.tick:
 			// Prefer already queued progress and a completed RPC over a simultaneous tick.
 			previous := watch.last

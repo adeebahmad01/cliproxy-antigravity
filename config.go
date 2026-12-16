@@ -38,6 +38,7 @@ type pluginConfig struct {
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
 	Mode                        string
+	ACPStreamGracePeriod        time.Duration
 	ACPFirstResponseTimeout     time.Duration
 	ACPSmallPromptTimeout       time.Duration
 	ACPInactivityTimeout        time.Duration
@@ -391,12 +392,14 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: %w", lineNo+1, err)
 			}
 			cfg.Workdir = cleaned
-		case "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
+		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 0 {
 				return pluginConfig{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo+1, key)
 			}
-			if key == "acp_small_prompt_timeout" {
+			if key == "acp_stream_grace_period" {
+				cfg.ACPStreamGracePeriod = d
+			} else if key == "acp_small_prompt_timeout" {
 				cfg.ACPSmallPromptTimeout = d
 			} else if key == "acp_first_response_timeout" {
 				cfg.ACPFirstResponseTimeout = d

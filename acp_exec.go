@@ -407,6 +407,20 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return err
 	}
 	var streamed strings.Builder
+	graceElapsed := false
+	releaseReasoning := func() error {
+		if !deferred || strings.TrimSpace(thoughts.String()) == "" || streamHeldForLeadingBanner(streamed.String(), 0) && strings.TrimSpace(streamed.String()) != "" {
+			return nil
+		}
+		if err := flushThoughts(); err != nil {
+			return err
+		}
+		startKeepalive()
+		return nil
+	}
+	if deferred && cfg.ACPStreamGracePeriod > 0 {
+		opts.onStreamGrace = func() error { graceElapsed = true; return releaseReasoning() }
+	}
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
@@ -416,6 +430,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 				const maxDeferredThoughtBytes = 64 << 10
 				if len(u.Text) <= maxDeferredThoughtBytes-thoughts.Len() {
 					thoughts.WriteString(u.Text)
+					if graceElapsed {
+						return releaseReasoning()
+					}
 					return nil
 				}
 				if err := flushThoughts(); err != nil {

@@ -72,6 +72,7 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	onStreamGrace   func() error
 	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
 	NativeModel     string
 	OutputFormat    string
