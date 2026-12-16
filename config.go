@@ -40,6 +40,7 @@ type pluginConfig struct {
 	ACPMaxWorkers          int
 	ToolCallRepairAttempts int
 	ConvDebugFile          string
+	ACPCacheMetricsFile    string
 	StripClientMetadata    bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
@@ -498,6 +499,8 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
+		case "acp_cache_metrics_file":
+			cfg.ACPCacheMetricsFile = expandHome(value)
 		case "strip_client_metadata":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

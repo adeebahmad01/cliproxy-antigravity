@@ -1163,7 +1163,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
+		plan.cacheMetric = "retry_full_replay"
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+	}
+	if err == nil && result.Status == "SUCCESS" {
+		outcome := plan.cacheMetric
+		if outcome == "" {
+			outcome = "fresh"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage)
 	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
@@ -1219,7 +1227,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg.ACPCacheMetricsFile != "")
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -1256,7 +1264,7 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, collectCacheMetrics bool) (agyResult, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
 	if err := ctx.Err(); err != nil {
@@ -1358,6 +1366,12 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			usage := acpUsageToAgy(res.Usage)
 			result, err := acpTurnResult(sessionID, text.String(), usage)
+			if collectCacheMetrics {
+				var metricsUsage acpCacheMetricsUsage
+				if json.Unmarshal(res.Usage, &metricsUsage) == nil {
+					result.cacheMetricsUsage = &metricsUsage
+				}
+			}
 			noteAccountCooldownFromError(c.home, err)
 			return result, err, false
 		case <-ctx.Done():

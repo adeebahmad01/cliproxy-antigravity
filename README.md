@@ -126,6 +126,7 @@ plugins:
       workdir: "/absolute/path/to/your/project"
       mode: "print" # print (default) or acp
       acp_max_workers: 0 # 0 = one resident per account (no cap)
+      acp_cache_metrics_file: "" # optional privacy-preserving ACP cache/token JSONL
       tool_call_repair_attempts: 2 # ACP only; 0 disables repair
       print_timeout: "30m"
       dangerously_skip_permissions: false
@@ -349,6 +350,7 @@ The prompt is piped directly to `agy`'s standard input rather than passed as a c
 | `tool_call_repair_attempts` | `2` | Extra same-session ACP turns for rejected tool calls before any answer text or calls have been sent (0–5). Uses the original timeout. Only a parsed tool call can replace the rejected reply. Additional turns can incur token charges. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
+| `acp_cache_metrics_file` | empty | Optional JSONL log for successful initial ACP calls, before any tool repair. `cache` records `fresh`, `lookup_reuse`, `retry_reuse`, `full_replay` (lookup miss), or `retry_full_replay` (fallback). A reused session does not guarantee upstream cache reads. Compare `cached_tokens` with `prompt_tokens` (includes cache reads). Usage missing from ACP is marked unavailable rather than reported as zero. Records contain no message text, IDs, paths, or secrets. Off by default. |
 | `acp_session_idle_ttl` | `30m` | `mode: acp`: how long an idle session of a request that declared `tools` stays open for reuse (`10s`–`168h`). Agent loops can sit for a long time on a slow command or at their prompt; once the session is gone, the next turn replays the whole history. Expiry is checked on lookup as well as when a session is stored. |
 | `acp_oneshot_session_ttl` | `30m` | `mode: acp`: the same for tool-less turns, which are usually single prompts (for example `agy`'s own safety rater). A short value keeps them from filling the session cache. |
 | `acp_session_cache_size` | `256` | `mode: acp`: most sessions kept for reuse; the least recently used is closed first (`16`–`10000`). |

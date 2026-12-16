@@ -162,19 +162,20 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair func() bool // Streaming only: false after answer text is sent.
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	canRepair   func() bool // Streaming only: false after answer text is sent.
+	full        []acpPromptBlock
+	hasFull     bool
+	follow      []acpPromptBlock
+	reuse       *acpConv
+	scope       string
+	tools       []json.RawMessage
+	messages    []chatMessage
+	chatReq     chatCompletionRequest
+	opts        agyOptions
+	cfg         pluginConfig
+	debug       string
+	cacheMetric string
+	mediaRefs   []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
 	stagedBytes int
@@ -264,6 +265,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
+		plan.cacheMetric = "fresh"
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if _, err := plan.ensureFull(); err != nil {
 			return nil, err
@@ -275,6 +277,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
 	if conv := takeConv(rkey); conv != nil {
+		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
 			restoreConv(rkey, conv)
@@ -284,6 +287,11 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
+	if conv != nil {
+		plan.cacheMetric = "lookup_reuse"
+	} else {
+		plan.cacheMetric = "full_replay"
+	}
 	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
