@@ -864,7 +864,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names)
+				return parseInvokes(body, tools, names, nil)
 			}
 			return nil, "unclosed_wrapper"
 		}
@@ -922,7 +922,7 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 	return *cursor
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -990,6 +990,13 @@ func parseInvokes(body string, tools []json.RawMessage, names []string) ([]openA
 				kind = parameterJSONKind(value[0])
 			}
 			valid := json.Valid([]byte(value))
+			if fixes != nil && !valid && !recovered && kinds == kind && (kind == parameterArray || kind == parameterObject) {
+				if fixed, ok := escapeJSXSpace(value); ok {
+					start := valueStart + strings.Index(text[valueStart:valueEnd], value)
+					*fixes = append(*fixes, parameterFix{start, start + len(value), fixed})
+					value, valid = fixed, true
+				}
+			}
 			// Infer a missing delimiter only for a complete JSON container
 			// matching a declared container shape. Do not repair free text,
 			// ambiguous schemas, or truncated JSON.
