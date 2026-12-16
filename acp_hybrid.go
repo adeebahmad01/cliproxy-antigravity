@@ -39,3 +39,47 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 	}
 	return "", false
 }
+
+// Offsets are collected by the renderer, not parsed from user-controlled text.
+type resultSpan struct{ start, size, message int }
+type replayLayout struct {
+	head       int
+	boundaries []int
+	results    []resultSpan
+}
+
+func (l *replayLayout) referenceDuplicates(prompt string) string {
+	if len(l.results) < 2 {
+		return prompt
+	}
+	seen := make(map[string]int, len(l.results))
+	var b strings.Builder
+	pos, boundary, saved, count := 0, 0, 0, 0
+	for _, r := range l.results {
+		start := l.head + r.start
+		body := prompt[start : start+r.size]
+		first, ok := seen[body]
+		if !ok {
+			seen[body] = r.message
+			continue
+		}
+		for boundary < len(l.boundaries) && l.boundaries[boundary] <= start {
+			l.boundaries[boundary] -= saved
+			boundary++
+		}
+		b.WriteString(prompt[pos:start])
+		fmt.Fprintf(&b, "[The complete output here is byte-for-byte identical to the tool result in message %d. Use that output for this call as well.]", first)
+		pos = start + r.size
+		saved = pos - b.Len()
+		count++
+	}
+	if count == 0 {
+		return prompt
+	}
+	for ; boundary < len(l.boundaries); boundary++ {
+		l.boundaries[boundary] -= saved
+	}
+	b.WriteString(prompt[pos:])
+	log.Printf("cliproxy-antigravity: ACP replay repeated_results=%d saved_bytes=%d", count, saved)
+	return b.String()
+}

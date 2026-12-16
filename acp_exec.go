@@ -191,11 +191,11 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 
 func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	var boundaries *[]int
+	var layout *replayLayout
 	if p.cfg.ACPHybridStaging && p.cfg.MaxPromptAction == promptActionStage && p.cfg.MaxPromptBytes > 0 && p.opts.ConversationID == "" && lastAssistantIndex(p.chatReq.Messages) >= 0 {
-		boundaries = new([]int)
+		layout = new(replayLayout)
 	}
-	prompt, err := renderChatPrompt(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil, currentTurnStart(p.chatReq.Messages), boundaries)
+	prompt, err := renderChatPrompt(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil, currentTurnStart(p.chatReq.Messages), layout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -211,9 +211,14 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 		}
 		// When nothing can be dropped far enough, applyPromptLimit stages the untrimmed prompt below.
 	}
-	if boundaries != nil && len(attachments) == 0 && len(prompt) > p.cfg.MaxPromptBytes {
-		if hybrid, ok := p.hybridHandoff(prompt, *boundaries); ok {
-			return []acpPromptBlock{{"type": "text", "text": hybrid}}, nil, nil
+	if layout != nil && len(attachments) == 0 && len(prompt) > p.cfg.MaxPromptBytes {
+		if p.cfg.ACPReferenceRepeatedResults {
+			prompt = layout.referenceDuplicates(prompt)
+		}
+		if len(prompt) > p.cfg.MaxPromptBytes {
+			if hybrid, ok := p.hybridHandoff(prompt, layout.boundaries); ok {
+				return []acpPromptBlock{{"type": "text", "text": hybrid}}, nil, nil
+			}
 		}
 	}
 	paths := mediaPathsFromBlocks(attachments)

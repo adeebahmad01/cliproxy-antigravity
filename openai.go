@@ -189,7 +189,7 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages), nil)
 }
 
-func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, boundaries *[]int) (string, error) {
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, layout *replayLayout) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// The native session already saw the last assistant message, even if
@@ -253,8 +253,8 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 
 	for i, msg := range messages {
 		// Record real message boundaries rather than searching untrusted transcript text.
-		if boundaries != nil && i > 0 && canonRole(msg.Role) != "tool" {
-			*boundaries = append(*boundaries, b.Len())
+		if layout != nil && i > 0 && canonRole(msg.Role) != "tool" {
+			layout.boundaries = append(layout.boundaries, b.Len())
 		}
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
@@ -279,6 +279,9 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.results = append(layout.results, resultSpan{b.Len(), len(content), i + 1})
+			}
 			b.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				b.WriteByte('\n')
@@ -323,9 +326,10 @@ func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged 
 	}
 
 	head := prefix()
-	if boundaries != nil {
-		for i := range *boundaries {
-			(*boundaries)[i] += len(head)
+	if layout != nil {
+		layout.head = len(head)
+		for i := range layout.boundaries {
+			layout.boundaries[i] += len(head)
 		}
 	}
 	return head + b.String(), nil

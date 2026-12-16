@@ -31,12 +31,13 @@ type pluginConfig struct {
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error" or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.
-	MaxPromptBytes          int
-	MaxPromptAction         string
-	ACPHybridStaging        bool
-	StreamKeepaliveInterval string
-	ACPDeferStreamStart     bool
-	Mode                    string
+	MaxPromptBytes              int
+	MaxPromptAction             string
+	ACPReferenceRepeatedResults bool
+	ACPHybridStaging            bool
+	StreamKeepaliveInterval     string
+	ACPDeferStreamStart         bool
+	Mode                        string
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
 	ACPMaxWorkers          int
 	ToolCallRepairAttempts int
@@ -502,6 +503,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ConvDebugFile = expandHome(value)
 		case "acp_cache_metrics_file":
 			cfg.ACPCacheMetricsFile = expandHome(value)
+		case "acp_reference_repeated_results":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_reference_repeated_results must be true or false", lineNo+1)
+			}
+			cfg.ACPReferenceRepeatedResults = parsed
 		case "acp_hybrid_staging":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {
