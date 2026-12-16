@@ -4,11 +4,19 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
-## [0.15.1] - 2026-12-16
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- Opt-in ACP turn deadlines, all default off (`0s`): `acp_first_response_timeout`, `acp_small_prompt_timeout`, `acp_inactivity_timeout`, and `acp_stream_grace_period`. Native tool progress and non-blank text/thought re-arm the timers, startup keepalives are held only when a first-response deadline is set, and a stalled resident worker is retired into a draining set instead of being reused (#100, by @ivanarifin).
+- Opt-in replay/compaction helpers, all default off: `acp_hybrid_staging` (stage only the suffix of oversized text replays, cut at renderer-recorded message boundaries), `acp_reference_repeated_results` (reference byte-identical tool outputs of 4 KiB or more instead of replaying them), and `acp_repair_jsx_spaces` (repair unescaped `{" "}` in declared object/array params, revalidated before acceptance) (#100, by @ivanarifin).
+- `acp_cache_metrics_file` (default empty): opt-in, content-free session/cache metrics written to a local file with symlink and shared-file refusal on Unix (#100, by @ivanarifin).
 
 ### Fixed
 
-- With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT`, which the agy CLI itself recognizes, now disable the matching auth like `TOS_VIOLATION`. A Terms of Service banner without a structured reason still never disables an account; with `auto_disable_tos` enabled it now returns an error noting that the account was left enabled for manual review, and logs the account home. With the option off, behaviour is unchanged, including retryable quota errors (#97).
+- ACP session reuse is now insensitive to tool declaration order: canonical tool specs are sorted before fingerprinting while preserving the tool multiset, so reordered declarations reuse the session and a different tool set still gets a different key (#100, by @ivanarifin).
+- Native print-mode token totals now include cache reads on the print parse paths (ACP totals unchanged, no double-count), so reported totals rise where cache reads occur (#100, by @ivanarifin).
+- With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT` now disable the matching auth like `TOS_VIOLATION`. A ToS banner without a structured reason still never disables an account; it returns a manual-review error and logs the account home. With the option off, behaviour is unchanged (#97).
 
 ## [0.15.0] - 2026-12-15
 
