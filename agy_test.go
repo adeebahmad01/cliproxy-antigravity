@@ -13,6 +13,48 @@ import (
 	"time"
 )
 
+func TestAgyUsageCacheNormalizationOnJSONDecode(t *testing.T) {
+	const prefix = `{"input_tokens":2297,"output_tokens":24,"cache_read_tokens":15227`
+
+	tests := []struct {
+		name      string
+		total     string
+		wantInput int
+		wantTotal int
+	}{
+		{name: "total excludes cache", total: `,"total_tokens":2321`, wantInput: 17524, wantTotal: 17548},
+		{name: "total includes cache", total: `,"total_tokens":17548`, wantInput: 17524, wantTotal: 17548},
+		{name: "total absent", wantInput: 17524, wantTotal: 17548},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := prefix + tt.total + `}`
+			result, err := parseAgyJSONOutput([]byte(`{"status":"SUCCESS","usage":` + wire + `}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			usage := result.Usage
+			if usage.InputTokens != tt.wantInput {
+				t.Errorf("input_tokens = %d, want %d", usage.InputTokens, tt.wantInput)
+			}
+			if usage.CacheReadTokens != 15227 {
+				t.Errorf("cache_read_tokens = %d, want 15227", usage.CacheReadTokens)
+			}
+			if usage.TotalTokens != tt.wantTotal {
+				t.Errorf("total_tokens = %d, want %d", usage.TotalTokens, tt.wantTotal)
+			}
+			openAI := openAIUsage(usage)
+			if openAI["prompt_tokens"] != tt.wantInput {
+				t.Errorf("OpenAI prompt_tokens = %v, want %d", openAI["prompt_tokens"], tt.wantInput)
+			}
+			if openAI["total_tokens"] != tt.wantTotal {
+				t.Errorf("OpenAI total_tokens = %v, want %d", openAI["total_tokens"], tt.wantTotal)
+			}
+		})
+	}
+}
+
 func TestParseAgyModelLines(t *testing.T) {
 	models, mapping := parseAgyModelLines(`
 gemini-3.6-flash-high	Gemini 3.6 Flash (High)
