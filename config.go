@@ -31,15 +31,23 @@ type pluginConfig struct {
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error" or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.
-	MaxPromptBytes          int
-	MaxPromptAction         string
-	StreamKeepaliveInterval string
-	ACPDeferStreamStart     bool
-	Mode                    string
+	MaxPromptBytes              int
+	MaxPromptAction             string
+	ACPReferenceRepeatedResults bool
+	ACPRepairJSXSpaces          bool
+	ACPHybridStaging            bool
+	StreamKeepaliveInterval     string
+	ACPDeferStreamStart         bool
+	Mode                        string
+	ACPStreamGracePeriod        time.Duration
+	ACPFirstResponseTimeout     time.Duration
+	ACPSmallPromptTimeout       time.Duration
+	ACPInactivityTimeout        time.Duration
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
 	ACPMaxWorkers          int
 	ToolCallRepairAttempts int
 	ConvDebugFile          string
+	ACPCacheMetricsFile    string
 	StripClientMetadata    bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
@@ -385,6 +393,20 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: %w", lineNo+1, err)
 			}
 			cfg.Workdir = cleaned
+		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo+1, key)
+			}
+			if key == "acp_stream_grace_period" {
+				cfg.ACPStreamGracePeriod = d
+			} else if key == "acp_small_prompt_timeout" {
+				cfg.ACPSmallPromptTimeout = d
+			} else if key == "acp_first_response_timeout" {
+				cfg.ACPFirstResponseTimeout = d
+			} else {
+				cfg.ACPInactivityTimeout = d
+			}
 		case "print_timeout":
 			if value == "" {
 				continue
@@ -498,6 +520,26 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ACPMaxWorkers = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
+		case "acp_cache_metrics_file":
+			cfg.ACPCacheMetricsFile = expandHome(value)
+		case "acp_repair_jsx_spaces":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_repair_jsx_spaces must be true or false", lineNo+1)
+			}
+			cfg.ACPRepairJSXSpaces = parsed
+		case "acp_reference_repeated_results":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_reference_repeated_results must be true or false", lineNo+1)
+			}
+			cfg.ACPReferenceRepeatedResults = parsed
+		case "acp_hybrid_staging":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_hybrid_staging must be true or false", lineNo+1)
+			}
+			cfg.ACPHybridStaging = parsed
 		case "strip_client_metadata":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

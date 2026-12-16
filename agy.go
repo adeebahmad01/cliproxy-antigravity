@@ -29,14 +29,27 @@ type agyUsage struct {
 	TotalTokens     int `json:"total_tokens"`
 }
 
+// AGY print reports cache reads separately from input, unlike our normalized
+// ACP results. Only convert native print responses, never internal round trips.
+func (u *agyUsage) includePrintCache() {
+	if u.CacheReadTokens <= 0 {
+		return
+	}
+	if u.TotalTokens == 0 || u.TotalTokens == u.InputTokens+u.OutputTokens {
+		u.TotalTokens = u.InputTokens + u.OutputTokens + u.CacheReadTokens
+	}
+	u.InputTokens += u.CacheReadTokens
+}
+
 type agyResult struct {
-	ConversationID  string   `json:"conversation_id"`
-	Status          string   `json:"status"`
-	Response        string   `json:"response"`
-	Error           string   `json:"error"`
-	DurationSeconds float64  `json:"duration_seconds"`
-	NumTurns        int      `json:"num_turns"`
-	Usage           agyUsage `json:"usage"`
+	ConversationID    string   `json:"conversation_id"`
+	Status            string   `json:"status"`
+	Response          string   `json:"response"`
+	Error             string   `json:"error"`
+	DurationSeconds   float64  `json:"duration_seconds"`
+	NumTurns          int      `json:"num_turns"`
+	Usage             agyUsage `json:"usage"`
+	cacheMetricsUsage *acpCacheMetricsUsage
 }
 
 type agyStreamEvent struct {
@@ -59,6 +72,7 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	onStreamGrace   func() error
 	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
 	NativeModel     string
 	OutputFormat    string
@@ -1247,6 +1261,7 @@ func parseAgyJSONOutput(raw []byte) (agyResult, error) {
 		return result, fmt.Errorf("empty stdout")
 	}
 	if json.Unmarshal(trimmed, &result) == nil && result.Status != "" {
+		result.Usage.includePrintCache()
 		return result, nil
 	}
 
@@ -1258,6 +1273,7 @@ func parseAgyJSONOutput(raw []byte) (agyResult, error) {
 		}
 		result = agyResult{}
 		if err := json.Unmarshal(line, &result); err == nil && result.Status != "" {
+			result.Usage.includePrintCache()
 			return result, nil
 		}
 	}
@@ -2010,6 +2026,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		}
 		return
 	}
+	terminal.Usage.includePrintCache()
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := nonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
 		out.closeError(classifyAgyErrorForAccount(cfg, errors.New(msg), stderr.String()))

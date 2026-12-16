@@ -188,7 +188,8 @@ def main() -> int:
         content = openai_payload["choices"][0]["message"]["content"]
         if content != "mock response":
             raise RuntimeError(f"unexpected assistant content: {content!r}")
-        if openai_payload["usage"]["total_tokens"] != 13:
+        usage = openai_payload["usage"]
+        if (usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"], usage["total_tokens"]) != (12, 2, 15):
             raise RuntimeError(f"unexpected usage: {openai_payload['usage']}")
         conversation_id = openai_payload.get("conversation_id", "")
         if not conversation_id.startswith("agy.v1."):

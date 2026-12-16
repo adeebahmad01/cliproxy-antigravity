@@ -177,6 +177,7 @@ var acpPool = struct {
 	clients    map[string]*acpClient
 	starting   map[string]*acpStart
 	temps      map[*acpClient]struct{}
+	draining   map[*acpClient]struct{} // stalled residents still serving other turns
 }{clients: map[string]*acpClient{}, starting: map[string]*acpStart{}, temps: map[*acpClient]struct{}{}}
 
 func untrackTempACP(c *acpClient) {
@@ -508,11 +509,16 @@ func detachACPGeneration() []*acpClient {
 	acpPool.Lock()
 	acpPool.generation++
 	clients := acpPool.clients
+	draining := acpPool.draining
+	acpPool.draining = nil
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.Unlock()
 	dropAllConvs()
-	out := make([]*acpClient, 0, len(clients))
+	out := make([]*acpClient, 0, len(clients)+len(draining))
+	for c := range draining {
+		out = append(out, c)
+	}
 	for _, c := range clients {
 		out = append(out, c)
 	}
@@ -538,6 +544,8 @@ func retireAllACP() {
 	acpPool.retired = true
 	acpPool.generation++
 	clients := acpPool.clients
+	draining := acpPool.draining
+	acpPool.draining = nil
 	temps := acpPool.temps
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
@@ -545,6 +553,9 @@ func retireAllACP() {
 	acpPool.Unlock()
 	dropAllConvs()
 	for _, c := range clients {
+		c.shutdown(errors.New("agy acp pool retired"))
+	}
+	for c := range draining {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}
 	for c := range temps {
@@ -1151,6 +1162,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			return agyResult{}, nil, err
 		}
 	}
+	var follow *followupMetric
+	if reuse != nil && cfg.ACPCacheMetricsFile != "" && !reuse.lastUsed.IsZero() {
+		follow = &followupMetric{idle: time.Since(reuse.lastUsed), previous: reuse.lastUsage, saved: plan.followupSaved}
+		for _, block := range blocks {
+			if text, ok := block["text"].(string); ok {
+				follow.bytes += len(text)
+			}
+		}
+	}
 	result, conv, err, retryable := runACPWithRetention(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
@@ -1163,10 +1183,20 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
+		plan.cacheMetric = "retry_full_replay"
+		follow = nil
 		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+	}
+	if err == nil && result.Status == "SUCCESS" {
+		outcome := plan.cacheMetric
+		if outcome == "" {
+			outcome = "fresh"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
 	}
 	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
+		opts.onStreamGrace = nil
 		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
@@ -1216,10 +1246,11 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	}
 
 	sink := c.register(sessionID)
-	if onPromptStart != nil {
+	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
+	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace)
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -1237,7 +1268,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if opts.holdForRepair != nil {
 		opts.holdForRepair(c)
 	}
-	return result, &acpConv{client: c, sessionID: sessionID}, nil, false
+	return result, &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage}, nil, false
 }
 
 // acpTurnResult converts a completed ACP turn into a plugin result. A leading
@@ -1256,7 +1287,7 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error) (agyResult, error, bool) {
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, cfg pluginConfig, onGrace func() error) (agyResult, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
 	if err := ctx.Err(); err != nil {
@@ -1279,6 +1310,17 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		done <- acpPromptOutcome{raw: raw, err: err}
 	}()
 
+	start := time.Now()
+	watch := acpProgress{start: start, last: start, idle: cfg.ACPInactivityTimeout, phase: "first response"}
+	defer watch.finish(cfg.ACPCacheMetricsFile != "")
+	watch.arm(cfg.ACPFirstResponseTimeout)
+	// Run the grace callback on the update loop, never concurrently with output or cancellation.
+	var grace <-chan time.Time
+	if onGrace != nil && cfg.ACPStreamGracePeriod > 0 {
+		timer := time.NewTimer(cfg.ACPStreamGracePeriod)
+		defer timer.Stop()
+		grace = timer.C
+	}
 	var text strings.Builder
 	cancelTurn := func() error {
 		// Never send cancel ahead of the prompt on a busy worker.
@@ -1304,6 +1346,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	handle := func(items []acpUpdate) error {
 		var deliveryErr error
 		for _, u := range items {
+			watch.observe(u)
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
 			}
@@ -1317,49 +1360,47 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		return deliveryErr
 	}
 
+	var out acpPromptOutcome
 	for {
 		select {
 		case <-sink.notify:
 			if err := handle(sink.drain()); err != nil {
 				return agyResult{}, cancelTurn(), false
 			}
-		case out := <-done:
+			continue
+		case <-grace:
+			grace = nil
+			select {
+			case out = <-done:
+			default:
+				if ctx.Err() == nil {
+					if err := onGrace(); err != nil {
+						return agyResult{}, cancelTurn(), false
+					}
+				}
+				continue
+			}
+		case <-watch.tick:
+			// Prefer already queued progress and a completed RPC over a simultaneous tick.
+			previous := watch.last
 			if err := handle(sink.drain()); err != nil {
-				return agyResult{}, errACPClientGone, false
+				return agyResult{}, cancelTurn(), false
 			}
-			if out.err != nil {
-				if ctx.Err() != nil {
-					if errors.Is(ctx.Err(), context.Canceled) {
-						return agyResult{}, errACPClientGone, false
-					}
-					return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
+			if watch.last != previous {
+				continue
+			}
+			select {
+			case out = <-done:
+			default:
+				disconnect := cancelTurn()
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return agyResult{}, disconnect, false
 				}
-				classified := c.classifyErr(out.err)
-				var violation *structuredTOSError
-				if errors.As(classified, &violation) {
-					// Contradictory entitlement or eligibility output is not ToS evidence.
-					if message := text.String(); agyLicenseUnavailable(message) || agyAccountNotEligible(message) {
-						classified = classifyAgyError(errors.New(strings.TrimSpace(message)), "")
-					}
-				}
-				noteAccountCooldownFromError(c.home, classified)
-				return agyResult{}, classified, !c.alive()
+				c.retireAfterStall()
+				log.Printf("cliproxy-antigravity: ACP %s timeout", watch.phase)
+				return agyResult{}, pRetryableError("agy_timeout", "Antigravity ACP "+watch.phase+" timeout", http.StatusGatewayTimeout), false
 			}
-			var res struct {
-				StopReason string          `json:"stopReason"`
-				Usage      json.RawMessage `json:"usage"`
-			}
-			_ = json.Unmarshal(out.raw, &res)
-			if res.StopReason == "cancelled" {
-				return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
-			}
-			if res.StopReason == "refusal" {
-				return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
-			}
-			usage := acpUsageToAgy(res.Usage)
-			result, err := acpTurnResult(sessionID, text.String(), usage)
-			noteAccountCooldownFromError(c.home, err)
-			return result, err, false
+		case out = <-done:
 		case <-ctx.Done():
 			disconnect := cancelTurn()
 			if errors.Is(ctx.Err(), context.Canceled) {
@@ -1367,6 +1408,48 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			}
 			return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
 		}
+		if err := handle(sink.drain()); err != nil {
+			return agyResult{}, errACPClientGone, false
+		}
+		if out.err != nil {
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return agyResult{}, errACPClientGone, false
+				}
+				return agyResult{}, classifyAgyError(context.DeadlineExceeded, ""), false
+			}
+			classified := c.classifyErr(out.err)
+			var violation *structuredTOSError
+			if errors.As(classified, &violation) {
+				// Contradictory entitlement or eligibility output is not ToS evidence.
+				if message := text.String(); agyLicenseUnavailable(message) || agyAccountNotEligible(message) {
+					classified = classifyAgyError(errors.New(strings.TrimSpace(message)), "")
+				}
+			}
+			noteAccountCooldownFromError(c.home, classified)
+			return agyResult{}, classified, !c.alive()
+		}
+		var res struct {
+			StopReason string          `json:"stopReason"`
+			Usage      json.RawMessage `json:"usage"`
+		}
+		_ = json.Unmarshal(out.raw, &res)
+		if res.StopReason == "cancelled" {
+			return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
+		}
+		if res.StopReason == "refusal" {
+			return agyResult{}, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
+		}
+		usage := acpUsageToAgy(res.Usage)
+		result, err := acpTurnResult(sessionID, text.String(), usage)
+		if cfg.ACPCacheMetricsFile != "" {
+			var metricsUsage acpCacheMetricsUsage
+			if json.Unmarshal(res.Usage, &metricsUsage) == nil {
+				result.cacheMetricsUsage = &metricsUsage
+			}
+		}
+		noteAccountCooldownFromError(c.home, err)
+		return result, err, false
 	}
 }
 
