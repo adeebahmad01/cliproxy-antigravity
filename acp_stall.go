@@ -104,12 +104,21 @@ func (c *acpClient) retireAfterStall() {
 		return
 	}
 	delete(acpPool.clients, c.key)
+	if acpPool.draining == nil {
+		acpPool.draining = make(map[*acpClient]struct{})
+	}
+	acpPool.draining[c] = struct{}{}
 	acpPool.Unlock()
 	safeGo("retireStalledACP", func() {
 		for c.busy.Load() > 0 && c.alive() {
 			time.Sleep(100 * time.Millisecond)
 		}
-		if c.alive() {
+		// Forced cleanup may have already taken ownership of this generation.
+		acpPool.Lock()
+		_, owned := acpPool.draining[c]
+		delete(acpPool.draining, c)
+		acpPool.Unlock()
+		if owned && c.alive() {
 			c.shutdown(errors.New("agy acp progress timeout"))
 		}
 	})

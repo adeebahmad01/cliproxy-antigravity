@@ -98,3 +98,55 @@ func TestACPSilentStartHoldsKeepalive(t *testing.T) {
 		t.Fatalf("sent %d bytes, error %v", sent, failure)
 	}
 }
+
+func TestStalledResidentCleanup(t *testing.T) {
+	for _, mode := range []string{"shutdown", "reload", "drain"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, _, _, _ := setupFakeACP(t)
+			c, err := acquireACP(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { releaseACPReservation(c) }()
+			c.retireAfterStall()
+			if !c.alive() {
+				t.Fatal("stall killed an active sibling")
+			}
+			replacement, err := acquireACP(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer releaseACPReservation(replacement)
+			if replacement == c {
+				t.Fatal("reacquired draining worker")
+			}
+			switch mode {
+			case "shutdown":
+				retireAllACP()
+			case "reload":
+				cfg.Workdir = t.TempDir()
+				setConfig(cfg)
+			case "drain":
+				original := c
+				releaseACPReservation(c)
+				c = nil
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					select {
+					case <-original.dead:
+						if !replacement.alive() {
+							t.Fatal("replacement killed")
+						}
+						return
+					default:
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				t.Fatal("worker failed to drain")
+			}
+			if c.alive() {
+				t.Fatal("busy draining worker escaped forced cleanup")
+			}
+		})
+	}
+}
