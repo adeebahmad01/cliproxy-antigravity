@@ -605,6 +605,8 @@ func pluginRegistration() registration {
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "acp_reference_repeated_results", Type: "boolean", Default: false, Description: "On oversized text-only hybrid ACP replays, reference earlier identical large tool results instead of repeating their text."},
+				{Name: "acp_first_response_timeout", Type: "string", Default: "0s", Description: "Maximum time without initial ACP text, reasoning or tool progress (0 disables)."},
+				{Name: "acp_inactivity_timeout", Type: "string", Default: "0s", Description: "Maximum gap after ACP text, reasoning or tool progress (0 disables)."},
 				{Name: "acp_hybrid_staging", Type: "boolean", Default: defaults.ACPHybridStaging, Description: "Stage only the remaining messages of oversized text-only ACP replays when a complete prefix fits."},
 				{Name: "acp_cache_metrics_file", Type: "string", Default: defaults.ACPCacheMetricsFile, Description: "Optional privacy-preserving JSONL metrics for ACP cache reuse/full replay and prompt/cached token usage; no request content or identifiers."},
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},
