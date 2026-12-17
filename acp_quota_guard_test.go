@@ -154,3 +154,24 @@ func TestQuotaGuardDoesNotDowngradeTrip(t *testing.T) {
 		t.Fatal("late replay reduced a tripped guard")
 	}
 }
+
+func TestReplayCallerIsolation(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ACPMaxReplayAttempts = 3
+	planFor := func(caller string) *acpPlan {
+		t.Helper()
+		p, err := planACP(rpcExecutorRequest{Payload: []byte(`{"messages":[{"role":"user","content":"same input"}]}`), Metadata: map[string]any{"caller_scope": caller}}, agyOptions{}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.release)
+		return p
+	}
+	a, b := planFor("first-caller"), planFor("second-caller")
+	if a.scope == b.scope || strings.Contains(a.scope, "first-caller") {
+		t.Fatal("expected separate hashed session scopes")
+	}
+	if a.scope != planFor("first-caller").scope {
+		t.Fatal("unstable session scope")
+	}
+}

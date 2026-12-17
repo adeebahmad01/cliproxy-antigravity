@@ -270,10 +270,8 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		cfg:      cfg,
 		debug:    cfg.ConvDebugFile,
 	}
-	if cfg.ACPZeroCacheGuardTokens > 0 {
-		if caller, _ := req.Metadata["caller_scope"].(string); caller != "" {
-			plan.scope += fmt.Sprintf("\x00caller:%x", sha256.Sum256([]byte(caller)))
-		}
+	if caller, _ := req.Metadata["caller_scope"].(string); caller != "" {
+		plan.scope += fmt.Sprintf("\x00caller:%x", sha256.Sum256([]byte(caller)))
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if err := plan.checkCacheMisses(req, last, time.Now()); err != nil {
