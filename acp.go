@@ -1179,13 +1179,20 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		return result, nil, errACPClientGone
 	}
 	if err != nil && !errors.As(err, &violation) && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
+		plan.cacheMetric = "retry_full_replay"
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
-		plan.cacheMetric = "retry_full_replay"
 		follow = nil
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		retryCfg := cfg
+		if plan.stagedReplay() {
+			retryCfg = extendReplayDeadlines(cfg)
+		}
+		result, conv, err, _ = runACPOnce(ctx, retryCfg, opts, full, wrapped, onPromptStart, nil)
+		if plan.stagedReplay() {
+			plan.recordReplay(err != nil && asPluginError(err).Code == "agy_timeout", err == nil)
+		}
 	}
 	if err == nil && result.Status == "SUCCESS" {
 		outcome := plan.cacheMetric
@@ -1247,10 +1254,16 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 
 	sink := c.register(sessionID)
 	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
+	if plan.stagedReplay() {
+		cfg = extendReplayDeadlines(cfg)
+	}
 	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
-	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace)
+	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace, opts.NativeModel)
+	if plan.stagedReplay() {
+		plan.recordReplay(err != nil && asPluginError(err).Code == "agy_timeout", err == nil)
+	}
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -1287,7 +1300,7 @@ func acpTurnResult(sessionID, text string, usage agyUsage) (agyResult, error) {
 }
 
 // runACPTurn sends one prompt on an open session and streams its reply and thoughts through onUpdate.
-func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, cfg pluginConfig, onGrace func() error) (agyResult, error, bool) {
+func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSink, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, cfg pluginConfig, onGrace func() error, model string) (agyResult, error, bool) {
 	// Keep the reply registered until the CLI acknowledges cancellation, not just
 	// until the downstream context ends. The select below owns the deadline.
 	if err := ctx.Err(); err != nil {
@@ -1346,7 +1359,11 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	handle := func(items []acpUpdate) error {
 		var deliveryErr error
 		for _, u := range items {
+			initial := watch.phase == "first response"
 			watch.observe(u)
+			if initial && watch.phase == "inactivity" && cfg.ACPCongestedTimeout > 0 && cfg.ACPFirstResponseTimeout > 0 && cfg.ACPSmallPromptTimeout > 0 && watch.last.Sub(start) >= cfg.ACPSmallPromptTimeout {
+				noteSlowStart(model, watch.last)
+			}
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
 			}
@@ -1397,6 +1414,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 					return agyResult{}, disconnect, false
 				}
 				c.retireAfterStall()
+				if watch.phase == "first response" && cfg.ACPCongestedTimeout > 0 {
+					noteSlowStart(model, time.Now())
+				}
 				log.Printf("cliproxy-antigravity: ACP %s timeout", watch.phase)
 				return agyResult{}, pRetryableError("agy_timeout", "Antigravity ACP "+watch.phase+" timeout", http.StatusGatewayTimeout), false
 			}
@@ -1442,7 +1462,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		}
 		usage := acpUsageToAgy(res.Usage)
 		result, err := acpTurnResult(sessionID, text.String(), usage)
-		if cfg.ACPCacheMetricsFile != "" {
+		if cfg.ACPCacheMetricsFile != "" || cfg.ACPZeroCacheGuardTokens > 0 || cfg.ACPCongestedTimeout > 0 {
 			var metricsUsage acpCacheMetricsUsage
 			if json.Unmarshal(res.Usage, &metricsUsage) == nil {
 				result.cacheMetricsUsage = &metricsUsage

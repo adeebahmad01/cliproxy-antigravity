@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,9 +83,62 @@ func (w *acpProgress) finish(report bool) {
 	log.Printf("cliproxy-antigravity: ACP progress elapsed_ms=%d first_thought_ms=%d first_answer_ms=%d max_gap_ms=%d answer_bytes=%d thought_bytes=%d tool_events=%d", ms(now), ms(w.firstThought), ms(w.firstAnswer), max(w.maxGap, now.Sub(w.last)).Milliseconds(), w.answerBytes, w.thoughtBytes, w.toolEvents)
 }
 
+func extendReplayDeadlines(cfg pluginConfig) pluginConfig {
+	if cfg.ACPFirstResponseTimeout > 0 {
+		cfg.ACPFirstResponseTimeout = max(cfg.ACPFirstResponseTimeout, cfg.ACPCongestedTimeout)
+	}
+	if cfg.ACPInactivityTimeout > 0 {
+		cfg.ACPInactivityTimeout = max(cfg.ACPInactivityTimeout, cfg.ACPCongestedTimeout)
+	}
+	return cfg
+}
+
+// Bounded model-level signal, shared across credentials so a failover does not
+// immediately reapply a short deadline during a period of slow starts.
+var slowStarts = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: make(map[string]time.Time)}
+
+func noteSlowStart(model string, now time.Time) {
+	if model == "" {
+		return
+	}
+	slowStarts.Lock()
+	defer slowStarts.Unlock()
+	for k, t := range slowStarts.until {
+		if !t.After(now) {
+			delete(slowStarts.until, k)
+		}
+	}
+	if len(slowStarts.until) < 64 || !slowStarts.until[model].IsZero() {
+		slowStarts.until[model] = now.Add(5 * time.Minute)
+	}
+}
+func slowStartActive(model string) bool {
+	slowStarts.Lock()
+	defer slowStarts.Unlock()
+	return time.Now().Before(slowStarts.until[model])
+}
+
 // Don't abandon a warm conversation or a costly replay on the short startup deadline.
 func (p *acpPlan) firstDeadline(cfg pluginConfig, blocks []acpPromptBlock) time.Duration {
 	normal := cfg.ACPFirstResponseTimeout
+	if normal > 0 && p != nil && cfg.ACPCongestedTimeout > 0 {
+		expensive := p.stagedBytes > 0 && (p.cacheMetric == "full_replay" || p.cacheMetric == "retry_full_replay")
+		if p.reuse != nil {
+			u := p.reuse.lastUsage
+			if u != nil && u.InputTokens != nil && u.CachedReadTokens != nil && *u.InputTokens+*u.CachedReadTokens >= 100000 {
+				expensive = true
+			}
+		}
+		if expensive {
+			return max(normal, cfg.ACPCongestedTimeout)
+		}
+		if slowStartActive(p.opts.NativeModel) {
+			return normal
+		}
+	}
 	if p == nil || p.cacheMetric != "fresh" || p.reuse != nil || p.stagedBytes != 0 || len(blocks) != 1 || cfg.ACPSmallPromptTimeout <= 0 || normal <= 0 || p.opts.WebSearch {
 		return normal
 	}

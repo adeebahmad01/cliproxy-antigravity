@@ -12,11 +12,16 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 	// as well, since long paths and line-heavy transcripts can exceed the reserve.
 	limit := min(p.cfg.MaxPromptBytes, 180000)
 	staged := withStagedPreamble(prompt)
-	for i := len(boundaries) - 1; i >= 0; i-- {
+	// Bound staging I/O even with thousands of tiny messages. If the actual
+	// read plan does not fit, try an earlier boundary with enough headroom.
+	budget := limit - 4096
+	attempts := 0
+	for i := len(boundaries) - 1; i >= 0 && attempts < 3; i-- {
 		cut := boundaries[i] + len(staged) - len(prompt)
-		if cut > limit-4096 {
+		if cut > budget {
 			continue
 		}
+		attempts++
 		tail := staged[cut:]
 		path, err := writePromptFile(tail)
 		if err != nil {
@@ -31,7 +36,8 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		b.WriteString("\nEND INLINE PREFIX. Read the remaining messages in the specified file now. Answer the latest request there using the client tool contract if provided.\n")
 		if b.Len() > limit {
 			removeStagedPrompt(path)
-			return "", false
+			budget = cut - (b.Len() - limit) - 512
+			continue
 		}
 		p.staged = append(p.staged, path)
 		p.stagedBytes = len(tail)

@@ -42,6 +42,11 @@ type pluginConfig struct {
 	ACPStreamGracePeriod        time.Duration
 	ACPFirstResponseTimeout     time.Duration
 	ACPSmallPromptTimeout       time.Duration
+	ACPReplayRetryBudget        time.Duration
+	ACPMaxReplayAttempts        int
+	ACPZeroCacheGuardTokens     int
+	ACPMaxSlowReplays           int
+	ACPCongestedTimeout         time.Duration
 	ACPInactivityTimeout        time.Duration
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
 	ACPMaxWorkers          int
@@ -393,12 +398,38 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: %w", lineNo+1, err)
 			}
 			cfg.Workdir = cleaned
-		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
+		case "acp_replay_retry_budget":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < 0 || d > time.Hour {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_replay_retry_budget", lineNo+1)
+			}
+			cfg.ACPReplayRetryBudget = d
+		case "acp_zero_cache_guard_tokens":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_zero_cache_guard_tokens", lineNo+1)
+			}
+			cfg.ACPZeroCacheGuardTokens = n
+		case "acp_max_replay_attempts":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 || n > 40 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_max_replay_attempts", lineNo+1)
+			}
+			cfg.ACPMaxReplayAttempts = n
+		case "acp_max_slow_replays":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 || n > 20 {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_max_slow_replays", lineNo+1)
+			}
+			cfg.ACPMaxSlowReplays = n
+		case "acp_congested_timeout", "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 0 {
 				return pluginConfig{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo+1, key)
 			}
-			if key == "acp_stream_grace_period" {
+			if key == "acp_congested_timeout" {
+				cfg.ACPCongestedTimeout = d
+			} else if key == "acp_stream_grace_period" {
 				cfg.ACPStreamGracePeriod = d
 			} else if key == "acp_small_prompt_timeout" {
 				cfg.ACPSmallPromptTimeout = d
