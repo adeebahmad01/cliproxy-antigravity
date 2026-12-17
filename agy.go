@@ -50,6 +50,7 @@ type agyResult struct {
 	NumTurns          int      `json:"num_turns"`
 	Usage             agyUsage `json:"usage"`
 	cacheMetricsUsage *acpCacheMetricsUsage
+	completion        acpCompletion
 }
 
 type agyStreamEvent struct {

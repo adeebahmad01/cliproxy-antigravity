@@ -1158,7 +1158,7 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 func emptyResponseError() error {
 	return pRetryableError(
 		"empty_assistant_response",
-		"agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		"agy returned no assistant text or client tool call. Retry the request or switch models.",
 		http.StatusBadGateway,
 	)
 }
