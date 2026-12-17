@@ -1139,7 +1139,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 
 	// Reserve the successful initial worker before its per-turn release can
 	// trigger eviction. Failed attempts retain nothing across a full replay.
-	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+	if (opts.HasTools && cfg.ToolCallRepairAttempts > 0) || cfg.EmptyResponseRepairAttempts > 0 {
 		var held *acpClient
 		opts.holdForRepair = func(c *acpClient) {
 			c.busy.Add(1)
@@ -1205,10 +1205,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
 	}
-	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+	if err == nil && conv != nil && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
 		opts.onStreamGrace = nil
-		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+		if plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
+			result, conv, err = repairACPEmpty(ctx, cfg, opts, result, conv)
+		}
+		if err == nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+			result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+		}
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
