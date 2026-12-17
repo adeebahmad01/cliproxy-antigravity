@@ -1504,6 +1504,26 @@ func agyAccountNotEligibleError(msg string) error {
 }
 
 // Match only the complete CLI warning, not explanations mentioning a 404.
+// Recognize only the complete executor warning. While streaming, hold its
+// prefixes too, but never buffer an unbounded duration or trailing prose.
+func agyIdleBanner(body string, partial bool) bool {
+	const prefix = "agent executor error: generating and executing: request failed: stream idle timeout ("
+	const suffix = ": context deadline exceeded"
+	rest, ok := strings.CutPrefix(body, prefix)
+	if !ok {
+		return partial && strings.HasPrefix(prefix, body)
+	}
+	raw, tail, closed := strings.Cut(rest, ")")
+	if len(raw) > 32 {
+		return false
+	}
+	if !closed {
+		return partial
+	}
+	d, err := time.ParseDuration(raw)
+	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, tail)))
+}
+
 const agyNotFoundBanner = "not_found (code 404): requested entity was not found."
 
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error
@@ -1520,7 +1540,7 @@ func agyErrorBanner(msg string) bool {
 	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
 		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
 		(strings.HasPrefix(body, agyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
-	return body == agyNotFoundBanner || agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
+	return body == agyNotFoundBanner || agyIdleBanner(body, false) || agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
 		agyTOSViolation(body) || agyLicenseUnavailable(body)
 }
 
@@ -1553,6 +1573,9 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
+	}
+	if strings.HasPrefix(msg, "⚠") && agyIdleBanner(agyWarningBody(msg), false) {
+		return pRetryableError("agy_upstream_stream_timeout", "Antigravity upstream stream idle timeout", http.StatusGatewayTimeout)
 	}
 	if strings.HasPrefix(msg, "⚠") && agyWarningBody(msg) == agyNotFoundBanner {
 		return pRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)

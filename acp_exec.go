@@ -337,6 +337,9 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	if agyIdleBanner(lower, true) {
+		return true
+	}
 	// NOT_FOUND is classified only as an exact standalone banner, so release
 	// the hold as soon as non-space text follows it.
 	if strings.HasPrefix(agyNotFoundBanner, lower) {
