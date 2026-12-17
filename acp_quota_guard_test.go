@@ -137,3 +137,20 @@ func TestQuotaGuardMissSurvivesUncachedReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaGuardDoesNotDowngradeTrip(t *testing.T) {
+	now := time.Now()
+	req := rpcExecutorRequest{Metadata: map[string]any{"caller_scope": t.TempDir()}}
+	p := acpPlan{cfg: pluginConfig{ACPZeroCacheGuardTokens: 10}, messages: []chatMessage{{Role: "assistant", Content: json.RawMessage(`"ok"`)}}, cacheMetric: "lookup_reuse"}
+	if err := p.checkCacheMisses(req, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	p.previousMisses = 1
+	u := &acpCacheMetricsUsage{InputTokens: intPointer(11), CachedReadTokens: intPointer(0)}
+	p.trackCacheMiss(p.messages, u, now)
+	p.cacheMetric = "full_replay"
+	p.trackCacheMiss(p.messages, u, now.Add(time.Second))
+	if p.checkCacheMisses(req, 0, now.Add(time.Minute)) == nil {
+		t.Fatal("late replay reduced a tripped guard")
+	}
+}

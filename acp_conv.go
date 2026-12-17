@@ -163,6 +163,7 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
+	initialUsage   *acpCacheMetricsUsage
 	guardScope     string
 	previousMisses int
 	replayID       replayKey
@@ -196,12 +197,6 @@ func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	}
 	p.full = full
 	p.mediaRefs = append(p.mediaRefs, paths...)
-	if p.stagedReplay() {
-		if err := p.admitReplay(time.Now()); err != nil {
-			p.release()
-			return nil, err
-		}
-	}
 	p.hasFull = true
 	return p.full, nil
 }
@@ -274,6 +269,11 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		opts:     opts,
 		cfg:      cfg,
 		debug:    cfg.ConvDebugFile,
+	}
+	if cfg.ACPZeroCacheGuardTokens > 0 {
+		if caller, _ := req.Metadata["caller_scope"].(string); caller != "" {
+			plan.scope += fmt.Sprintf("\x00caller:%x", sha256.Sum256([]byte(caller)))
+		}
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if err := plan.checkCacheMisses(req, last, time.Now()); err != nil {
@@ -406,7 +406,8 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		assistant.Content, _ = json.Marshal(reply)
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
-	p.trackCacheMiss(history, conv.lastUsage, time.Now())
+	p.recordReplay(false, true)
+	p.trackCacheMiss(history, p.initialUsage, time.Now())
 	key := convKey(p.scope, p.tools, history)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),

@@ -67,6 +67,9 @@ func (p *acpPlan) trackCacheMiss(history []chatMessage, u *acpCacheMetricsUsage,
 			delete(cacheMisses.entries, k)
 		}
 	}
+	if old, ok := cacheMisses.entries[key]; ok && old.count >= count {
+		return
+	}
 	if len(cacheMisses.entries) >= 4096 {
 		return
 	}

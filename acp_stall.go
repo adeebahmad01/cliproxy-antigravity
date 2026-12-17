@@ -115,6 +115,7 @@ func noteSlowStart(model string, now time.Time) {
 		slowStarts.until[model] = now.Add(5 * time.Minute)
 	}
 }
+
 func slowStartActive(model string) bool {
 	slowStarts.Lock()
 	defer slowStarts.Unlock()
@@ -125,7 +126,7 @@ func slowStartActive(model string) bool {
 func (p *acpPlan) firstDeadline(cfg pluginConfig, blocks []acpPromptBlock) time.Duration {
 	normal := cfg.ACPFirstResponseTimeout
 	if normal > 0 && p != nil && cfg.ACPCongestedTimeout > 0 {
-		expensive := p.stagedBytes > 0 && (p.cacheMetric == "full_replay" || p.cacheMetric == "retry_full_replay")
+		expensive := p.stagedReplay()
 		if p.reuse != nil {
 			u := p.reuse.lastUsage
 			if u != nil && u.InputTokens != nil && u.CachedReadTokens != nil && *u.InputTokens+*u.CachedReadTokens >= 100000 {

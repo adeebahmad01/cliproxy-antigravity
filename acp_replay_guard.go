@@ -28,6 +28,9 @@ func replayRequestKey(req rpcExecutorRequest, cfg pluginConfig) replayKey {
 		return replayKey{}
 	}
 	scope, _ := req.Metadata["caller_scope"].(string)
+	if scope == "" {
+		return replayKey{}
+	}
 	return sha256.Sum256([]byte(scope + "\x00" + id))
 }
 
@@ -62,6 +65,7 @@ func (p *acpPlan) admitReplay(now time.Time) error {
 	entries[p.replayID] = state
 	return nil
 }
+
 func (p *acpPlan) recordReplay(stalled, success bool) {
 	if p == nil || p.replayID == (replayKey{}) {
 		return
@@ -77,6 +81,7 @@ func (p *acpPlan) recordReplay(stalled, success bool) {
 		replayBudgets.entries[p.replayID] = state
 	}
 }
+
 func (p *acpPlan) stagedReplay() bool {
 	return p != nil && p.stagedBytes > 0 && (p.cacheMetric == "full_replay" || p.cacheMetric == "retry_full_replay")
 }

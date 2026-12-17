@@ -1171,7 +1171,23 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			}
 		}
 	}
-	result, conv, err, retryable := runACPWithRetention(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan)
+	// Admission belongs to each execution, not prompt construction: an internal
+	// retry may reuse the same staged file after a worker exits.
+	attempt := func(blocks []acpPromptBlock, reuse *acpConv, retain *acpPlan) (agyResult, *acpConv, error, bool) {
+		attemptCfg := cfg
+		if plan.stagedReplay() {
+			if err := plan.admitReplay(time.Now()); err != nil {
+				return agyResult{}, nil, err, false
+			}
+			attemptCfg = extendReplayDeadlines(cfg)
+		}
+		result, conv, err, retryable := runACPWithRetention(ctx, attemptCfg, opts, blocks, wrapped, onPromptStart, reuse, retain)
+		if plan.stagedReplay() && err != nil && asPluginError(err).Code == "agy_timeout" {
+			plan.recordReplay(true, false)
+		}
+		return result, conv, err, retryable
+	}
+	result, conv, err, retryable := attempt(blocks, reuse, plan)
 	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
 	// fresh session whose resident died; both only before any chunk reached the client.
 	var violation *structuredTOSError
@@ -1180,21 +1196,16 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	}
 	if err != nil && !errors.As(err, &violation) && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
 		plan.cacheMetric = "retry_full_replay"
+		plan.reuse = nil
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
 		follow = nil
-		retryCfg := cfg
-		if plan.stagedReplay() {
-			retryCfg = extendReplayDeadlines(cfg)
-		}
-		result, conv, err, _ = runACPOnce(ctx, retryCfg, opts, full, wrapped, onPromptStart, nil)
-		if plan.stagedReplay() {
-			plan.recordReplay(err != nil && asPluginError(err).Code == "agy_timeout", err == nil)
-		}
+		result, conv, err, _ = attempt(full, nil, nil)
 	}
 	if err == nil && result.Status == "SUCCESS" {
+		plan.initialUsage = result.cacheMetricsUsage
 		outcome := plan.cacheMetric
 		if outcome == "" {
 			outcome = "fresh"
@@ -1254,16 +1265,10 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 
 	sink := c.register(sessionID)
 	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
-	if plan.stagedReplay() {
-		cfg = extendReplayDeadlines(cfg)
-	}
 	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
 	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace, opts.NativeModel)
-	if plan.stagedReplay() {
-		plan.recordReplay(err != nil && asPluginError(err).Code == "agy_timeout", err == nil)
-	}
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
