@@ -86,6 +86,10 @@ while IFS= read -r line; do
       if [ -n "$IMG_PROMPT_LOG" ]; then
         printf '%s\n' "$line" >> "$IMG_PROMPT_LOG"
       fi
+      if [ "$IMG_TOS_FAIL_EXIT" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Terms of Service violation","data":{"reason":"TOS_VIOLATION","status":"PERMISSION_DENIED"}}}\n' "$id"
+        exit 1
+      fi
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       bdir="$HOME/.gemini/antigravity-cli/brain/$sid"
       mkdir -p "$bdir"
@@ -240,9 +244,9 @@ func TestImageModelPreservedAcrossOldDiskCache(t *testing.T) {
 
 	// 2. Older disk cache completely lacking nano-banana still exposes it via loadCatalog.
 	oldWithoutImage := []modelInfo{
-		{ID: "agy/gemini-4-hydrogen-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-4-hydrogen-low"},
+		{ID: "agy/gemini-4-neon-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-4-neon-low"},
 	}
-	writeModelCatalogCache(cfg, oldWithoutImage, map[string]string{"agy/gemini-4-hydrogen-low": "gemini-4-hydrogen-low"})
+	writeModelCatalogCache(cfg, oldWithoutImage, map[string]string{"agy/gemini-4-neon-low": "gemini-4-neon-low"})
 	invalidateModels()
 	t.Cleanup(invalidateModels)
 
@@ -251,17 +255,17 @@ func TestImageModelPreservedAcrossOldDiskCache(t *testing.T) {
 		t.Fatalf("expected loadCatalog disk-cache fallback to succeed (ok=true)")
 	}
 	var img *modelInfo
-	hasCachedModel := false
+	hasSecondCachedModel := false
 	for i := range models {
 		if models[i].ID == imageModelID {
 			img = &models[i]
 		}
-		if models[i].ID == "agy/gemini-4-hydrogen-low" {
-			hasCachedModel = true
+		if models[i].ID == "agy/gemini-4-neon-low" {
+			hasSecondCachedModel = true
 		}
 	}
-	if !hasCachedModel {
-		t.Fatalf("expected cached model agy/gemini-4-hydrogen-low to survive disk-cache fallback: %+v", models)
+	if !hasSecondCachedModel {
+		t.Fatalf("expected second cached model agy/gemini-4-neon-low to survive disk-cache fallback: %+v", models)
 	}
 	if img == nil || img.Type != imageFormatOpenAI {
 		t.Fatalf("loadCatalog did not preserve nano-banana with Type=%q: %+v", imageFormatOpenAI, models)
@@ -475,11 +479,12 @@ func TestImageExecutionPrintModeOneShotAndTranscodeToJPEG(t *testing.T) {
 }
 
 func TestImageExecutionJSONEditAndMultipartEdit(t *testing.T) {
-	pngFixture := testPNGBytes(t, color.RGBA{255, 128, 0, 255})
-	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	outFixture := testPNGBytes(t, color.RGBA{255, 128, 0, 255})
+	refFixture := testPNGBytes(t, color.RGBA{10, 200, 50, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, outFixture, "png")
 
 	// 1. JSON edit with images[] (object with image_url) + mask.
-	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngFixture)
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(refFixture)
 	jsonBody, _ := json.Marshal(map[string]any{
 		"prompt": "make it brighter",
 		"images": []any{
@@ -513,11 +518,11 @@ func TestImageExecutionJSONEditAndMultipartEdit(t *testing.T) {
 	_ = mw.WriteField("size", "512x512")
 	_ = mw.WriteField("background", "transparent")
 	w1, _ := mw.CreateFormFile("image", "one.png")
-	_, _ = w1.Write(pngFixture)
+	_, _ = w1.Write(refFixture)
 	w2, _ := mw.CreateFormFile("image[]", "two.png")
-	_, _ = w2.Write(pngFixture)
+	_, _ = w2.Write(refFixture)
 	wm, _ := mw.CreateFormFile("mask", "mask.png")
-	_, _ = wm.Write(pngFixture)
+	_, _ = wm.Write(refFixture)
 	_ = mw.Close()
 
 	headers := http.Header{"Content-Type": []string{mw.FormDataContentType()}}
@@ -826,32 +831,37 @@ func TestImageEditEndpointRequiresReferenceImage(t *testing.T) {
 
 func TestImageFallbackCoordinatorQuotaEnforcementAndHeaders(t *testing.T) {
 	pngFixture := testPNGBytes(t, color.RGBA{20, 40, 60, 255})
-	_, home, _, _, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	_, home, modelLog, _, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
 
-	// Seed catalog with gemini-3.8-flash-low while fake ACP session only advertises gemini-4-hydrogen-low,
-	// forcing generateOneImage to fall back to gemini-4-hydrogen-low.
+	// Seed the live in-memory catalog with gemini-3.8-flash-low while fake ACP session only advertises
+	// gemini-4-hydrogen-low, forcing generateOneImage to fall back from Flash to Hydrogen.
 	cfg := currentConfig()
 	cfg.LimitsTracking = true
 	cfg.EnforceLimits = true
 	setConfig(cfg)
 
-	cacheDir := t.TempDir()
-	oldOverride := modelCacheDirOverride
-	modelCacheDirOverride = cacheDir
-	t.Cleanup(func() { modelCacheDirOverride = oldOverride })
-
 	acctCfg, err := withAccount(cfg, map[string]any{"home": home})
 	if err != nil {
 		t.Fatalf("withAccount: %v", err)
 	}
-	writeModelCatalogCache(acctCfg, []modelInfo{
-		{ID: "agy/gemini-3.8-flash-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-3.8-flash-low"},
-		builtinImageModel(),
-	}, map[string]string{
-		"agy/gemini-3.8-flash-low": "gemini-3.8-flash-low",
-	})
 	invalidateModels()
 	t.Cleanup(invalidateModels)
+	modelCatalog.Lock()
+	modelCatalog.entries[catalogKey(acctCfg)] = &catalogEntry{
+		home:      acctCfg.AccountHome,
+		fetchedAt: time.Now(),
+		models: []modelInfo{
+			{ID: "agy/gemini-3.8-flash-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-3.8-flash-low"},
+			builtinImageModel(),
+		},
+		nativeByID: map[string]string{
+			"agy/gemini-3.8-flash-low": "gemini-3.8-flash-low",
+		},
+	}
+	modelCatalog.Unlock()
+	if got := selectImageCoordinatorModel(acctCfg); got != "gemini-3.8-flash-low" {
+		t.Fatalf("selectImageCoordinatorModel = %q, want %q before fallback", got, "gemini-3.8-flash-low")
+	}
 
 	zero := 0.0
 	half := 0.5
@@ -922,6 +932,13 @@ func TestImageFallbackCoordinatorQuotaEnforcementAndHeaders(t *testing.T) {
 	}
 	if gotGroup := resp.Headers.Get("X-AGY-Limit-Group"); gotGroup != "Hydrogen Group" {
 		t.Fatalf("X-AGY-Limit-Group = %q, want %q", gotGroup, "Hydrogen Group")
+	}
+	modelBytes, err := os.ReadFile(modelLog)
+	if err != nil {
+		t.Fatalf("read model log: %v", err)
+	}
+	if strings.TrimSpace(string(modelBytes)) != "gemini-4-hydrogen-low" {
+		t.Fatalf("session/set_model = %q, want %q", strings.TrimSpace(string(modelBytes)), "gemini-4-hydrogen-low")
 	}
 }
 
@@ -1110,6 +1127,67 @@ func TestImageFallbackSkipsIdenticalInputImage(t *testing.T) {
 	}
 	if gotPath != genPath || !bytes.Equal(gotBytes, genData) {
 		t.Fatalf("got %q, want %q (generated image, not input copy)", gotPath, genPath)
+	}
+
+	// Named path matching input bytes must also be skipped in favor of generated output.
+	gotPath, gotBytes, _, err = findGeneratedImage(brainDir, refCopyPath, refData)
+	if err != nil {
+		t.Fatalf("findGeneratedImage(named input): %v", err)
+	}
+	if gotPath != genPath || !bytes.Equal(gotBytes, genData) {
+		t.Fatalf("named input got %q, want %q", gotPath, genPath)
+	}
+
+	// A newer oversized image (20000x20000 header) must not beat an older valid image,
+	// whether found via fallback walk or named directly in response text.
+	oversizedPath := filepath.Join(brainDir, "oversized.png")
+	if err := os.WriteFile(oversizedPath, makeOversizedPNGHeader(20000, 20000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newest := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(oversizedPath, newest, newest)
+	for _, reply := range []string{"Done", oversizedPath} {
+		gotPath, gotBytes, _, err = findGeneratedImage(brainDir, reply, refData)
+		if err != nil {
+			t.Fatalf("findGeneratedImage(%q) with oversized candidate: %v", reply, err)
+		}
+		if gotPath != genPath || !bytes.Equal(gotBytes, genData) {
+			t.Fatalf("findGeneratedImage(%q) got %q, want %q", reply, gotPath, genPath)
+		}
+	}
+}
+
+func TestImageACPDoesNotRetryOnStructuredTOSError(t *testing.T) {
+	pngFixture := testPNGBytes(t, color.RGBA{50, 100, 150, 255})
+	cfg, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	cfg.AccountHome = home
+	cfg.AutoDisableTOS = true
+	_, saves := setupTOSAuth(t, cfg)
+	t.Setenv("IMG_TOS_FAIL_EXIT", "1")
+
+	_, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"should not retry after ToS"}`),
+	})
+	if err == nil {
+		t.Fatalf("expected ToS failure")
+	}
+	pe := asPluginError(err)
+	if pe.Code != agyTOSDisabledCode || pe.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("got %s/%d, want %s/503", pe.Code, pe.HTTPStatus, agyTOSDisabledCode)
+	}
+	if len(*saves) == 0 {
+		t.Fatalf("expected host.auth.save to disable account")
+	}
+	rawPrompts, err := os.ReadFile(promptLog)
+	if err != nil {
+		t.Fatalf("read prompt log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawPrompts)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt (no retry after ToS), got %d", len(lines))
 	}
 }
 

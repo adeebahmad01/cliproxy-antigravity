@@ -845,6 +845,9 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	effectiveCoordinator := coordinatorModel
 
 	for i := 0; i < imgReq.N; i++ {
+		if err := ctx.Err(); err != nil {
+			return executorResponse{}, classifyAgyError(err, "")
+		}
 		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat, inputBytes)
 		if genErr != nil {
 			return executorResponse{}, genErr
@@ -894,10 +897,18 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	}, nil
 }
 
+func isTOSFailure(err error) bool {
+	var violation *structuredTOSError
+	if errors.As(err, &violation) {
+		return true
+	}
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == agyTOSDisabledCode
+}
+
 func generateOneImage(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputBytes [][]byte) ([]byte, string, agyUsage, string, error) {
 	imgBytes, imgMIME, usage, usedModel, err, retryable := generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
-	var violation *structuredTOSError
-	if err != nil && cfg.Mode == modeACP && retryable && ctx.Err() == nil && !errors.As(err, &violation) {
+	if err != nil && cfg.Mode == modeACP && retryable && ctx.Err() == nil && !isTOSFailure(err) {
 		imgBytes, imgMIME, usage, usedModel, err, _ = generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
 	}
 	return imgBytes, imgMIME, usage, usedModel, err
@@ -1048,6 +1059,9 @@ func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) 
 			resolved = filepath.Join(brainDir, resolved)
 		}
 		if data, mimeType, ok := readSafeBrainImage(brainDir, resolved); ok {
+			if matchesAnyImageBytes(data, excludeInputs) || validateImageDimensions(data) != nil {
+				continue
+			}
 			return filepath.Clean(resolved), data, mimeType, nil
 		}
 	}
@@ -1078,7 +1092,7 @@ func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) 
 		if !ok {
 			return
 		}
-		if matchesAnyImageBytes(data, excludeInputs) {
+		if matchesAnyImageBytes(data, excludeInputs) || validateImageDimensions(data) != nil {
 			return
 		}
 		best = foundImage{
