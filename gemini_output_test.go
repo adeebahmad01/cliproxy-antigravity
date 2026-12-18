@@ -28,11 +28,11 @@ func testGrounding(t *testing.T) map[string]any {
 
 func TestPluginDeclaresGeminiOutputOnly(t *testing.T) {
 	caps := pluginRegistration().Capabilities
-	if !reflect.DeepEqual(caps.ExecutorInputFormats, []string{"chat-completions"}) {
-		t.Fatalf("input formats must stay chat-completions, got %v", caps.ExecutorInputFormats)
+	if !reflect.DeepEqual(caps.ExecutorInputFormats, []string{"chat-completions", "openai-image"}) {
+		t.Fatalf("input formats must stay chat-completions and openai-image, got %v", caps.ExecutorInputFormats)
 	}
-	if !reflect.DeepEqual(caps.ExecutorOutputFormats, []string{"chat-completions", "gemini"}) {
-		t.Fatalf("output formats must add gemini after chat-completions, got %v", caps.ExecutorOutputFormats)
+	if !reflect.DeepEqual(caps.ExecutorOutputFormats, []string{"chat-completions", "gemini", "openai-image"}) {
+		t.Fatalf("output formats must include chat-completions, gemini, openai-image, got %v", caps.ExecutorOutputFormats)
 	}
 }
 

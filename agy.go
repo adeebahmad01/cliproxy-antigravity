@@ -249,7 +249,14 @@ func readModelCatalogCache(cfg pluginConfig) ([]modelInfo, map[string]string) {
 	if cached.BinaryPath != cfg.BinaryPath || cached.AccountHome != cfg.AccountHome || len(cached.Models) == 0 {
 		return nil, nil
 	}
-	return cached.Models, cached.NativeByID
+	if !imageGenerationAvailable(cfg) {
+		models := stripBuiltinImageModel(cached.Models)
+		if len(models) == 0 {
+			return nil, nil
+		}
+		return models, stripBuiltinImageNativeMap(cached.NativeByID)
+	}
+	return upgradeBuiltinImageModel(cached.Models), cached.NativeByID
 }
 
 // mergeCatalogModels keeps the first entry per ID so a stale cache cannot shadow
@@ -320,7 +327,9 @@ func cachedEnabledModels(cfg pluginConfig) []modelInfo {
 	}
 	modelCatalog.Unlock()
 	if len(merged) == 0 {
-		merged, _ = builtinCatalog()
+		merged, _ = builtinCatalog(cfg)
+	} else {
+		merged = syncBuiltinImageModel(merged, imageGenerationAvailable(cfg))
 	}
 	return cloneModels(merged)
 }
@@ -404,7 +413,7 @@ func discoverModels(cfg pluginConfig) []modelInfo {
 	return cloneModels(models)
 }
 
-func builtinCatalog() ([]modelInfo, map[string]string) {
+func builtinCatalog(cfg pluginConfig) ([]modelInfo, map[string]string) {
 	models := standardBuiltinModels()
 	nativeByID := map[string]string{
 		"agy/default":                     "",
@@ -420,7 +429,32 @@ func builtinCatalog() ([]modelInfo, map[string]string) {
 		"gemini-3.8-flash-low":            "gemini-3.8-flash-low",
 		"Gemini 3.8 Flash (Low)":          "gemini-3.8-flash-low",
 	}
+	if imageGenerationAvailable(cfg) {
+		models = append(models, builtinImageModel())
+		nativeByID[imageModelID] = imageModelID
+		nativeByID["agy/"+imageModelID] = imageModelID
+		nativeByID["antigravity/"+imageModelID] = imageModelID
+	}
 	return models, nativeByID
+}
+
+// cachedCatalogModels returns in-memory or disk-cached catalog models without
+// blocking on in-flight discovery or starting a new agy discovery process.
+func cachedCatalogModels(cfg pluginConfig) ([]modelInfo, map[string]string) {
+	key := catalogKey(cfg)
+	modelCatalog.Lock()
+	entry := modelCatalog.entries[key]
+	if entry != nil && len(entry.models) > 0 {
+		models := syncBuiltinImageModel(entry.models, imageGenerationAvailable(cfg))
+		nativeByID := entry.nativeByID
+		if !imageGenerationAvailable(cfg) {
+			nativeByID = stripBuiltinImageNativeMap(nativeByID)
+		}
+		modelCatalog.Unlock()
+		return models, nativeByID
+	}
+	modelCatalog.Unlock()
+	return readModelCatalogCache(cfg)
 }
 
 // loadCatalog returns the catalog of cfg's account home; ok is false when discovery failed and the
@@ -439,6 +473,10 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 		case cached && (time.Since(entry.fetchedAt) < catalogTTL || entry.loading != nil || time.Since(entry.failedAt) < catalogRetryAfter):
 			models, nativeByID = entry.models, entry.nativeByID
 			modelCatalog.Unlock()
+			models = syncBuiltinImageModel(models, imageGenerationAvailable(cfg))
+			if !imageGenerationAvailable(cfg) {
+				nativeByID = stripBuiltinImageNativeMap(nativeByID)
+			}
 			return models, nativeByID, true
 		case entry.loading != nil:
 			wait := entry.loading
@@ -447,7 +485,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 			continue
 		case time.Since(entry.failedAt) < catalogRetryAfter:
 			if cachedModels, cachedMapping := readModelCatalogCache(cfg); len(cachedModels) > 0 {
-				cachedModels = normalizeCachedModelNames(cachedModels)
+				cachedModels = normalizeCachedModelNames(cfg, cachedModels)
 				if modelCatalog.entries[key] == entry {
 					entry.models, entry.nativeByID = cachedModels, cachedMapping
 				}
@@ -455,7 +493,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 				return cachedModels, cachedMapping, true
 			}
 			modelCatalog.Unlock()
-			models, nativeByID = builtinCatalog()
+			models, nativeByID = builtinCatalog(cfg)
 			return models, nativeByID, false
 		}
 		loading := make(chan struct{})
@@ -474,9 +512,12 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 		} else {
 			entry.failedAt = time.Now()
 			if cached {
-				models, nativeByID, ok = entry.models, entry.nativeByID, true
+				models, nativeByID, ok = syncBuiltinImageModel(entry.models, imageGenerationAvailable(cfg)), entry.nativeByID, true
+				if !imageGenerationAvailable(cfg) {
+					nativeByID = stripBuiltinImageNativeMap(nativeByID)
+				}
 			} else if cachedModels, cachedMapping := readModelCatalogCache(cfg); len(cachedModels) > 0 {
-				models = mergeCatalogModels(models, normalizeCachedModelNames(cachedModels))
+				models = mergeCatalogModels(models, normalizeCachedModelNames(cfg, cachedModels))
 				nativeByID = mergeCatalogMapping(nativeByID, cachedMapping)
 				if modelCatalog.entries[key] == entry {
 					entry.models, entry.nativeByID = models, nativeByID
@@ -491,7 +532,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 }
 
 func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
-	models, nativeByID := builtinCatalog()
+	models, nativeByID := builtinCatalog(cfg)
 	discoveryComplete := false
 
 	if cfg.Mode == modeACP {
@@ -590,8 +631,8 @@ func containsFold(values []string, target string) bool {
 	return false
 }
 
-func normalizeCachedModelNames(models []modelInfo) []modelInfo {
-	out := cloneModels(models)
+func normalizeCachedModelNames(cfg pluginConfig, models []modelInfo) []modelInfo {
+	out := cloneModels(syncBuiltinImageModel(models, imageGenerationAvailable(cfg)))
 	for i := range out {
 		if out[i].ID != "" {
 			out[i].Name = out[i].ID
@@ -778,7 +819,7 @@ func cachedNativeMapping(cfg pluginConfig) map[string]string {
 	if _, diskMapping := readModelCatalogCache(cfg); len(diskMapping) > 0 {
 		return diskMapping
 	}
-	_, builtinMapping := builtinCatalog()
+	_, builtinMapping := builtinCatalog(cfg)
 	return builtinMapping
 }
 
