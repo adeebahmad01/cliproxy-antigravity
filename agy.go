@@ -1521,7 +1521,7 @@ func agyIdleBanner(body string, partial bool) bool {
 		return partial
 	}
 	d, err := time.ParseDuration(raw)
-	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, tail)))
+	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, strings.TrimLeftFunc(tail, unicode.IsSpace))))
 }
 
 const agyNotFoundBanner = "not_found (code 404): requested entity was not found."

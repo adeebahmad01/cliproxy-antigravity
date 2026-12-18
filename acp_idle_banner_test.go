@@ -8,7 +8,11 @@ import (
 const idleBanner = "\n⚠ agent executor error: generating and executing: request failed: stream idle timeout (5m0s): context deadline exceeded\n"
 
 func TestACPIdleBanner(t *testing.T) {
-	for _, s := range []string{idleBanner, strings.Replace(strings.Replace(idleBanner, "⚠", "⚠️  ", 1), "5m0s", "1m2.5s", 1)} {
+	for _, s := range []string{
+		idleBanner,
+		strings.Replace(idleBanner, "):", ") :", 1),
+		strings.Replace(strings.Replace(idleBanner, "⚠", "⚠️  ", 1), "5m0s", "1m2.5s", 1),
+	} {
 		for i := 1; i <= len(s); i++ {
 			if !streamHeldForLeadingBanner(s[:i], 0) {
 				t.Fatalf("released at byte %d", i)
