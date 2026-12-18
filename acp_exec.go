@@ -130,12 +130,19 @@ func newSSRFSafeHTTPClient() *http.Client {
 }
 
 func fetchRemoteAttachment(rawURL string, maxBytes int64) ([]byte, string, error) {
+	return fetchRemoteAttachmentContext(context.Background(), rawURL, maxBytes)
+}
+
+func fetchRemoteAttachmentContext(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	if _, err := validateRemoteURL(rawURL); err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), acpImageFetchTimeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, acpImageFetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}

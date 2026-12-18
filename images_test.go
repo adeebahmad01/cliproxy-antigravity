@@ -216,8 +216,30 @@ func TestImageRegistrationAndStaticModel(t *testing.T) {
 		}
 	}
 
-	// Opt-in enabled: nano-banana appears with openai-image metadata.
-	reconfReq, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte("image_generation_enabled: true\n")})
+	// Opt-in enabled in mode: print: nano-banana must NOT appear in model.static.
+	reconfPrintReq, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte("mode: print\nimage_generation_enabled: true\n")})
+	if _, err := handleMethod(methodPluginReconfigure, reconfPrintReq); err != nil {
+		t.Fatalf("plugin.reconfigure (print) error: %v", err)
+	}
+	staticRaw, err = handleMethod(methodModelStatic, nil)
+	if err != nil {
+		t.Fatalf("model.static (enabled, print) error: %v", err)
+	}
+	if err := json.Unmarshal(staticRaw, &staticEnv); err != nil || !staticEnv.OK {
+		t.Fatalf("model.static (enabled, print) envelope: %s err=%v", staticRaw, err)
+	}
+	modelsResp = modelResponse{}
+	if err := json.Unmarshal(staticEnv.Result, &modelsResp); err != nil {
+		t.Fatalf("decode modelResponse (enabled, print): %v", err)
+	}
+	for _, m := range modelsResp.Models {
+		if m.ID == imageModelID {
+			t.Fatalf("model.static unexpectedly included %q when mode is print", imageModelID)
+		}
+	}
+
+	// Opt-in enabled in mode: acp: nano-banana appears with openai-image metadata.
+	reconfReq, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte("mode: acp\nimage_generation_enabled: true\n")})
 	if _, err := handleMethod(methodPluginReconfigure, reconfReq); err != nil {
 		t.Fatalf("plugin.reconfigure error: %v", err)
 	}
@@ -279,7 +301,8 @@ func TestImageModelPreservedAcrossOldDiskCache(t *testing.T) {
 		t.Fatalf("readModelCatalogCache included %q in nativeByID when ImageGenerationEnabled is false", imageModelID)
 	}
 
-	// 2. When enabled, older disk cache containing nano-banana without Type gets upgraded on read.
+	// 2. When enabled in ACP mode, older disk cache containing nano-banana without Type gets upgraded on read.
+	cfg.Mode = modeACP
 	cfg.ImageGenerationEnabled = true
 	cachedModels, _ := readModelCatalogCache(cfg)
 	var upgraded *modelInfo
@@ -1596,18 +1619,23 @@ func TestAcquireACPContextRespectsCanceledCtx(t *testing.T) {
 	}()
 
 	// Wait until the waiter registers on pending.waiters.
+	observedWaiter := false
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		acpPool.Lock()
 		w := pending.waiters
 		acpPool.Unlock()
 		if w == 1 {
+			observedWaiter = true
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	waitCancel()
 	wg.Wait()
+	if !observedWaiter {
+		t.Fatal("timed out waiting for waiter to register on pending.waiters")
+	}
 
 	if !errors.Is(waitErr, context.Canceled) {
 		t.Fatalf("expected waiter to return context.Canceled, got %v", waitErr)
@@ -1617,5 +1645,227 @@ func TestAcquireACPContextRespectsCanceledCtx(t *testing.T) {
 	acpPool.Unlock()
 	if remaining != 0 {
 		t.Fatalf("pending.waiters = %d after waiter canceled, want 0", remaining)
+	}
+}
+
+func TestAcquireACPContextInitiatorTimeoutDoesNotFailWaiter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agy acp is a shell script")
+	}
+	resetACPQuiesceForTest()
+	t.Cleanup(func() {
+		closeAllACP()
+		resetACPQuiesceForTest()
+	})
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  if [ "$method" = "initialize" ]; then
+    sleep 0.15
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+  fi
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := defaultConfig()
+	cfg.BinaryPath = bin
+	cfg.Mode = modeACP
+	cfg.AccountHome = filepath.Join(dir, "home")
+	if err := os.MkdirAll(cfg.AccountHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	key := acpPoolKey(cfg)
+	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer initCancel()
+
+	initDone := make(chan error, 1)
+	go func() {
+		_, err := acquireACPContext(initCtx, cfg)
+		initDone <- err
+	}()
+
+	var pending *acpStart
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		acpPool.Lock()
+		pending = acpPool.starting[key]
+		acpPool.Unlock()
+		if pending != nil {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if pending == nil {
+		t.Fatal("initiator did not register pending startup")
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	waitClient, waitErr := acquireACPContext(waitCtx, cfg)
+	if waitErr != nil {
+		t.Fatalf("concurrent waiter failed when initiator timed out: %v", waitErr)
+	}
+	if waitClient == nil || !waitClient.alive() {
+		t.Fatal("concurrent waiter received nil or dead client")
+	}
+	defer func() {
+		waitClient.busy.Add(-1)
+		trimACPAfterWork()
+	}()
+
+	initErr := <-initDone
+	var pe *pluginError
+	if !errors.As(initErr, &pe) || pe.HTTPStatus != http.StatusGatewayTimeout {
+		t.Fatalf("initiator error = %v, want 504 gateway timeout pluginError", initErr)
+	}
+	if busy := waitClient.busy.Load(); busy != 1 {
+		t.Fatalf("client.busy = %d, want 1 (only waiter should hold a reservation)", busy)
+	}
+}
+
+func TestFindGeneratedImageSkipsTruncatedHeaderOnlyPNG(t *testing.T) {
+	brainDir := t.TempDir()
+	validPNG := testPNGBytes(t, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	// Valid PNG header + IHDR chunk (passes image.DecodeConfig), truncated before IDAT/IEND (fails image.Decode).
+	truncatedPNG := append([]byte(nil), validPNG[:33]...)
+
+	olderValid := filepath.Join(brainDir, "valid.png")
+	if err := os.WriteFile(olderValid, validPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newerTruncated := filepath.Join(brainDir, "truncated.png")
+	if err := os.WriteFile(newerTruncated, truncatedPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-2 * time.Minute)
+	newTime := time.Now().Add(-1 * time.Minute)
+	if err := os.Chtimes(olderValid, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newerTruncated, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Named truncated candidate is skipped in favor of fallback valid PNG.
+	gotPath, gotBytes, gotMIME, err := findGeneratedImage(brainDir, newerTruncated)
+	if err != nil {
+		t.Fatalf("findGeneratedImage(named truncated) error: %v", err)
+	}
+	if gotPath != olderValid {
+		t.Fatalf("gotPath = %q, want %q", gotPath, olderValid)
+	}
+	if !bytes.Equal(gotBytes, validPNG) || gotMIME != "image/png" {
+		t.Fatalf("unexpected image bytes or mime (%q)", gotMIME)
+	}
+
+	// 2. Fallback walk skips newer truncated PNG and selects older valid PNG.
+	gotPath, gotBytes, gotMIME, err = findGeneratedImage(brainDir, "Done")
+	if err != nil {
+		t.Fatalf("findGeneratedImage(fallback) error: %v", err)
+	}
+	if gotPath != olderValid {
+		t.Fatalf("fallback gotPath = %q, want %q", gotPath, olderValid)
+	}
+	if !bytes.Equal(gotBytes, validPNG) || gotMIME != "image/png" {
+		t.Fatalf("unexpected fallback image bytes or mime (%q)", gotMIME)
+	}
+}
+
+func TestExecuteImageConcurrencyLimiterBlocksBeforeParseAndFetch(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode = modeACP
+	cfg.ImageGenerationEnabled = true
+	cfg.ImageMaxConcurrency = 1
+	setConfig(cfg)
+	t.Cleanup(func() {
+		setConfig(defaultConfig())
+	})
+
+	release, err := acquireImageSlot(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("acquireImageSlot setup error: %v", err)
+	}
+	releasedAt := make(chan time.Time, 1)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		releasedAt <- time.Now()
+		release()
+	}()
+
+	// Empty prompt would fail immediately in parseImageRequestWithLimit if parsing ran before acquireImageSlot.
+	req := rpcExecutorRequest{
+		Model:   imageModelID,
+		Payload: []byte(`{"prompt":""}`),
+	}
+	_, execErr := executeImage(req)
+	finishedAt := time.Now()
+	relTime := <-releasedAt
+
+	if execErr == nil {
+		t.Fatal("expected executeImage error for empty prompt")
+	}
+	var pe *pluginError
+	if !errors.As(execErr, &pe) || pe.Code != errorCodeRequestScoped {
+		t.Fatalf("expected request_scoped error after slot release, got %v", execErr)
+	}
+	if finishedAt.Before(relTime) {
+		t.Fatalf("executeImage finished (%v) before concurrency slot was released (%v)", finishedAt, relTime)
+	}
+}
+
+func TestGenerateOneImageToSRetryDecision(t *testing.T) {
+	validPNG := testPNGBytes(t, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+
+	// 1. Direct isTOSFailure classification check.
+	if !isTOSFailure(&structuredTOSError{error: errors.New("TOS_VIOLATION")}) {
+		t.Fatal("expected structuredTOSError to be classified as ToS failure")
+	}
+	if !isTOSFailure(pError(agyTOSDisabledCode, "tos disabled", http.StatusForbidden)) {
+		t.Fatal("expected agyTOSDisabledCode pluginError to be classified as ToS failure")
+	}
+	if isTOSFailure(pRetryableError("agy_acp_crashed", "process exited", http.StatusBadGateway)) {
+		t.Fatal("expected transient crash error not to be classified as ToS failure")
+	}
+
+	// 2. Non-ToS retryable crash retries once and succeeds.
+	cfg, _, _, _, _ := setupFakeImageACP(t, modeACP, validPNG, "png")
+	crashMarker := filepath.Join(t.TempDir(), "crashed-once")
+	t.Setenv("IMG_CRASH_ONCE_MARKER", crashMarker)
+	blocks := []acpPromptBlock{{"type": "text", "text": "draw a cat"}}
+	imgBytes, imgMIME, _, _, err := generateOneImage(context.Background(), cfg, "", false, blocks, "", nil)
+	if err != nil {
+		t.Fatalf("expected non-ToS transient crash to retry and succeed, got %v", err)
+	}
+	if !bytes.Equal(imgBytes, validPNG) || imgMIME != "image/png" {
+		t.Fatalf("unexpected image output after retry: len=%d mime=%q", len(imgBytes), imgMIME)
+	}
+
+	// 3. ToS failure does NOT retry (prompt log records exactly 1 attempt).
+	cfgTOS, homeTOS, _, promptLogTOS, _ := setupFakeImageACP(t, modeACP, validPNG, "png")
+	cfgTOS.AccountHome = homeTOS
+	cfgTOS.AutoDisableTOS = true
+	_, _ = setupTOSAuth(t, cfgTOS)
+	t.Setenv("IMG_CRASH_ONCE_MARKER", "")
+	t.Setenv("IMG_TOS_FAIL_EXIT", "1")
+	_, _, _, _, tosErr := generateOneImage(context.Background(), cfgTOS, "", false, blocks, "", nil)
+	if tosErr == nil || !isTOSFailure(tosErr) {
+		t.Fatalf("expected ToS failure, got %v", tosErr)
+	}
+	logBytes, readErr := os.ReadFile(promptLogTOS)
+	if readErr != nil {
+		t.Fatalf("read promptLogTOS: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt for ToS failure (no retry), got %d: %q", len(lines), string(logBytes))
 	}
 }

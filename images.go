@@ -236,11 +236,15 @@ func isImageEditEndpoint(meta map[string]any) bool {
 	return p == "/v1/images/edits" || strings.HasSuffix(p, "/images/edits")
 }
 
-func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
-	return parseImageRequestWithLimit(req, 0)
+func imageGenerationAvailable(cfg pluginConfig) bool {
+	return cfg.ImageGenerationEnabled && cfg.Mode == modeACP
 }
 
-func parseImageRequestWithLimit(req rpcExecutorRequest, maxPromptBytes int) (imageGenerationRequest, error) {
+func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
+	return parseImageRequestWithLimit(context.Background(), req, 0)
+}
+
+func parseImageRequestWithLimit(ctx context.Context, req rpcExecutorRequest, maxPromptBytes int) (imageGenerationRequest, error) {
 	body := req.Payload
 	if len(body) == 0 {
 		body = req.OriginalRequest
@@ -269,7 +273,7 @@ func parseImageRequestWithLimit(req rpcExecutorRequest, maxPromptBytes int) (ima
 			return parsed, nil
 		}
 	}
-	parsed, err = parseJSONImageRequest(body, req.Model, maxPromptBytes)
+	parsed, err = parseJSONImageRequest(ctx, body, req.Model, maxPromptBytes)
 	if err != nil {
 		return imageGenerationRequest{}, err
 	}
@@ -395,7 +399,7 @@ func readLimitedPart(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func parseJSONImageRequest(body []byte, defaultModel string, maxPromptBytes int) (imageGenerationRequest, error) {
+func parseJSONImageRequest(ctx context.Context, body []byte, defaultModel string, maxPromptBytes int) (imageGenerationRequest, error) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return imageGenerationRequest{}, pError(errorCodeRequestScoped, "image request body is empty", http.StatusBadRequest)
 	}
@@ -446,7 +450,7 @@ func parseJSONImageRequest(body []byte, defaultModel string, maxPromptBytes int)
 		return imageGenerationRequest{}, pError(errorCodeRequestScoped, fmt.Sprintf("at most %d reference images are supported", imageMaxRefs), http.StatusBadRequest)
 	}
 	for _, ref := range refs {
-		img, err := decodeJSONImageInput(ref)
+		img, err := decodeJSONImageInput(ctx, ref)
 		if err != nil {
 			return imageGenerationRequest{}, err
 		}
@@ -457,7 +461,7 @@ func parseJSONImageRequest(body []byte, defaultModel string, maxPromptBytes int)
 		return imageGenerationRequest{}, err
 	}
 	if maskRef != "" {
-		mask, err := decodeJSONImageInput(maskRef)
+		mask, err := decodeJSONImageInput(ctx, maskRef)
 		if err != nil {
 			return imageGenerationRequest{}, err
 		}
@@ -575,7 +579,7 @@ func extractImageObjectRef(obj map[string]any) string {
 	return ""
 }
 
-func decodeJSONImageInput(ref string) (imageInputData, error) {
+func decodeJSONImageInput(ctx context.Context, ref string) (imageInputData, error) {
 	ref = strings.TrimSpace(ref)
 	lowerRef := strings.ToLower(ref)
 	switch {
@@ -608,7 +612,7 @@ func decodeJSONImageInput(ref string) (imageInputData, error) {
 		return imageInputData{Data: data, MIMEType: mimeType}, nil
 
 	case strings.HasPrefix(lowerRef, "https://"):
-		data, _, err := fetchRemoteAttachment(ref, acpImageMaxBytes)
+		data, _, err := fetchRemoteAttachmentContext(ctx, ref, acpImageMaxBytes)
 		if err != nil {
 			return imageInputData{}, pError(errorCodeRequestScoped, err.Error(), http.StatusBadRequest)
 		}
@@ -695,7 +699,7 @@ func selectImageCoordinatorModel(cfg pluginConfig) string {
 	if explicit := stripModelProviderPrefix(cfg.ImageCoordinatorModel); explicit != "" {
 		return explicit
 	}
-	models, nativeByID, _ := loadCatalog(cfg)
+	models, nativeByID := cachedCatalogModels(cfg)
 	candidates := make([]string, 0, len(models))
 	for _, m := range models {
 		if m.Type == imageFormatOpenAI || isImageModel(m.ID) || m.ID == "agy/default" {
@@ -944,16 +948,6 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	if strings.TrimSpace(req.Model) != "" && !isImageModel(req.Model) {
 		return executorResponse{}, validateImageModel(req.Model, "")
 	}
-	imgReq, err := parseImageRequestWithLimit(req, cfg.MaxPromptBytes)
-	if err != nil {
-		return executorResponse{}, err
-	}
-	if err := validateImageModel(req.Model, imgReq.Model); err != nil {
-		return executorResponse{}, err
-	}
-	if cfg.MaxPromptBytes > 0 && len(imgReq.Prompt) > cfg.MaxPromptBytes {
-		return executorResponse{}, pError(errorCodeRequestScoped, fmt.Sprintf("image prompt size %d bytes exceeds max_prompt_bytes (%d)", len(imgReq.Prompt), cfg.MaxPromptBytes), http.StatusBadRequest)
-	}
 	if err := accountCoolingError(cfg); err != nil {
 		return executorResponse{}, err
 	}
@@ -966,6 +960,17 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, classifyAgyError(err, "")
 	}
 	defer releaseSlot()
+
+	imgReq, err := parseImageRequestWithLimit(ctx, req, cfg.MaxPromptBytes)
+	if err != nil {
+		return executorResponse{}, err
+	}
+	if err := validateImageModel(req.Model, imgReq.Model); err != nil {
+		return executorResponse{}, err
+	}
+	if cfg.MaxPromptBytes > 0 && len(imgReq.Prompt) > cfg.MaxPromptBytes {
+		return executorResponse{}, pError(errorCodeRequestScoped, fmt.Sprintf("image prompt size %d bytes exceeds max_prompt_bytes (%d)", len(imgReq.Prompt), cfg.MaxPromptBytes), http.StatusBadRequest)
+	}
 
 	if err := beginACPWork(); err != nil {
 		return executorResponse{}, err
@@ -1151,11 +1156,11 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable && !sawUpdate
 	}
 
-	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response, inputHashes...)
+	_, imgBytes, imgMIME, decodedImg, err := findAndDecodeGeneratedImage(brainDir, result.Response, inputHashes...)
 	if err != nil {
 		return nil, "", agyUsage{}, "", err, false
 	}
-	imgBytes, imgMIME, err = transcodeImageIfNeeded(imgBytes, imgMIME, outputFormat)
+	imgBytes, imgMIME, err = transcodeDecodedImage(imgBytes, decodedImg, imgMIME, outputFormat)
 	if err != nil {
 		return nil, "", agyUsage{}, "", err, false
 	}
@@ -1202,12 +1207,17 @@ func matchesAnyImageHash(data []byte, excluded [][32]byte) bool {
 }
 
 func findGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte) (string, []byte, string, error) {
+	path, data, mimeType, _, err := findAndDecodeGeneratedImage(brainDir, responseText, excludeHashes...)
+	return path, data, mimeType, err
+}
+
+func findAndDecodeGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte) (string, []byte, string, image.Image, error) {
 	info, err := os.Lstat(brainDir)
 	if err != nil {
-		return "", nil, "", pError("agy_image_missing", "Antigravity image-generator did not produce an image directory", http.StatusBadGateway)
+		return "", nil, "", nil, pError("agy_image_missing", "Antigravity image-generator did not produce an image directory", http.StatusBadGateway)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", nil, "", pError("agy_image_missing", "Antigravity image brain directory is not a regular directory", http.StatusBadGateway)
+		return "", nil, "", nil, pError("agy_image_missing", "Antigravity image brain directory is not a regular directory", http.StatusBadGateway)
 	}
 
 	for _, cand := range extractCandidatePaths(responseText) {
@@ -1219,7 +1229,11 @@ func findGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte
 			if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 				continue
 			}
-			return filepath.Clean(resolved), data, mimeType, nil
+			decoded, _, decodeErr := image.Decode(bytes.NewReader(data))
+			if decodeErr != nil {
+				continue
+			}
+			return filepath.Clean(resolved), data, mimeType, decoded, nil
 		}
 	}
 
@@ -1227,6 +1241,7 @@ func findGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte
 		path     string
 		data     []byte
 		mimeType string
+		decoded  image.Image
 		modTime  time.Time
 	}
 	var best foundImage
@@ -1252,19 +1267,24 @@ func findGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte
 		if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 			return
 		}
+		decoded, _, decodeErr := image.Decode(bytes.NewReader(data))
+		if decodeErr != nil {
+			return
+		}
 		best = foundImage{
 			path:     path,
 			data:     data,
 			mimeType: mimeType,
+			decoded:  decoded,
 			modTime:  modTime,
 		}
 		hasBest = true
 	})
 
 	if !hasBest {
-		return "", nil, "", pError("agy_image_missing", "Antigravity image-generator did not produce a valid image file", http.StatusBadGateway)
+		return "", nil, "", nil, pError("agy_image_missing", "Antigravity image-generator did not produce a valid image file", http.StatusBadGateway)
 	}
-	return best.path, best.data, best.mimeType, nil
+	return best.path, best.data, best.mimeType, best.decoded, nil
 }
 
 func extractCandidatePaths(text string) []string {
@@ -1379,8 +1399,13 @@ func walkSafeBrainDir(dir string, depth int, visited *int, visit func(path strin
 	if depth > imageMaxBrainWalkDepth || *visited >= imageMaxBrainWalkFiles {
 		return
 	}
-	entries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
 	if err != nil {
+		return
+	}
+	entries, err := f.ReadDir(imageMaxBrainWalkFiles - *visited)
+	_ = f.Close()
+	if err != nil && len(entries) == 0 {
 		return
 	}
 	for _, entry := range entries {
@@ -1391,6 +1416,7 @@ func walkSafeBrainDir(dir string, depth int, visited *int, visit func(path strin
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
+		*visited++
 		child := filepath.Join(dir, name)
 		fi, err := os.Lstat(child)
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -1400,7 +1426,6 @@ func walkSafeBrainDir(dir string, depth int, visited *int, visit func(path strin
 			walkSafeBrainDir(child, depth+1, visited, visit)
 			continue
 		}
-		*visited++
 		visit(child, fi)
 	}
 }
@@ -1427,6 +1452,10 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 	if err != nil {
 		return nil, "", pError("agy_image_transcode_failed", "generated image failed decode validation: "+err.Error(), http.StatusBadGateway)
 	}
+	return transcodeDecodedImage(data, img, currentMIME, targetFormat)
+}
+
+func transcodeDecodedImage(data []byte, img image.Image, currentMIME, targetFormat string) ([]byte, string, error) {
 	switch targetFormat {
 	case "":
 		return data, currentMIME, nil

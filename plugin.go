@@ -654,7 +654,7 @@ func pluginRegistration() registration {
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
 				{Name: "image_generation_enabled", Type: "boolean", Default: defaults.ImageGenerationEnabled, Description: "Enable OpenAI-compatible image generation and editing via nano-banana (requires mode: acp; default: false)."},
 				{Name: "image_max_concurrency", Type: "integer", Default: defaults.ImageMaxConcurrency, Description: "Maximum concurrent image generation requests (default: 2, range 1-16; 0 uses default)."},
-				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model or agy's default."},
+				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model and falls back to the first available session model if none is present (pin this field to avoid falling back to a heavier model)."},
 			},
 		},
 		Capabilities: registrationCapability{

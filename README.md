@@ -141,7 +141,7 @@ plugins:
       model_api_max_retries: 0 # explicit 0 disables internal retries; omit to inherit the environment
       image_generation_enabled: false # opt in to /v1/images/* via nano-banana (requires mode: acp)
       image_max_concurrency: 2 # max concurrent image generation requests (1-16; 0 uses default 2)
-      image_coordinator_model: "" # optional agy model used to invoke image-generator; empty auto-selects a lightweight model
+      image_coordinator_model: "" # optional agy model used to invoke image-generator; empty prefers a lightweight model and falls back to the first available session model
 ```
 
 3. Start CLIProxyAPI and inspect `/v1/models`.
@@ -222,7 +222,7 @@ curl http://127.0.0.1:8317/v1/images/generations \
   }'
 ```
 
-For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`: a string or array of strings; `images`: an array of strings or objects; `mask`: a string or object; object entries accept `image_url` (string or `{url}`) or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout (capped at 20 MiB per image and 32 MiB total raw output per request). Prompts exceeding `max_prompt_bytes` are rejected with HTTP 400. Use `image_max_concurrency` (default `2`, valid range `1`–`16`) to bound concurrent image requests, and set `image_coordinator_model` to pin the `agy` model that invokes the built-in `image-generator` subagent (empty auto-selects a lightweight available model).
+For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`: a string or array of strings; `images`: an array of strings or objects; `mask`: a string or object; object entries accept `image_url` (string or `{url}`) or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout (capped at 20 MiB per image and 32 MiB total raw output per request). Prompts exceeding `max_prompt_bytes` are rejected with HTTP 400. Use `image_max_concurrency` (default `2`, valid range `1`–`16`) to bound concurrent image requests, and set `image_coordinator_model` to pin the `agy` model that invokes the built-in `image-generator` subagent (when empty, auto-selection prefers a lightweight model and falls back to the first available session model if none is present; pin `image_coordinator_model` to avoid falling back to a heavier model).
 
 ### Audio, Video, and File Attachments
 
