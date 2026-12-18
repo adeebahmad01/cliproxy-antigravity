@@ -147,7 +147,8 @@ func isImageEditEndpoint(meta map[string]any) bool {
 	if !ok {
 		return false
 	}
-	p := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	pathPart, _, _ := strings.Cut(strings.TrimSpace(raw), "?")
+	p := strings.ToLower(strings.TrimRight(pathPart, "/"))
 	return p == "/v1/images/edits" || strings.HasSuffix(p, "/images/edits")
 }
 
@@ -160,7 +161,12 @@ func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
 	var err error
 	contentType := headerValue(req.Headers, "Content-Type")
 	if contentType != "" {
-		if mediaType, params, parseErr := mime.ParseMediaType(contentType); parseErr == nil && strings.EqualFold(mediaType, "multipart/form-data") {
+		mediaType, params, parseErr := mime.ParseMediaType(contentType)
+		if parseErr != nil {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/form-data") {
+				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "invalid multipart/form-data Content-Type: "+parseErr.Error(), http.StatusBadRequest)
+			}
+		} else if strings.EqualFold(mediaType, "multipart/form-data") {
 			boundary := params["boundary"]
 			if boundary == "" {
 				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "multipart/form-data request missing boundary", http.StatusBadRequest)
@@ -372,12 +378,12 @@ func validateImageRequest(req *imageGenerationRequest) error {
 	}
 	outFmt := strings.ToLower(strings.TrimSpace(req.OutputFormat))
 	switch outFmt {
-	case "", "png", "jpeg", "webp":
+	case "", "png", "jpeg":
 		req.OutputFormat = outFmt
 	case "jpg":
 		req.OutputFormat = "jpeg"
 	default:
-		return pError(errorCodeRequestScoped, fmt.Sprintf("unsupported output_format %q: must be png, jpeg, jpg, or webp", req.OutputFormat), http.StatusBadRequest)
+		return pError(errorCodeRequestScoped, fmt.Sprintf("unsupported output_format %q: must be png, jpeg, or jpg", req.OutputFormat), http.StatusBadRequest)
 	}
 	respFmt := strings.ToLower(strings.TrimSpace(req.ResponseFormat))
 	switch respFmt {
@@ -453,8 +459,9 @@ func extractImageObjectRef(obj map[string]any) string {
 
 func decodeJSONImageInput(ref string) (imageInputData, error) {
 	ref = strings.TrimSpace(ref)
+	lowerRef := strings.ToLower(ref)
 	switch {
-	case strings.HasPrefix(ref, "data:"):
+	case strings.HasPrefix(lowerRef, "data:"):
 		comma := strings.IndexByte(ref, ',')
 		if comma < 0 || !strings.Contains(strings.ToLower(ref[:comma]), ";base64") {
 			return imageInputData{}, pError(errorCodeRequestScoped, "unsupported data URL: base64 encoding is required", http.StatusBadRequest)
@@ -482,7 +489,7 @@ func decodeJSONImageInput(ref string) (imageInputData, error) {
 		}
 		return imageInputData{Data: data, MIMEType: mimeType}, nil
 
-	case strings.HasPrefix(ref, "https://"):
+	case strings.HasPrefix(lowerRef, "https://"):
 		data, _, err := fetchRemoteAttachment(ref, acpImageMaxBytes)
 		if err != nil {
 			return imageInputData{}, pError(errorCodeRequestScoped, err.Error(), http.StatusBadRequest)
@@ -669,6 +676,27 @@ func sanitizePromptHint(s string) string {
 	return s
 }
 
+func escapeImageBriefClosingTag(s string) string {
+	const needle = "</image_brief>"
+	var b strings.Builder
+	last := 0
+	for i := 0; i+len(needle) <= len(s); {
+		if s[i] == '<' && strings.EqualFold(s[i:i+len(needle)], needle) {
+			b.WriteString(s[last:i])
+			b.WriteString("&lt;/image_brief&gt;")
+			i += len(needle)
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
 func buildImageCoordinatorPrompt(req imageGenerationRequest, refPaths []string, maskPath string) string {
 	var b strings.Builder
 	b.WriteString("Invoke ONLY the built-in image-generator subagent using invoke_subagent with TypeName \"image-generator\" and Role \"Image Generator\".\n")
@@ -679,7 +707,7 @@ func buildImageCoordinatorPrompt(req imageGenerationRequest, refPaths []string, 
 		b.WriteString("Task: Generate an image matching the visual brief below.\n")
 	}
 	b.WriteString("<image_brief>\n")
-	b.WriteString(req.Prompt)
+	b.WriteString(escapeImageBriefClosingTag(req.Prompt))
 	b.WriteString("\n</image_brief>\n")
 	if size := sanitizePromptHint(req.Size); size != "" {
 		b.WriteString("Size: ")
@@ -724,6 +752,11 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 
+	if err := beginACPWork(); err != nil {
+		return executorResponse{}, err
+	}
+	defer endACPWork()
+
 	coordinatorModel := selectImageCoordinatorModel(cfg)
 	explicitCoordinator := stripModelProviderPrefix(cfg.ImageCoordinatorModel) != ""
 	if explicitCoordinator {
@@ -731,10 +764,6 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 			return executorResponse{}, err
 		}
 	}
-	if err := beginACPWork(); err != nil {
-		return executorResponse{}, err
-	}
-	defer endACPWork()
 
 	stageDir, refPaths, maskPath, attachmentBlocks, err := stageImageInputs(imgReq.Images, imgReq.Mask)
 	if err != nil {
@@ -1020,15 +1049,15 @@ func readSafeBrainImage(brainDir, candidate string) ([]byte, string, bool) {
 		return nil, "", false
 	}
 
-	// Verify every path component under brainDir is not a symlink and not inside a hidden directory (e.g. .user_uploaded).
+	// Verify every path component under brainDir is not a symlink and not hidden (e.g. .user_uploaded or dotfiles).
 	cur := cleanRoot
 	parts := strings.Split(rel, string(filepath.Separator))
 	var finalInfo os.FileInfo
-	for i, part := range parts {
+	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return nil, "", false
 		}
-		if i < len(parts)-1 && strings.HasPrefix(part, ".") {
+		if strings.HasPrefix(part, ".") {
 			return nil, "", false
 		}
 		cur = filepath.Join(cur, part)
@@ -1135,7 +1164,7 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		return nil, "", pError("agy_image_transcode_failed", "generated image failed validation: "+err.Error(), http.StatusBadGateway)
 	}
 	switch targetFormat {
-	case "", "webp":
+	case "":
 		return data, currentMIME, nil
 	case "png":
 		if currentMIME == "image/png" {
@@ -1164,6 +1193,6 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		}
 		return buf.Bytes(), "image/jpeg", nil
 	default:
-		return data, currentMIME, nil
+		return nil, "", pError(errorCodeRequestScoped, fmt.Sprintf("unsupported output_format %q: must be png, jpeg, or jpg", targetFormat), http.StatusBadRequest)
 	}
 }
