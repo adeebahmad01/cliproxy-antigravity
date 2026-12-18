@@ -1467,7 +1467,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		}
 		usage := acpUsageToAgy(res.Usage)
 		result, err := acpTurnResult(sessionID, text.String(), usage)
-		if cfg.ACPCacheMetricsFile != "" || cfg.ACPZeroCacheGuardTokens > 0 || cfg.ACPCongestedTimeout > 0 {
+		if cfg.ACPCacheMetricsFile != "" || cfg.trackZeroCache() || cfg.ACPCongestedTimeout > 0 {
 			var metricsUsage acpCacheMetricsUsage
 			if json.Unmarshal(res.Usage, &metricsUsage) == nil {
 				result.cacheMetricsUsage = &metricsUsage

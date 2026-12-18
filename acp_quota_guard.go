@@ -1,7 +1,9 @@
 package main
 
 import (
+	"log"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -18,8 +20,12 @@ var cacheMisses = struct {
 	entries map[string]missRecord
 }{entries: make(map[string]missRecord)}
 
+func (cfg pluginConfig) trackZeroCache() bool {
+	return cfg.ACPZeroCacheGuardTokens > 0 && cfg.ACPZeroCacheGuardMode != zeroCacheOff
+}
+
 func (p *acpPlan) checkCacheMisses(req rpcExecutorRequest, last int, now time.Time) error {
-	if p.cfg.ACPZeroCacheGuardTokens == 0 || last < 0 {
+	if !p.cfg.trackZeroCache() || last < 0 {
 		return nil
 	}
 	scope, _ := req.Metadata["caller_scope"].(string)
@@ -28,13 +34,14 @@ func (p *acpPlan) checkCacheMisses(req rpcExecutorRequest, last int, now time.Ti
 	}
 	guardCfg := p.cfg
 	guardCfg.AccountHome = ""
-	p.guardScope = scope + "\x00" + convScope(guardCfg, p.opts)
+	// A hot reload must never turn an earlier monitoring warning into a block.
+	p.guardScope = scope + "\x00" + p.cfg.ACPZeroCacheGuardMode + "\x00" + strconv.Itoa(p.cfg.ACPZeroCacheGuardTokens) + "\x00" + convScope(guardCfg, p.opts)
 	key := convKey(p.guardScope, p.tools, p.messages[:last+1])
 	cacheMisses.Lock()
 	r := cacheMisses.entries[key]
 	cacheMisses.Unlock()
 	if now.Before(r.expires) {
-		if r.count >= 2 {
+		if r.count >= 2 && p.cfg.ACPZeroCacheGuardMode == zeroCacheBlock {
 			return pError(errorCodeRequestScoped, "Quota protection: two consecutive large ACP follow-ups reported zero cached tokens. Compact this conversation, start a new thread, or wait 15 minutes after the last miss.", http.StatusRequestEntityTooLarge)
 		}
 		p.previousMisses = r.count
@@ -61,17 +68,19 @@ func (p *acpPlan) trackCacheMiss(history []chatMessage, u *acpCacheMetricsUsage,
 	}
 	key := convKey(p.guardScope, p.tools, history)
 	cacheMisses.Lock()
-	defer cacheMisses.Unlock()
 	for k, r := range cacheMisses.entries {
 		if !now.Before(r.expires) {
 			delete(cacheMisses.entries, k)
 		}
 	}
-	if old, ok := cacheMisses.entries[key]; ok && old.count >= count {
-		return
-	}
-	if len(cacheMisses.entries) >= 4096 {
+	old, exists := cacheMisses.entries[key]
+	if old.count >= count || (!exists && len(cacheMisses.entries) >= 4096) {
+		cacheMisses.Unlock()
 		return
 	}
 	cacheMisses.entries[key] = missRecord{count, now.Add(15 * time.Minute)}
+	cacheMisses.Unlock()
+	if count == 2 && p.cacheMetric == "lookup_reuse" && p.cfg.ACPZeroCacheGuardMode != zeroCacheBlock {
+		log.Printf("cliproxy-antigravity: ACP zero-cache streak mode=monitor consecutive=2 input_tokens=%d threshold=%d", *u.InputTokens, p.cfg.ACPZeroCacheGuardTokens)
+	}
 }

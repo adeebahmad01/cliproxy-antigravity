@@ -45,6 +45,7 @@ type pluginConfig struct {
 	ACPReplayRetryBudget        time.Duration
 	ACPMaxReplayAttempts        int
 	ACPZeroCacheGuardTokens     int
+	ACPZeroCacheGuardMode       string
 	ACPMaxSlowReplays           int
 	ACPCongestedTimeout         time.Duration
 	ACPInactivityTimeout        time.Duration
@@ -68,6 +69,7 @@ type pluginConfig struct {
 func defaultConfig() pluginConfig {
 	return pluginConfig{
 		BinaryPath:             "agy",
+		ACPZeroCacheGuardMode:  zeroCacheMonitor,
 		ToolCallRepairAttempts: 2,
 		PrintTimeout:           "30m",
 		LimitsTracking:         true,
@@ -84,6 +86,9 @@ func defaultConfig() pluginConfig {
 }
 
 const (
+	zeroCacheMonitor       = "monitor"
+	zeroCacheBlock         = "block"
+	zeroCacheOff           = "off"
 	modeACP                = "acp"
 	modePrint              = "print"
 	promptActionStage      = "stage"
@@ -404,6 +409,13 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: invalid acp_replay_retry_budget", lineNo+1)
 			}
 			cfg.ACPReplayRetryBudget = d
+		case "acp_zero_cache_guard_mode":
+			switch strings.ToLower(value) {
+			case zeroCacheMonitor, zeroCacheBlock, zeroCacheOff:
+				cfg.ACPZeroCacheGuardMode = strings.ToLower(value)
+			default:
+				return pluginConfig{}, fmt.Errorf("line %d: acp_zero_cache_guard_mode must be off, monitor or block", lineNo+1)
+			}
 		case "acp_zero_cache_guard_tokens":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 0 {

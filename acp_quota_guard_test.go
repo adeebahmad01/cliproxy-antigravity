@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ import (
 func TestQuotaGuardAcrossAccounts(t *testing.T) {
 	useTempModelCache(t)
 	base, _, _, _ := setupFakeACP(t)
-	cfg, err := parsePluginConfig([]byte("mode: acp\nacp_zero_cache_guard_tokens: 10\n"))
+	cfg, err := parsePluginConfig([]byte("mode: acp\nacp_zero_cache_guard_tokens: 10\nacp_zero_cache_guard_mode: block\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestQuotaGuardBoundaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := rpcExecutorRequest{Metadata: map[string]any{"caller_scope": t.TempDir()}}
-			p := acpPlan{cfg: pluginConfig{ACPZeroCacheGuardTokens: 300000}, messages: msgs, cacheMetric: tc.kind}
+			p := acpPlan{cfg: pluginConfig{ACPZeroCacheGuardMode: zeroCacheBlock, ACPZeroCacheGuardTokens: 300000}, messages: msgs, cacheMetric: tc.kind}
 			if err := p.checkCacheMisses(req, 1, now); err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +116,7 @@ func TestQuotaGuardBoundaries(t *testing.T) {
 func TestQuotaGuardMissSurvivesUncachedReplay(t *testing.T) {
 	now := time.Now()
 	scope := t.TempDir()
-	cfg := pluginConfig{ACPZeroCacheGuardTokens: 300000}
+	cfg := pluginConfig{ACPZeroCacheGuardMode: zeroCacheBlock, ACPZeroCacheGuardTokens: 300000}
 	req := rpcExecutorRequest{Metadata: map[string]any{"caller_scope": scope}}
 	msgs := []chatMessage{{Role: "user", Content: json.RawMessage(`"start"`)}, {Role: "assistant", Content: json.RawMessage(`"ok"`)}}
 	miss := &acpCacheMetricsUsage{InputTokens: intPointer(400000), CachedReadTokens: intPointer(0)}
@@ -141,7 +142,7 @@ func TestQuotaGuardMissSurvivesUncachedReplay(t *testing.T) {
 func TestQuotaGuardDoesNotDowngradeTrip(t *testing.T) {
 	now := time.Now()
 	req := rpcExecutorRequest{Metadata: map[string]any{"caller_scope": t.TempDir()}}
-	p := acpPlan{cfg: pluginConfig{ACPZeroCacheGuardTokens: 10}, messages: []chatMessage{{Role: "assistant", Content: json.RawMessage(`"ok"`)}}, cacheMetric: "lookup_reuse"}
+	p := acpPlan{cfg: pluginConfig{ACPZeroCacheGuardMode: zeroCacheBlock, ACPZeroCacheGuardTokens: 10}, messages: []chatMessage{{Role: "assistant", Content: json.RawMessage(`"ok"`)}}, cacheMetric: "lookup_reuse"}
 	if err := p.checkCacheMisses(req, 0, now); err != nil {
 		t.Fatal(err)
 	}
@@ -173,5 +174,91 @@ func TestReplayCallerIsolation(t *testing.T) {
 	}
 	if a.scope != planFor("first-caller").scope {
 		t.Fatal("unstable session scope")
+	}
+}
+
+func TestQuotaMonitorKeepsWarmSession(t *testing.T) {
+	for _, mode := range []string{"default", "monitor", "off", "zero"} {
+		t.Run(mode, func(t *testing.T) {
+			useTempModelCache(t)
+			base, _, _, path := setupFakeACP(t)
+			settings := "mode: acp\nacp_zero_cache_guard_tokens: 10\n"
+			if mode == "zero" {
+				settings = "mode: acp\nacp_zero_cache_guard_tokens: 0\n"
+			} else if mode != "default" {
+				settings += "acp_zero_cache_guard_mode: " + mode + "\n"
+			}
+			cfg, err := parsePluginConfig([]byte(settings))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.BinaryPath = base.BinaryPath
+			cfg.Workdir = base.Workdir
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "test@example.com")
+			script := strings.ReplaceAll(fakeACPAgy, `"cachedReadTokens":5`, `"cachedReadTokens":0`)
+			if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			var logs strings.Builder
+			old := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(old)
+			scope := t.TempDir()
+			msgs := []chatMessage{{Role: "user", Content: json.RawMessage(`"private-sample"`)}}
+			var sid string
+			for i := 0; i < 5; i++ {
+				raw, _ := json.Marshal(chatCompletionRequest{Messages: msgs})
+				req := rpcExecutorRequest{Payload: raw, Metadata: map[string]any{"caller_scope": scope}}
+				r, _, err := executeNonStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					sid = r.ConversationID
+				}
+				if sid == "" || r.ConversationID != sid {
+					t.Fatal("monitor lost session")
+				}
+				answer, _ := json.Marshal(r.Response)
+				msgs = append(msgs, chatMessage{Role: "assistant", Content: answer}, chatMessage{Role: "user", Content: json.RawMessage(`"next"`)})
+			}
+			prompts, err := os.ReadFile(path)
+			if err != nil || strings.Count(string(prompts), "\n") != 5 {
+				t.Fatal("unexpected model calls")
+			}
+			want := 1
+			if mode == "off" || mode == "zero" {
+				want = 0
+			}
+			if strings.Count(logs.String(), "ACP zero-cache streak") != want || strings.Contains(logs.String(), scope) || strings.Contains(logs.String(), "private-sample") {
+				t.Fatal("expected one redacted warning per streak only when monitoring")
+			}
+		})
+	}
+}
+
+func TestQuotaGuardRejectsInvalidMode(t *testing.T) {
+	if _, err := parsePluginConfig([]byte("acp_zero_cache_guard_mode: bogus")); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+}
+
+func TestQuotaMonitorDoesNotArmBlockOnReload(t *testing.T) {
+	now := time.Now()
+	req := rpcExecutorRequest{Metadata: map[string]any{"caller_scope": t.TempDir()}}
+	cfg := defaultConfig()
+	cfg.ACPZeroCacheGuardTokens = 10
+	msgs := []chatMessage{{Role: "assistant", Content: json.RawMessage(`"answer"`)}}
+	p := acpPlan{cfg: cfg, messages: msgs, cacheMetric: "lookup_reuse"}
+	if err := p.checkCacheMisses(req, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	p.previousMisses = 1
+	p.trackCacheMiss(msgs, &acpCacheMetricsUsage{InputTokens: intPointer(12), CachedReadTokens: intPointer(0)}, now)
+	cfg.ACPZeroCacheGuardMode = zeroCacheBlock
+	next := acpPlan{cfg: cfg, messages: msgs}
+	if err := next.checkCacheMisses(req, 0, now.Add(time.Second)); err != nil || next.previousMisses != 0 {
+		t.Fatal("monitor history triggered blocking after config change")
 	}
 }
