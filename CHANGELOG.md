@@ -4,6 +4,14 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Automatically continue eligible empty or thinking-only ACP replies in the same session without replaying the transcript. `empty_response_repair_attempts` defaults to `1`; set it to `0` to disable continuation (#104, by @chuducandev).
+
+### Fixed
+
+- Classify standalone AGY executor stream idle timeout warnings as retryable HTTP 504 errors instead of assistant content, even when split across streaming chunks (#104, by @chuducandev).
+
 ## [0.16.0] - 2026-12-16
 
 ### Added
