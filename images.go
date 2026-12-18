@@ -39,6 +39,7 @@ const (
 	imageMaxPixels           = 64 * 1000 * 1000
 	imageMaxBrainWalkDepth   = 6
 	imageMaxBrainWalkFiles   = 256
+	imageMaxBrainWalkDirs    = 256
 )
 
 type imageInputData struct {
@@ -614,6 +615,9 @@ func decodeJSONImageInput(ctx context.Context, ref string) (imageInputData, erro
 	case strings.HasPrefix(lowerRef, "https://"):
 		data, _, err := fetchRemoteAttachmentContext(ctx, ref, acpImageMaxBytes)
 		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return imageInputData{}, classifyAgyError(ctx.Err(), "")
+			}
 			return imageInputData{}, pError(errorCodeRequestScoped, err.Error(), http.StatusBadRequest)
 		}
 		if len(data) == 0 {
@@ -1246,7 +1250,7 @@ func findAndDecodeGeneratedImage(brainDir, responseText string, excludeHashes ..
 	}
 	var best foundImage
 	hasBest := false
-	walkSafeBrainDir(brainDir, 0, new(int), func(path string, fi os.FileInfo) {
+	walkSafeBrainDir(brainDir, 0, &brainWalkBudget{}, func(path string, fi os.FileInfo) {
 		if !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > imageMaxOutputBytes {
 			return
 		}
@@ -1395,37 +1399,46 @@ func readBoundedRegularImage(path string, maxBytes int64) ([]byte, error) {
 	return out, nil
 }
 
-func walkSafeBrainDir(dir string, depth int, visited *int, visit func(path string, fi os.FileInfo)) {
-	if depth > imageMaxBrainWalkDepth || *visited >= imageMaxBrainWalkFiles {
+type brainWalkBudget struct {
+	files int
+	dirs  int
+}
+
+func walkSafeBrainDir(dir string, depth int, budget *brainWalkBudget, visit func(path string, fi os.FileInfo)) {
+	if depth > imageMaxBrainWalkDepth || budget.files >= imageMaxBrainWalkFiles {
 		return
 	}
+	remaining := (imageMaxBrainWalkFiles - budget.files) + (imageMaxBrainWalkDirs - budget.dirs)
 	f, err := os.Open(dir)
 	if err != nil {
 		return
 	}
-	entries, err := f.ReadDir(imageMaxBrainWalkFiles - *visited)
+	entries, err := f.ReadDir(remaining)
 	_ = f.Close()
 	if err != nil && len(entries) == 0 {
 		return
 	}
 	for _, entry := range entries {
-		if *visited >= imageMaxBrainWalkFiles {
+		if budget.files >= imageMaxBrainWalkFiles {
 			return
 		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		*visited++
 		child := filepath.Join(dir, name)
 		fi, err := os.Lstat(child)
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if fi.IsDir() {
-			walkSafeBrainDir(child, depth+1, visited, visit)
+			if budget.dirs < imageMaxBrainWalkDirs {
+				budget.dirs++
+				walkSafeBrainDir(child, depth+1, budget, visit)
+			}
 			continue
 		}
+		budget.files++
 		visit(child, fi)
 	}
 }

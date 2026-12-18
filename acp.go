@@ -272,6 +272,13 @@ func acquireACPContextError(err error) error {
 func waitForACPStart(ctx context.Context, pending *acpStart) (*acpClient, error) {
 	select {
 	case <-pending.done:
+		if err := ctx.Err(); err != nil {
+			if pending.client != nil && pending.err == nil {
+				pending.client.busy.Add(-1)
+				trimACPAfterWork()
+			}
+			return nil, acquireACPContextError(err)
+		}
 		return pending.client, pending.err
 	case <-ctx.Done():
 		acpPool.Lock()
@@ -300,9 +307,6 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 		return nil, acquireACPContextError(err)
 	}
 	key := acpPoolKey(cfg)
-	// Read the cap before taking acpPool: setConfig holds configState while it
-	// detaches pool generations, so the reverse order would deadlock.
-	maxWorkers := currentConfig().ACPMaxWorkers
 	acpPool.Lock()
 	if acpPool.retired {
 		acpPool.Unlock()
@@ -331,6 +335,9 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 		client, err := startACP(cfg, key, false)
 
 		var evicted []*acpClient
+		// Read the current cap before taking acpPool: setConfig holds configState
+		// while it detaches pool generations, so the reverse order would deadlock.
+		maxWorkers := currentConfig().ACPMaxWorkers
 		acpPool.Lock()
 		delete(acpPool.temps, client)
 		stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
@@ -366,6 +373,11 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 			safeGo("evictACP", func() {
 				c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
 			})
+		}
+		if err == nil && stillValid {
+			if latest := currentConfig().ACPMaxWorkers; latest > 0 && latest != maxWorkers {
+				trimACPIdle(latest)
+			}
 		}
 		close(pending.done)
 	})

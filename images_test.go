@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -1659,17 +1660,25 @@ func TestAcquireACPContextInitiatorTimeoutDoesNotFailWaiter(t *testing.T) {
 	})
 
 	dir := t.TempDir()
+	gateFile := filepath.Join(dir, "init-gate")
+	if err := os.WriteFile(gateFile, []byte("wait"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(gateFile)
+
 	bin := filepath.Join(dir, "agy")
-	script := `#!/bin/sh
+	script := fmt.Sprintf(`#!/bin/sh
 while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  id=$(printf '%%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
   if [ "$method" = "initialize" ]; then
-    sleep 0.15
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+    while [ -f %q ]; do
+      sleep 0.01
+    done
+    printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1}}\n' "$id"
   fi
 done
-`
+`, gateFile)
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1683,7 +1692,7 @@ done
 	}
 
 	key := acpPoolKey(cfg)
-	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	initCtx, initCancel := context.WithCancel(context.Background())
 	defer initCancel()
 
 	initDone := make(chan error, 1)
@@ -1707,26 +1716,58 @@ done
 		t.Fatal("initiator did not register pending startup")
 	}
 
+	type waitResult struct {
+		client *acpClient
+		err    error
+	}
+	waitDone := make(chan waitResult, 1)
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer waitCancel()
-	waitClient, waitErr := acquireACPContext(waitCtx, cfg)
-	if waitErr != nil {
-		t.Fatalf("concurrent waiter failed when initiator timed out: %v", waitErr)
+	go func() {
+		c, err := acquireACPContext(waitCtx, cfg)
+		waitDone <- waitResult{client: c, err: err}
+	}()
+
+	joined := false
+	joinDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(joinDeadline) {
+		acpPool.Lock()
+		if acpPool.starting[key] == pending && pending.waiters == 2 {
+			joined = true
+		}
+		acpPool.Unlock()
+		if joined {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	if waitClient == nil || !waitClient.alive() {
+	if !joined {
+		t.Fatal("concurrent waiter did not join pending startup")
+	}
+
+	initCancel()
+	initErr := <-initDone
+	if !errors.Is(initErr, context.Canceled) {
+		t.Fatalf("initiator error = %v, want context.Canceled", initErr)
+	}
+
+	if err := os.Remove(gateFile); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-waitDone
+	if res.err != nil {
+		t.Fatalf("concurrent waiter failed when initiator canceled: %v", res.err)
+	}
+	if res.client == nil || !res.client.alive() {
 		t.Fatal("concurrent waiter received nil or dead client")
 	}
 	defer func() {
-		waitClient.busy.Add(-1)
+		res.client.busy.Add(-1)
 		trimACPAfterWork()
 	}()
 
-	initErr := <-initDone
-	var pe *pluginError
-	if !errors.As(initErr, &pe) || pe.HTTPStatus != http.StatusGatewayTimeout {
-		t.Fatalf("initiator error = %v, want 504 gateway timeout pluginError", initErr)
-	}
-	if busy := waitClient.busy.Load(); busy != 1 {
+	if busy := res.client.busy.Load(); busy != 1 {
 		t.Fatalf("client.busy = %d, want 1 (only waiter should hold a reservation)", busy)
 	}
 }
