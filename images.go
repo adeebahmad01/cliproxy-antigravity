@@ -17,10 +17,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -138,22 +139,50 @@ func headerValue(h http.Header, key string) string {
 	return ""
 }
 
+func isImageEditEndpoint(meta map[string]any) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	raw, ok := meta["request_path"].(string)
+	if !ok {
+		return false
+	}
+	p := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	return p == "/v1/images/edits" || strings.HasSuffix(p, "/images/edits")
+}
+
 func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
 	body := req.Payload
 	if len(body) == 0 {
 		body = req.OriginalRequest
 	}
+	var parsed imageGenerationRequest
+	var err error
 	contentType := headerValue(req.Headers, "Content-Type")
 	if contentType != "" {
-		if mediaType, params, err := mime.ParseMediaType(contentType); err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
+		if mediaType, params, parseErr := mime.ParseMediaType(contentType); parseErr == nil && strings.EqualFold(mediaType, "multipart/form-data") {
 			boundary := params["boundary"]
 			if boundary == "" {
 				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "multipart/form-data request missing boundary", http.StatusBadRequest)
 			}
-			return parseMultipartImageRequest(body, boundary, req.Model)
+			parsed, err = parseMultipartImageRequest(body, boundary, req.Model)
+			if err != nil {
+				return imageGenerationRequest{}, err
+			}
+			if isImageEditEndpoint(req.Metadata) && len(parsed.Images) == 0 {
+				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "at least one reference image is required for /v1/images/edits", http.StatusBadRequest)
+			}
+			return parsed, nil
 		}
 	}
-	return parseJSONImageRequest(body, req.Model)
+	parsed, err = parseJSONImageRequest(body, req.Model)
+	if err != nil {
+		return imageGenerationRequest{}, err
+	}
+	if isImageEditEndpoint(req.Metadata) && len(parsed.Images) == 0 {
+		return imageGenerationRequest{}, pError(errorCodeRequestScoped, "at least one reference image is required for /v1/images/edits", http.StatusBadRequest)
+	}
+	return parsed, nil
 }
 
 func parseMultipartImageRequest(body []byte, boundary, defaultModel string) (imageGenerationRequest, error) {
@@ -192,6 +221,9 @@ func parseMultipartImageRequest(body []byte, boundary, defaultModel string) (ima
 			if !ok {
 				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "unsupported image format: must be PNG, JPEG, WebP, or GIF", http.StatusBadRequest)
 			}
+			if dimErr := validateImageDimensions(data); dimErr != nil {
+				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "invalid reference image: "+dimErr.Error(), http.StatusBadRequest)
+			}
 			parsed.Images = append(parsed.Images, imageInputData{Data: data, MIMEType: mimeType})
 		case "mask":
 			if parsed.Mask != nil {
@@ -206,6 +238,9 @@ func parseMultipartImageRequest(body []byte, boundary, defaultModel string) (ima
 			mimeType, ok := detectSupportedInputImageMIME(data)
 			if !ok {
 				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "unsupported mask image format: must be PNG, JPEG, WebP, or GIF", http.StatusBadRequest)
+			}
+			if dimErr := validateImageDimensions(data); dimErr != nil {
+				return imageGenerationRequest{}, pError(errorCodeRequestScoped, "invalid mask image: "+dimErr.Error(), http.StatusBadRequest)
 			}
 			parsed.Mask = &imageInputData{Data: data, MIMEType: mimeType}
 		default:
@@ -442,6 +477,9 @@ func decodeJSONImageInput(ref string) (imageInputData, error) {
 		if !ok {
 			return imageInputData{}, pError(errorCodeRequestScoped, "unsupported image format: must be PNG, JPEG, WebP, or GIF", http.StatusBadRequest)
 		}
+		if dimErr := validateImageDimensions(data); dimErr != nil {
+			return imageInputData{}, pError(errorCodeRequestScoped, "invalid image: "+dimErr.Error(), http.StatusBadRequest)
+		}
 		return imageInputData{Data: data, MIMEType: mimeType}, nil
 
 	case strings.HasPrefix(ref, "https://"):
@@ -455,6 +493,9 @@ func decodeJSONImageInput(ref string) (imageInputData, error) {
 		mimeType, ok := detectSupportedInputImageMIME(data)
 		if !ok {
 			return imageInputData{}, pError(errorCodeRequestScoped, "unsupported remote image format: must be PNG, JPEG, WebP, or GIF", http.StatusBadRequest)
+		}
+		if dimErr := validateImageDimensions(data); dimErr != nil {
+			return imageInputData{}, pError(errorCodeRequestScoped, "invalid remote image: "+dimErr.Error(), http.StatusBadRequest)
 		}
 		return imageInputData{Data: data, MIMEType: mimeType}, nil
 
@@ -684,8 +725,11 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	}
 
 	coordinatorModel := selectImageCoordinatorModel(cfg)
-	if err := checkModelLimits(cfg, coordinatorModel); err != nil {
-		return executorResponse{}, err
+	explicitCoordinator := stripModelProviderPrefix(cfg.ImageCoordinatorModel) != ""
+	if explicitCoordinator {
+		if err := checkModelLimits(cfg, coordinatorModel); err != nil {
+			return executorResponse{}, err
+		}
 	}
 	if err := beginACPWork(); err != nil {
 		return executorResponse{}, err
@@ -728,12 +772,15 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 
 	items := make([]openAIImageItem, 0, imgReq.N)
 	var totalUsage agyUsage
-	explicitCoordinator := stripModelProviderPrefix(cfg.ImageCoordinatorModel) != ""
+	effectiveCoordinator := coordinatorModel
 
 	for i := 0; i < imgReq.N; i++ {
-		imgBytes, imgMIME, usage, genErr := generateOneImage(cfg, client, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat)
+		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(cfg, client, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat)
 		if genErr != nil {
 			return executorResponse{}, genErr
+		}
+		if usedModel != "" {
+			effectiveCoordinator = usedModel
 		}
 		items = append(items, openAIImageItem{
 			B64JSON:  base64.StdEncoding.EncodeToString(imgBytes),
@@ -766,7 +813,7 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 	headers := http.Header{"Content-Type": []string{"application/json"}}
-	mergeHeaders(headers, limitHeaders(cfg, coordinatorModel))
+	mergeHeaders(headers, limitHeaders(cfg, effectiveCoordinator))
 	return executorResponse{
 		Payload: payload,
 		Headers: headers,
@@ -777,19 +824,19 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	}, nil
 }
 
-func generateOneImage(cfg pluginConfig, client *acpClient, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string) ([]byte, string, agyUsage, error) {
+func generateOneImage(cfg pluginConfig, client *acpClient, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string) ([]byte, string, agyUsage, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
 	defer cancel()
 
 	info, err := client.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 	if err != nil {
-		return nil, "", agyUsage{}, handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
 	}
 	sessionID := info.SessionID
 	brainDir, brainErr := imageBrainSessionDir(cfg.AccountHome, sessionID)
 	if brainErr != nil {
 		client.closeSession(sessionID)
-		return nil, "", agyUsage{}, pError("agy_image_brain_invalid", brainErr.Error(), http.StatusBadGateway)
+		return nil, "", agyUsage{}, "", pError("agy_image_brain_invalid", brainErr.Error(), http.StatusBadGateway)
 	}
 	defer func() {
 		client.closeSession(sessionID)
@@ -811,31 +858,38 @@ func generateOneImage(cfg pluginConfig, client *acpClient, coordinatorModel stri
 			modelToSet = coordinatorModel
 		}
 	}
+	effectiveModel := modelToSet
+	if effectiveModel == "" {
+		effectiveModel = coordinatorModel
+	}
+	if err := checkModelLimits(cfg, effectiveModel); err != nil {
+		return nil, "", agyUsage{}, "", err
+	}
 	if modelToSet != "" {
 		if _, err := client.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": modelToSet}); err != nil {
 			var rpcErr *acpRPCError
 			if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) && acpStructuredAccountError(rpcErr) == nil {
-				return nil, "", agyUsage{}, pError(errorCodeModelNotFound, "Antigravity model not available: "+modelToSet+" ("+rpcErr.Message+")", http.StatusNotFound)
+				return nil, "", agyUsage{}, "", pError(errorCodeModelNotFound, "Antigravity model not available: "+modelToSet+" ("+rpcErr.Message+")", http.StatusNotFound)
 			}
-			return nil, "", agyUsage{}, handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
+			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
 		}
 	}
 
 	sink := client.register(sessionID)
 	result, err, _ := runACPTurn(ctx, client, sessionID, sink, blocks, func(acpUpdate) error { return nil }, cfg, nil)
 	if err != nil {
-		return nil, "", agyUsage{}, handleTOSFailover(cfg.AccountHome, err)
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err)
 	}
 
 	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response)
 	if err != nil {
-		return nil, "", agyUsage{}, err
+		return nil, "", agyUsage{}, "", err
 	}
 	imgBytes, imgMIME, err = transcodeImageIfNeeded(imgBytes, imgMIME, outputFormat)
 	if err != nil {
-		return nil, "", agyUsage{}, err
+		return nil, "", agyUsage{}, "", err
 	}
-	return imgBytes, imgMIME, result.Usage, nil
+	return imgBytes, imgMIME, result.Usage, effectiveModel, nil
 }
 
 func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
@@ -889,10 +943,17 @@ func findGeneratedImage(brainDir, responseText string) (string, []byte, string, 
 		mimeType string
 		modTime  time.Time
 	}
-	var candidates []foundImage
+	var best foundImage
+	hasBest := false
 	walkSafeBrainDir(brainDir, 0, new(int), func(path string, fi os.FileInfo) {
 		if !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > imageMaxOutputBytes {
 			return
+		}
+		modTime := fi.ModTime()
+		if hasBest {
+			if modTime.Before(best.modTime) || (modTime.Equal(best.modTime) && path <= best.path) {
+				return
+			}
 		}
 		data, err := readBoundedRegularImage(path, imageMaxOutputBytes)
 		if err != nil {
@@ -902,24 +963,18 @@ func findGeneratedImage(brainDir, responseText string) (string, []byte, string, 
 		if !ok {
 			return
 		}
-		candidates = append(candidates, foundImage{
+		best = foundImage{
 			path:     path,
 			data:     data,
 			mimeType: mimeType,
-			modTime:  fi.ModTime(),
-		})
+			modTime:  modTime,
+		}
+		hasBest = true
 	})
 
-	if len(candidates) == 0 {
+	if !hasBest {
 		return "", nil, "", pError("agy_image_missing", "Antigravity image-generator did not produce a valid image file", http.StatusBadGateway)
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].modTime.Equal(candidates[j].modTime) {
-			return candidates[i].modTime.After(candidates[j].modTime)
-		}
-		return candidates[i].path > candidates[j].path
-	})
-	best := candidates[0]
 	return best.path, best.data, best.mimeType, nil
 }
 
@@ -1061,25 +1116,24 @@ func walkSafeBrainDir(dir string, depth int, visited *int, visit func(path strin
 	}
 }
 
-func decodeBoundedImage(data []byte) (image.Image, error) {
+func validateImageDimensions(data []byte) error {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > imageMaxDimension || cfg.Height > imageMaxDimension {
-		return nil, fmt.Errorf("image dimensions %dx%d exceed allowed limit %d", cfg.Width, cfg.Height, imageMaxDimension)
+		return fmt.Errorf("image dimensions %dx%d exceed allowed limit %d", cfg.Width, cfg.Height, imageMaxDimension)
 	}
 	if int64(cfg.Width)*int64(cfg.Height) > imageMaxPixels {
-		return nil, fmt.Errorf("image pixel count %dx%d exceeds allowed limit", cfg.Width, cfg.Height)
+		return fmt.Errorf("image pixel count %dx%d exceeds allowed limit", cfg.Width, cfg.Height)
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	return img, nil
+	return nil
 }
 
 func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]byte, string, error) {
+	if err := validateImageDimensions(data); err != nil {
+		return nil, "", pError("agy_image_transcode_failed", "generated image failed validation: "+err.Error(), http.StatusBadGateway)
+	}
 	switch targetFormat {
 	case "", "webp":
 		return data, currentMIME, nil
@@ -1087,7 +1141,7 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		if currentMIME == "image/png" {
 			return data, currentMIME, nil
 		}
-		img, err := decodeBoundedImage(data)
+		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, "", pError("agy_image_transcode_failed", "failed to decode generated image for PNG output: "+err.Error(), http.StatusBadGateway)
 		}
@@ -1100,7 +1154,7 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		if currentMIME == "image/jpeg" {
 			return data, currentMIME, nil
 		}
-		img, err := decodeBoundedImage(data)
+		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, "", pError("agy_image_transcode_failed", "failed to decode generated image for JPEG output: "+err.Error(), http.StatusBadGateway)
 		}

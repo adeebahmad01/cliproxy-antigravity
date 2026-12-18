@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -240,13 +242,22 @@ func TestImageModelPreservedAcrossOldDiskCache(t *testing.T) {
 	invalidateModels()
 	t.Cleanup(invalidateModels)
 
-	models, _, _ := loadCatalog(cfg)
+	models, _, ok := loadCatalog(cfg)
+	if !ok {
+		t.Fatalf("expected loadCatalog disk-cache fallback to succeed (ok=true)")
+	}
 	var img *modelInfo
+	hasCachedModel := false
 	for i := range models {
 		if models[i].ID == imageModelID {
 			img = &models[i]
-			break
 		}
+		if models[i].ID == "agy/gemini-4-hydrogen-low" {
+			hasCachedModel = true
+		}
+	}
+	if !hasCachedModel {
+		t.Fatalf("expected cached model agy/gemini-4-hydrogen-low to survive disk-cache fallback: %+v", models)
 	}
 	if img == nil || img.Type != imageFormatOpenAI {
 		t.Fatalf("loadCatalog did not preserve nano-banana with Type=%q: %+v", imageFormatOpenAI, models)
@@ -399,11 +410,20 @@ func TestImageExecutionJSONGenerationAndTranscoding(t *testing.T) {
 	}
 
 	// Verify brain session directories were cleaned up.
-	brainsRaw, _ := os.ReadFile(brainLog)
-	for _, dir := range strings.Split(strings.TrimSpace(string(brainsRaw)), "\n") {
-		if dir == "" {
-			continue
+	brainsRaw, err := os.ReadFile(brainLog)
+	if err != nil {
+		t.Fatalf("reading brain log %q: %v", brainLog, err)
+	}
+	var brainDirs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(brainsRaw)), "\n") {
+		if dir := strings.TrimSpace(line); dir != "" {
+			brainDirs = append(brainDirs, dir)
 		}
+	}
+	if len(brainDirs) != 2 {
+		t.Fatalf("expected exactly 2 generated brain directories in %q, got %d (%v)", brainLog, len(brainDirs), brainDirs)
+	}
+	for _, dir := range brainDirs {
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("expected brain dir %q to be cleaned up, stat err=%v", dir, err)
 		}
@@ -605,15 +625,24 @@ func TestImageSecurityHardening(t *testing.T) {
 		t.Fatalf("expected hidden .user_uploaded image to be ignored by fallback walk")
 	}
 
-	// 2. Multipart requests with excessive parts must be rejected.
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	for i := 0; i <= imageMaxMultipartParts; i++ {
-		_ = mw.WriteField("extra", "x")
+	// 2. Multipart requests accept up to 64 parts and reject 65 parts with the part-limit error.
+	buildMultipart := func(totalParts int) ([]byte, string) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("prompt", "a calm lake")
+		for i := 1; i < totalParts; i++ {
+			_ = mw.WriteField("extra", "x")
+		}
+		_ = mw.Close()
+		return body.Bytes(), mw.Boundary()
 	}
-	_ = mw.Close()
-	if _, err := parseMultipartImageRequest(body.Bytes(), mw.Boundary(), imageModelID); err == nil {
-		t.Fatalf("expected excessive multipart parts to be rejected")
+	okBody, okBoundary := buildMultipart(imageMaxMultipartParts)
+	if _, err := parseMultipartImageRequest(okBody, okBoundary, imageModelID); err != nil {
+		t.Fatalf("expected %d multipart parts with valid prompt to succeed, got: %v", imageMaxMultipartParts, err)
+	}
+	tooManyBody, tooManyBoundary := buildMultipart(imageMaxMultipartParts + 1)
+	if _, err := parseMultipartImageRequest(tooManyBody, tooManyBoundary, imageModelID); err == nil || !strings.Contains(err.Error(), "exceeds maximum of") {
+		t.Fatalf("expected part-limit error for %d parts, got: %v", imageMaxMultipartParts+1, err)
 	}
 
 	// 3. Coordinator prompt isolates brief and strips newlines from hint fields.
@@ -630,17 +659,204 @@ func TestImageSecurityHardening(t *testing.T) {
 		t.Fatalf("expected hint fields to be sanitized to single line, got: %s", prompt)
 	}
 
-	// 4. Oversized image dimensions in PNG header must be rejected before full decode.
-	// Minimal PNG signature + IHDR chunk declaring 20000x20000 pixels.
-	ihdr := []byte{
-		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
-		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
-		0x00, 0x00, 0x4e, 0x20, // width = 20000
-		0x00, 0x00, 0x4e, 0x20, // height = 20000
-		0x08, 0x02, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
+	// 4. Oversized image dimensions in a valid PNG IHDR (with valid CRC) must be rejected
+	// for pass-through output, transcoding, and JSON/multipart uploads.
+	ihdr := makeOversizedPNGHeader(20000, 20000)
+	for _, target := range []string{"", "png", "jpeg", "webp"} {
+		_, _, err := transcodeImageIfNeeded(ihdr, "image/png", target)
+		if err == nil || !strings.Contains(err.Error(), "exceed allowed limit") {
+			t.Fatalf("transcodeImageIfNeeded(target=%q): expected dimension-limit error, got: %v", target, err)
+		}
 	}
-	if _, _, err := transcodeImageIfNeeded(ihdr, "image/png", "jpeg"); err == nil {
-		t.Fatalf("expected oversized 20000x20000 PNG header to be rejected before decoding")
+	oversizedDataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(ihdr)
+	jsonOversized, _ := json.Marshal(map[string]any{"prompt": "edit", "image": oversizedDataURL})
+	if _, err := parseImageRequest(rpcExecutorRequest{Model: imageModelID, Format: imageFormatOpenAI, Payload: jsonOversized}); err == nil || !strings.Contains(err.Error(), "exceed allowed limit") {
+		t.Fatalf("expected oversized JSON image upload to fail with dimension-limit error, got: %v", err)
+	}
+	var mpOversized bytes.Buffer
+	mwOver := multipart.NewWriter(&mpOversized)
+	_ = mwOver.WriteField("prompt", "edit")
+	wOver, _ := mwOver.CreateFormFile("image", "huge.png")
+	_, _ = wOver.Write(ihdr)
+	_ = mwOver.Close()
+	if _, err := parseImageRequest(rpcExecutorRequest{
+		Model:   imageModelID,
+		Format:  imageFormatOpenAI,
+		Headers: http.Header{"Content-Type": []string{mwOver.FormDataContentType()}},
+		Payload: mpOversized.Bytes(),
+	}); err == nil || !strings.Contains(err.Error(), "exceed allowed limit") {
+		t.Fatalf("expected oversized multipart image upload to fail with dimension-limit error, got: %v", err)
+	}
+}
+
+func makeOversizedPNGHeader(width, height uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	var chunk bytes.Buffer
+	chunk.WriteString("IHDR")
+	_ = binary.Write(&chunk, binary.BigEndian, width)
+	_ = binary.Write(&chunk, binary.BigEndian, height)
+	chunk.Write([]byte{8, 2, 0, 0, 0}) // 8-bit RGB, deflate, filter 0, non-interlaced
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.Write(chunk.Bytes())
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(chunk.Bytes()))
+	return buf.Bytes()
+}
+
+func TestImageWebPTranscodeAndPassThrough(t *testing.T) {
+	// Valid 1x1 lossless WebP (VP8L).
+	webpBytes, err := base64.StdEncoding.DecodeString("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=")
+	if err != nil {
+		t.Fatalf("decode webp fixture: %v", err)
+	}
+	if mt, ok := detectGeneratedImageMIME(webpBytes); !ok || mt != "image/webp" {
+		t.Fatalf("detectGeneratedImageMIME = (%q, %v), want (image/webp, true)", mt, ok)
+	}
+
+	// Pass-through for output_format=webp preserves raw WebP bytes and MIME type.
+	out, mt, err := transcodeImageIfNeeded(webpBytes, "image/webp", "webp")
+	if err != nil || mt != "image/webp" || !bytes.Equal(out, webpBytes) {
+		t.Fatalf("webp pass-through failed: mt=%q err=%v", mt, err)
+	}
+
+	// Conversion from WebP to PNG succeeds.
+	pngOut, mt, err := transcodeImageIfNeeded(webpBytes, "image/webp", "png")
+	if err != nil || mt != "image/png" || http.DetectContentType(pngOut) != "image/png" {
+		t.Fatalf("webp->png failed: mt=%q ct=%q err=%v", mt, http.DetectContentType(pngOut), err)
+	}
+
+	// Conversion from WebP to JPEG succeeds.
+	jpgOut, mt, err := transcodeImageIfNeeded(webpBytes, "image/webp", "jpeg")
+	if err != nil || mt != "image/jpeg" || http.DetectContentType(jpgOut) != "image/jpeg" {
+		t.Fatalf("webp->jpeg failed: mt=%q ct=%q err=%v", mt, http.DetectContentType(jpgOut), err)
+	}
+}
+
+func TestImageEditEndpointRequiresReferenceImage(t *testing.T) {
+	// Prompt-only JSON on /v1/images/edits must be rejected with 400.
+	_, err := parseImageRequest(rpcExecutorRequest{
+		Model:    imageModelID,
+		Format:   imageFormatOpenAI,
+		Metadata: map[string]any{"request_path": "/v1/images/edits"},
+		Payload:  []byte(`{"model":"nano-banana","prompt":"make it brighter"}`),
+	})
+	if err == nil {
+		t.Fatalf("expected prompt-only JSON request to /v1/images/edits to fail")
+	}
+	pe := asPluginError(err)
+	if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+	}
+
+	// Prompt-only JSON on /v1/images/generations remains valid.
+	parsed, err := parseImageRequest(rpcExecutorRequest{
+		Model:    imageModelID,
+		Format:   imageFormatOpenAI,
+		Metadata: map[string]any{"request_path": "/v1/images/generations"},
+		Payload:  []byte(`{"model":"nano-banana","prompt":"a red apple"}`),
+	})
+	if err != nil || parsed.Prompt != "a red apple" {
+		t.Fatalf("expected /v1/images/generations prompt-only request to succeed, got err=%v", err)
+	}
+}
+
+func TestImageFallbackCoordinatorQuotaEnforcementAndHeaders(t *testing.T) {
+	pngFixture := testPNGBytes(t, color.RGBA{20, 40, 60, 255})
+	_, home, _, _, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+
+	// Seed catalog with gemini-3.8-flash-low while fake ACP session only advertises gemini-4-hydrogen-low,
+	// forcing generateOneImage to fall back to gemini-4-hydrogen-low.
+	cfg := currentConfig()
+	cfg.LimitsTracking = true
+	cfg.EnforceLimits = true
+	setConfig(cfg)
+
+	cacheDir := t.TempDir()
+	oldOverride := modelCacheDirOverride
+	modelCacheDirOverride = cacheDir
+	t.Cleanup(func() { modelCacheDirOverride = oldOverride })
+
+	acctCfg, err := withAccount(cfg, map[string]any{"home": home})
+	if err != nil {
+		t.Fatalf("withAccount: %v", err)
+	}
+	writeModelCatalogCache(acctCfg, []modelInfo{
+		{ID: "agy/gemini-3.8-flash-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-3.8-flash-low"},
+		builtinImageModel(),
+	}, map[string]string{
+		"agy/gemini-3.8-flash-low": "gemini-3.8-flash-low",
+	})
+	invalidateModels()
+	t.Cleanup(invalidateModels)
+
+	zero := 0.0
+	half := 0.5
+	resetTime := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+
+	// 1. Catalog model (gemini-3.8-flash-low) has quota, but actual session fallback (gemini-4-hydrogen-low) is exhausted.
+	stubLimits(t, agyLimits{
+		Groups: []agyLimitGroup{
+			{
+				Name:        "Flash Group",
+				Description: "Models within this group: Gemini 3.8 Flash",
+				Buckets: []agyLimitBucket{
+					{ID: "flash-5h", Window: "5h", RemainingFraction: &half, ResetTime: resetTime},
+				},
+			},
+			{
+				Name:        "Hydrogen Group",
+				Description: "Models within this group: Gemini 4 Hydrogen (Low)",
+				Buckets: []agyLimitBucket{
+					{ID: "hydro-5h", Window: "5h", RemainingFraction: &zero, ResetTime: resetTime},
+				},
+			},
+		},
+	}, nil)
+
+	_, err = executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"prompt":"a blue sky"}`),
+	})
+	if err == nil {
+		t.Fatalf("expected 429 agy_quota_exhausted when fallback coordinator quota is exhausted")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_quota_exhausted" || pe.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("got %s/%d, want agy_quota_exhausted/429", pe.Code, pe.HTTPStatus)
+	}
+
+	// 2. When fallback coordinator has quota, response headers must report the fallback coordinator's limit group.
+	stubLimits(t, agyLimits{
+		Groups: []agyLimitGroup{
+			{
+				Name:        "Flash Group",
+				Description: "Models within this group: Gemini 3.8 Flash",
+				Buckets: []agyLimitBucket{
+					{ID: "flash-5h", Window: "5h", RemainingFraction: &half, ResetTime: resetTime},
+				},
+			},
+			{
+				Name:        "Hydrogen Group",
+				Description: "Models within this group: Gemini 4 Hydrogen (Low)",
+				Buckets: []agyLimitBucket{
+					{ID: "hydro-5h", Window: "5h", RemainingFraction: &half, ResetTime: resetTime},
+				},
+			},
+		},
+	}, nil)
+
+	resp, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"prompt":"a blue sky"}`),
+	})
+	if err != nil {
+		t.Fatalf("expected image execution to succeed when fallback coordinator has quota, got: %v", err)
+	}
+	if gotGroup := resp.Headers.Get("X-AGY-Limit-Group"); gotGroup != "Hydrogen Group" {
+		t.Fatalf("X-AGY-Limit-Group = %q, want %q", gotGroup, "Hydrogen Group")
 	}
 }
