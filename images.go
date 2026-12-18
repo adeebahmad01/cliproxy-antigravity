@@ -978,9 +978,13 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 	// disable chat inactivity timeout while keeping the overall request ctx deadline.
 	turnCfg := cfg
 	turnCfg.ACPInactivityTimeout = 0
-	result, err, retryable := runACPTurn(ctx, client, sessionID, sink, blocks, func(acpUpdate) error { return nil }, turnCfg, nil)
+	sawUpdate := false
+	result, err, retryable := runACPTurn(ctx, client, sessionID, sink, blocks, func(acpUpdate) error {
+		sawUpdate = true
+		return nil
+	}, turnCfg, nil)
 	if err != nil {
-		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable && !sawUpdate
 	}
 
 	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response, inputBytes...)
