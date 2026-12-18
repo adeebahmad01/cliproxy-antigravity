@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,23 +20,25 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "golang.org/x/image/webp"
 )
 
 const (
-	imageFormatOpenAI      = "openai-image"
-	imageModelID           = "nano-banana"
-	imageMaxCount          = 4
-	imageMaxRefs           = 4
-	imageMaxMultipartParts = 64
-	imageMaxFieldBytes     = 1 << 20
-	imageMaxOutputBytes    = 50 << 20
-	imageMaxDimension      = 16384
-	imageMaxPixels         = 64 * 1000 * 1000
-	imageMaxBrainWalkDepth = 6
-	imageMaxBrainWalkFiles = 256
+	imageFormatOpenAI        = "openai-image"
+	imageModelID             = "nano-banana"
+	imageMaxCount            = 4
+	imageMaxRefs             = 4
+	imageMaxMultipartParts   = 64
+	imageMaxFieldBytes       = 1 << 20
+	imageMaxOutputBytes      = 20 << 20
+	imageMaxTotalOutputBytes = 32 << 20
+	imageMaxDimension        = 16384
+	imageMaxPixels           = 64 * 1000 * 1000
+	imageMaxBrainWalkDepth   = 6
+	imageMaxBrainWalkFiles   = 256
 )
 
 type imageInputData struct {
@@ -111,6 +114,74 @@ func imageModelEndpointError() error {
 	return pError(errorCodeRequestScoped, "nano-banana only supports /v1/images/generations and /v1/images/edits", http.StatusBadRequest)
 }
 
+func imageGenerationDisabledError() error {
+	return pError(errorCodeModelNotFound, "image generation is disabled; set image_generation_enabled: true in plugin config", http.StatusNotFound)
+}
+
+func validateImageModel(reqModel, bodyModel string) error {
+	reqTrimmed := strings.TrimSpace(reqModel)
+	bodyTrimmed := strings.TrimSpace(bodyModel)
+	if reqTrimmed != "" && !isImageModel(reqTrimmed) {
+		return pError(errorCodeModelNotFound, fmt.Sprintf("image model %q is not available; only %s is supported", reqTrimmed, imageModelID), http.StatusNotFound)
+	}
+	if bodyTrimmed != "" && !isImageModel(bodyTrimmed) {
+		return pError(errorCodeModelNotFound, fmt.Sprintf("image model %q is not available; only %s is supported", bodyTrimmed, imageModelID), http.StatusNotFound)
+	}
+	if reqTrimmed == "" && bodyTrimmed == "" {
+		return pError(errorCodeModelNotFound, fmt.Sprintf("image model is required; only %s is supported", imageModelID), http.StatusNotFound)
+	}
+	return nil
+}
+
+func validateImageStreamModel(req rpcExecutorRequest) error {
+	var bodyModel string
+	body := req.Payload
+	if len(body) == 0 {
+		body = req.OriginalRequest
+	}
+	if len(bytes.TrimSpace(body)) > 0 && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(headerValue(req.Headers, "Content-Type"))), "multipart/form-data") {
+		var raw struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &raw); err == nil {
+			bodyModel = raw.Model
+		}
+	}
+	return validateImageModel(req.Model, bodyModel)
+}
+
+func stripBuiltinImageModel(models []modelInfo) []modelInfo {
+	out := make([]modelInfo, 0, len(models))
+	for _, m := range models {
+		if isImageModel(m.ID) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func stripBuiltinImageNativeMap(nativeByID map[string]string) map[string]string {
+	if len(nativeByID) == 0 {
+		return nativeByID
+	}
+	out := make(map[string]string, len(nativeByID))
+	for k, v := range nativeByID {
+		if isImageModel(k) || isImageModel(v) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func syncBuiltinImageModel(models []modelInfo, enabled bool) []modelInfo {
+	if enabled {
+		return ensureBuiltinImageModel(models)
+	}
+	return stripBuiltinImageModel(models)
+}
+
 // upgradeBuiltinImageModel fills in Type and metadata on an existing cached
 // nano-banana entry without adding new models to raw disk cache reads.
 func upgradeBuiltinImageModel(models []modelInfo) []modelInfo {
@@ -166,6 +237,10 @@ func isImageEditEndpoint(meta map[string]any) bool {
 }
 
 func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
+	return parseImageRequestWithLimit(req, 0)
+}
+
+func parseImageRequestWithLimit(req rpcExecutorRequest, maxPromptBytes int) (imageGenerationRequest, error) {
 	body := req.Payload
 	if len(body) == 0 {
 		body = req.OriginalRequest
@@ -194,7 +269,7 @@ func parseImageRequest(req rpcExecutorRequest) (imageGenerationRequest, error) {
 			return parsed, nil
 		}
 	}
-	parsed, err = parseJSONImageRequest(body, req.Model)
+	parsed, err = parseJSONImageRequest(body, req.Model, maxPromptBytes)
 	if err != nil {
 		return imageGenerationRequest{}, err
 	}
@@ -320,7 +395,7 @@ func readLimitedPart(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func parseJSONImageRequest(body []byte, defaultModel string) (imageGenerationRequest, error) {
+func parseJSONImageRequest(body []byte, defaultModel string, maxPromptBytes int) (imageGenerationRequest, error) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return imageGenerationRequest{}, pError(errorCodeRequestScoped, "image request body is empty", http.StatusBadRequest)
 	}
@@ -355,6 +430,12 @@ func parseJSONImageRequest(body []byte, defaultModel string) (imageGenerationReq
 	}
 	if err := validateImageRequest(&parsed); err != nil {
 		return imageGenerationRequest{}, err
+	}
+	if err := validateImageModel(defaultModel, raw.Model); err != nil {
+		return imageGenerationRequest{}, err
+	}
+	if maxPromptBytes > 0 && len(parsed.Prompt) > maxPromptBytes {
+		return imageGenerationRequest{}, pError(errorCodeRequestScoped, fmt.Sprintf("image prompt size %d bytes exceeds max_prompt_bytes (%d)", len(parsed.Prompt), maxPromptBytes), http.StatusBadRequest)
 	}
 
 	refs, err := extractJSONImageRefs(raw.Image, raw.Images)
@@ -639,7 +720,17 @@ func pickCoordinatorFromSessionModels(models acpModelSet) string {
 	for _, b := range models.Bases {
 		candidates = append(candidates, b.ID)
 	}
-	return pickLightweightModelFromIDs(candidates)
+	if picked := pickLightweightModelFromIDs(candidates); picked != "" {
+		return picked
+	}
+	for _, id := range candidates {
+		native := stripModelProviderPrefix(id)
+		if native == "" || native == "default" || isImageModel(native) {
+			continue
+		}
+		return native
+	}
+	return ""
 }
 
 func stageImageInputs(images []imageInputData, mask *imageInputData) (string, []string, string, []acpPromptBlock, error) {
@@ -790,18 +881,91 @@ func buildImageCoordinatorPrompt(req imageGenerationRequest, refPaths []string, 
 	return b.String()
 }
 
-func executeImage(req rpcExecutorRequest) (executorResponse, error) {
-	imgReq, err := parseImageRequest(req)
-	if err != nil {
-		return executorResponse{}, err
+var imageLimiter = struct {
+	mu       sync.Mutex
+	inFlight int
+	changed  chan struct{}
+}{}
+
+func acquireImageSlot(ctx context.Context, limit int) (func(), error) {
+	if limit <= 0 {
+		limit = defaultImageMaxConcurrency
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		imageLimiter.mu.Lock()
+		if imageLimiter.inFlight < limit {
+			imageLimiter.inFlight++
+			imageLimiter.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					imageLimiter.mu.Lock()
+					imageLimiter.inFlight--
+					if imageLimiter.changed != nil {
+						close(imageLimiter.changed)
+						imageLimiter.changed = nil
+					}
+					imageLimiter.mu.Unlock()
+				})
+			}, nil
+		}
+		ch := imageLimiter.changed
+		if ch == nil {
+			ch = make(chan struct{})
+			imageLimiter.changed = ch
+		}
+		imageLimiter.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	cfg, err := withAccount(currentConfig(), req.AuthMetadata)
 	if err != nil {
 		return executorResponse{}, err
 	}
+	if !cfg.ImageGenerationEnabled {
+		return executorResponse{}, imageGenerationDisabledError()
+	}
+	if cfg.Mode != modeACP {
+		return executorResponse{}, pError(errorCodeRequestScoped, fmt.Sprintf("image generation requires mode: acp (current mode is %q)", cfg.Mode), http.StatusBadRequest)
+	}
+	if strings.TrimSpace(req.Model) != "" && !isImageModel(req.Model) {
+		return executorResponse{}, validateImageModel(req.Model, "")
+	}
+	imgReq, err := parseImageRequestWithLimit(req, cfg.MaxPromptBytes)
+	if err != nil {
+		return executorResponse{}, err
+	}
+	if err := validateImageModel(req.Model, imgReq.Model); err != nil {
+		return executorResponse{}, err
+	}
+	if cfg.MaxPromptBytes > 0 && len(imgReq.Prompt) > cfg.MaxPromptBytes {
+		return executorResponse{}, pError(errorCodeRequestScoped, fmt.Sprintf("image prompt size %d bytes exceeds max_prompt_bytes (%d)", len(imgReq.Prompt), cfg.MaxPromptBytes), http.StatusBadRequest)
+	}
 	if err := accountCoolingError(cfg); err != nil {
 		return executorResponse{}, err
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
+	defer cancel()
+
+	releaseSlot, err := acquireImageSlot(ctx, cfg.ImageMaxConcurrency)
+	if err != nil {
+		return executorResponse{}, classifyAgyError(err, "")
+	}
+	defer releaseSlot()
 
 	if err := beginACPWork(); err != nil {
 		return executorResponse{}, err
@@ -824,37 +988,42 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 		defer removeStagedImageDir(stageDir)
 	}
 
-	inputBytes := make([][]byte, 0, len(imgReq.Images)+1)
+	inputHashes := make([][32]byte, 0, len(imgReq.Images)+1)
 	for _, img := range imgReq.Images {
-		inputBytes = append(inputBytes, img.Data)
+		if len(img.Data) > 0 {
+			inputHashes = append(inputHashes, sha256.Sum256(img.Data))
+		}
 	}
-	if imgReq.Mask != nil {
-		inputBytes = append(inputBytes, imgReq.Mask.Data)
+	if imgReq.Mask != nil && len(imgReq.Mask.Data) > 0 {
+		inputHashes = append(inputHashes, sha256.Sum256(imgReq.Mask.Data))
 	}
+	// Release decoded input image buffers immediately so they can be GC'd during generation.
+	imgReq.Images = nil
+	imgReq.Mask = nil
 
 	promptText := buildImageCoordinatorPrompt(imgReq, refPaths, maskPath)
 	blocks := make([]acpPromptBlock, 0, 1+len(attachmentBlocks))
 	blocks = append(blocks, acpPromptBlock{"type": "text", "text": promptText})
 	blocks = append(blocks, attachmentBlocks...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
-	defer cancel()
-
 	items := make([]openAIImageItem, 0, imgReq.N)
 	var totalUsage agyUsage
-	effectiveCoordinator := coordinatorModel
+	totalOutputBytes := 0
+	effectiveCoordinator := ""
 
 	for i := 0; i < imgReq.N; i++ {
 		if err := ctx.Err(); err != nil {
 			return executorResponse{}, classifyAgyError(err, "")
 		}
-		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat, inputBytes)
+		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat, inputHashes)
 		if genErr != nil {
 			return executorResponse{}, genErr
 		}
-		if usedModel != "" {
-			effectiveCoordinator = usedModel
+		if len(imgBytes) > imageMaxTotalOutputBytes-totalOutputBytes {
+			return executorResponse{}, pError("agy_image_too_large", fmt.Sprintf("total generated image output size exceeds limit of %d bytes", imageMaxTotalOutputBytes), http.StatusBadGateway)
 		}
+		totalOutputBytes += len(imgBytes)
+		effectiveCoordinator = usedModel
 		items = append(items, openAIImageItem{
 			B64JSON:  base64.StdEncoding.EncodeToString(imgBytes),
 			MIMEType: imgMIME,
@@ -906,36 +1075,23 @@ func isTOSFailure(err error) bool {
 	return errors.As(err, &pe) && pe.Code == agyTOSDisabledCode
 }
 
-func generateOneImage(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputBytes [][]byte) ([]byte, string, agyUsage, string, error) {
-	imgBytes, imgMIME, usage, usedModel, err, retryable := generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
-	if err != nil && cfg.Mode == modeACP && retryable && ctx.Err() == nil && !isTOSFailure(err) {
-		imgBytes, imgMIME, usage, usedModel, err, _ = generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
+func generateOneImage(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputHashes [][32]byte) ([]byte, string, agyUsage, string, error) {
+	imgBytes, imgMIME, usage, usedModel, err, retryable := generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputHashes)
+	if err != nil && retryable && ctx.Err() == nil && !isTOSFailure(err) {
+		imgBytes, imgMIME, usage, usedModel, err, _ = generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputHashes)
 	}
 	return imgBytes, imgMIME, usage, usedModel, err
 }
 
-func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputBytes [][]byte) ([]byte, string, agyUsage, string, error, bool) {
-	var client *acpClient
-	var err error
-	if cfg.Mode == modeACP {
-		client, err = acquireACP(cfg)
-		if err != nil {
-			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), false
-		}
-		defer func() {
-			client.busy.Add(-1)
-			trimACPAfterWork()
-		}()
-	} else {
-		client, err = startACP(cfg, "", true)
-		if err != nil {
-			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), false
-		}
-		defer func() {
-			untrackTempACP(client)
-			client.shutdown(errors.New("image generation complete"))
-		}()
+func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputHashes [][32]byte) ([]byte, string, agyUsage, string, error, bool) {
+	client, err := acquireACPContext(ctx, cfg)
+	if err != nil {
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), false
 	}
+	defer func() {
+		client.busy.Add(-1)
+		trimACPAfterWork()
+	}()
 
 	info, err := client.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 	if err != nil {
@@ -968,13 +1124,10 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		}
 	}
 	effectiveModel := modelToSet
-	if effectiveModel == "" {
-		effectiveModel = coordinatorModel
-	}
-	if err := checkModelLimits(cfg, effectiveModel); err != nil {
-		return nil, "", agyUsage{}, "", err, false
-	}
-	if modelToSet != "" {
+	if effectiveModel != "" {
+		if err := checkModelLimits(cfg, effectiveModel); err != nil {
+			return nil, "", agyUsage{}, "", err, false
+		}
 		if _, err := client.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": modelToSet}); err != nil {
 			var rpcErr *acpRPCError
 			if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) && acpStructuredAccountError(rpcErr) == nil {
@@ -998,7 +1151,7 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable && !sawUpdate
 	}
 
-	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response, inputBytes...)
+	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response, inputHashes...)
 	if err != nil {
 		return nil, "", agyUsage{}, "", err, false
 	}
@@ -1035,16 +1188,20 @@ func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
 	return sessionDir, nil
 }
 
-func matchesAnyImageBytes(data []byte, excluded [][]byte) bool {
+func matchesAnyImageHash(data []byte, excluded [][32]byte) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	sum := sha256.Sum256(data)
 	for _, ref := range excluded {
-		if len(ref) > 0 && bytes.Equal(data, ref) {
+		if sum == ref {
 			return true
 		}
 	}
 	return false
 }
 
-func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) (string, []byte, string, error) {
+func findGeneratedImage(brainDir, responseText string, excludeHashes ...[32]byte) (string, []byte, string, error) {
 	info, err := os.Lstat(brainDir)
 	if err != nil {
 		return "", nil, "", pError("agy_image_missing", "Antigravity image-generator did not produce an image directory", http.StatusBadGateway)
@@ -1059,7 +1216,7 @@ func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) 
 			resolved = filepath.Join(brainDir, resolved)
 		}
 		if data, mimeType, ok := readSafeBrainImage(brainDir, resolved); ok {
-			if matchesAnyImageBytes(data, excludeInputs) || validateImageDimensions(data) != nil {
+			if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 				continue
 			}
 			return filepath.Clean(resolved), data, mimeType, nil
@@ -1092,7 +1249,7 @@ func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) 
 		if !ok {
 			return
 		}
-		if matchesAnyImageBytes(data, excludeInputs) || validateImageDimensions(data) != nil {
+		if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 			return
 		}
 		best = foundImage{
@@ -1266,6 +1423,10 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 	if err := validateImageDimensions(data); err != nil {
 		return nil, "", pError("agy_image_transcode_failed", "generated image failed validation: "+err.Error(), http.StatusBadGateway)
 	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", pError("agy_image_transcode_failed", "generated image failed decode validation: "+err.Error(), http.StatusBadGateway)
+	}
 	switch targetFormat {
 	case "":
 		return data, currentMIME, nil
@@ -1273,26 +1434,24 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 		if currentMIME == "image/png" {
 			return data, currentMIME, nil
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
-		if err != nil {
-			return nil, "", pError("agy_image_transcode_failed", "failed to decode generated image for PNG output: "+err.Error(), http.StatusBadGateway)
-		}
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, img); err != nil {
 			return nil, "", pError("agy_image_transcode_failed", "failed to encode PNG output: "+err.Error(), http.StatusBadGateway)
+		}
+		if buf.Len() > imageMaxOutputBytes {
+			return nil, "", pError("agy_image_too_large", fmt.Sprintf("transcoded image exceeds maximum size of %d bytes", imageMaxOutputBytes), http.StatusBadGateway)
 		}
 		return buf.Bytes(), "image/png", nil
 	case "jpeg":
 		if currentMIME == "image/jpeg" {
 			return data, currentMIME, nil
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
-		if err != nil {
-			return nil, "", pError("agy_image_transcode_failed", "failed to decode generated image for JPEG output: "+err.Error(), http.StatusBadGateway)
-		}
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
 			return nil, "", pError("agy_image_transcode_failed", "failed to encode JPEG output: "+err.Error(), http.StatusBadGateway)
+		}
+		if buf.Len() > imageMaxOutputBytes {
+			return nil, "", pError("agy_image_too_large", fmt.Sprintf("transcoded image exceeds maximum size of %d bytes", imageMaxOutputBytes), http.StatusBadGateway)
 		}
 		return buf.Bytes(), "image/jpeg", nil
 	default:

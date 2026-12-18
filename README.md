@@ -139,6 +139,8 @@ plugins:
       auto_disable_tos: false # opt in only for a structured Terms of Service reason
       auto_disable_invalid_license: false # keep license failures retryable by default
       model_api_max_retries: 0 # explicit 0 disables internal retries; omit to inherit the environment
+      image_generation_enabled: false # opt in to /v1/images/* via nano-banana (requires mode: acp)
+      image_max_concurrency: 2 # max concurrent image generation requests (1-16; 0 uses default 2)
       image_coordinator_model: "" # optional agy model used to invoke image-generator; empty auto-selects a lightweight model
 ```
 
@@ -151,7 +153,7 @@ gemini-3.8-flash-high
 gemini-3.8-flash-medium
 gemini-3.8-flash-low
 agy/default
-nano-banana
+nano-banana (when image_generation_enabled: true)
 ```
 
 When `agy models` succeeds, it also discovers and publishes installed models.
@@ -204,7 +206,9 @@ The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cac
 
 ### Image Generation and Editing
 
-Use the built-in `nano-banana` model with `/v1/images/generations` (JSON) or `/v1/images/edits` (JSON or `multipart/form-data`):
+Image generation is opt-in and disabled by default. Set `image_generation_enabled: true` and `mode: acp` in the plugin config to enable `/v1/images/generations` (JSON) and `/v1/images/edits` (JSON or `multipart/form-data`) with the built-in `nano-banana` model (`mode: print` is rejected with HTTP 400).
+
+> **Note:** Image generation retrieves generated files from `agy`'s undocumented internal `~/.gemini/antigravity-cli/brain/<sessionID>/` directory layout, which may change in future `agy` releases without notice.
 
 ```bash
 curl http://127.0.0.1:8317/v1/images/generations \
@@ -218,7 +222,7 @@ curl http://127.0.0.1:8317/v1/images/generations \
   }'
 ```
 
-For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`: a string or array of strings; `images`: an array of strings or objects; `mask`: a string or object; object entries accept `image_url` (string or `{url}`) or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout. Set `image_coordinator_model` in the plugin config to pin the `agy` model that invokes the built-in `image-generator` subagent, or leave it empty to auto-select a lightweight available model.
+For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`: a string or array of strings; `images`: an array of strings or objects; `mask`: a string or object; object entries accept `image_url` (string or `{url}`) or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout (capped at 20 MiB per image and 32 MiB total raw output per request). Prompts exceeding `max_prompt_bytes` are rejected with HTTP 400. Use `image_max_concurrency` (default `2`, valid range `1`–`16`) to bound concurrent image requests, and set `image_coordinator_model` to pin the `agy` model that invokes the built-in `image-generator` subagent (empty auto-selects a lightweight available model).
 
 ### Audio, Video, and File Attachments
 

@@ -360,10 +360,13 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if isUnsupportedImageModelFormat(req) {
-			return nil, imageModelEndpointError()
-		}
 		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
 			resp, err := executeImage(req)
 			if err != nil {
 				return nil, err
@@ -381,10 +384,16 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if isUnsupportedImageModelFormat(req) {
-			return nil, imageModelEndpointError()
-		}
 		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
+			if err := validateImageStreamModel(req); err != nil {
+				return nil, err
+			}
 			return nil, pError(errorCodeRequestScoped, "streaming image generation is not supported", http.StatusBadRequest)
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
@@ -447,6 +456,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			return nil, err
 		}
 		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
 			return nil, imageModelEndpointError()
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
@@ -640,6 +652,8 @@ func pluginRegistration() registration {
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
 				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
+				{Name: "image_generation_enabled", Type: "boolean", Default: defaults.ImageGenerationEnabled, Description: "Enable OpenAI-compatible image generation and editing via nano-banana (requires mode: acp; default: false)."},
+				{Name: "image_max_concurrency", Type: "integer", Default: defaults.ImageMaxConcurrency, Description: "Maximum concurrent image generation requests (default: 2, range 1-16; 0 uses default)."},
 				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model or agy's default."},
 			},
 		},

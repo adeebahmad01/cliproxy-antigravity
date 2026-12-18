@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -16,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -144,6 +148,7 @@ func setupFakeImageACP(t *testing.T, mode string, fixture []byte, ext string) (p
 	cfg.BinaryPath = bin
 	cfg.Mode = mode
 	cfg.Workdir = dir
+	cfg.ImageGenerationEnabled = true
 	resetACPQuiesceForTest()
 	setConfig(cfg)
 	t.Cleanup(func() {
@@ -155,6 +160,11 @@ func setupFakeImageACP(t *testing.T, mode string, fixture []byte, ext string) (p
 }
 
 func TestImageRegistrationAndStaticModel(t *testing.T) {
+	t.Cleanup(func() {
+		setConfig(defaultConfig())
+	})
+	setConfig(defaultConfig())
+
 	regRaw, err := handleMethod(methodPluginRegister, nil)
 	if err != nil {
 		t.Fatalf("plugin.register error: %v", err)
@@ -173,20 +183,24 @@ func TestImageRegistrationAndStaticModel(t *testing.T) {
 	if !containsFold(reg.Capabilities.ExecutorOutputFormats, imageFormatOpenAI) {
 		t.Fatalf("ExecutorOutputFormats missing %q: %v", imageFormatOpenAI, reg.Capabilities.ExecutorOutputFormats)
 	}
-	foundField := false
+	wantFields := map[string]string{
+		"image_generation_enabled": "boolean",
+		"image_max_concurrency":    "integer",
+		"image_coordinator_model":  "string",
+	}
 	for _, f := range reg.Metadata.ConfigFields {
-		if f.Name == "image_coordinator_model" && f.Type == "string" {
-			foundField = true
-			break
+		if wantType, ok := wantFields[f.Name]; ok && f.Type == wantType {
+			delete(wantFields, f.Name)
 		}
 	}
-	if !foundField {
-		t.Fatalf("ConfigFields missing image_coordinator_model")
+	if len(wantFields) > 0 {
+		t.Fatalf("ConfigFields missing or wrong type for: %v", wantFields)
 	}
 
+	// Default-off: nano-banana must not appear in model.static.
 	staticRaw, err := handleMethod(methodModelStatic, nil)
 	if err != nil {
-		t.Fatalf("model.static error: %v", err)
+		t.Fatalf("model.static (default off) error: %v", err)
 	}
 	var staticEnv envelope
 	if err := json.Unmarshal(staticRaw, &staticEnv); err != nil || !staticEnv.OK {
@@ -196,6 +210,28 @@ func TestImageRegistrationAndStaticModel(t *testing.T) {
 	if err := json.Unmarshal(staticEnv.Result, &modelsResp); err != nil {
 		t.Fatalf("decode modelResponse: %v", err)
 	}
+	for _, m := range modelsResp.Models {
+		if m.ID == imageModelID {
+			t.Fatalf("model.static unexpectedly included %q when image_generation_enabled is false", imageModelID)
+		}
+	}
+
+	// Opt-in enabled: nano-banana appears with openai-image metadata.
+	reconfReq, _ := json.Marshal(lifecycleRequest{ConfigYAML: []byte("image_generation_enabled: true\n")})
+	if _, err := handleMethod(methodPluginReconfigure, reconfReq); err != nil {
+		t.Fatalf("plugin.reconfigure error: %v", err)
+	}
+	staticRaw, err = handleMethod(methodModelStatic, nil)
+	if err != nil {
+		t.Fatalf("model.static (enabled) error: %v", err)
+	}
+	if err := json.Unmarshal(staticRaw, &staticEnv); err != nil || !staticEnv.OK {
+		t.Fatalf("model.static (enabled) envelope: %s err=%v", staticRaw, err)
+	}
+	modelsResp = modelResponse{}
+	if err := json.Unmarshal(staticEnv.Result, &modelsResp); err != nil {
+		t.Fatalf("decode modelResponse (enabled): %v", err)
+	}
 	var found *modelInfo
 	for i := range modelsResp.Models {
 		if modelsResp.Models[i].ID == imageModelID {
@@ -204,7 +240,7 @@ func TestImageRegistrationAndStaticModel(t *testing.T) {
 		}
 	}
 	if found == nil {
-		t.Fatalf("model.static missing %q", imageModelID)
+		t.Fatalf("model.static missing %q when image_generation_enabled is true", imageModelID)
 	}
 	if found.Type != imageFormatOpenAI {
 		t.Fatalf("nano-banana Type = %q, want %q", found.Type, imageFormatOpenAI)
@@ -224,12 +260,27 @@ func TestImageModelPreservedAcrossOldDiskCache(t *testing.T) {
 	cfg.BinaryPath = "/nonexistent/agy"
 	cfg.AccountHome = t.TempDir()
 
-	// 1. Older disk cache containing nano-banana without Type gets upgraded on read.
+	// 1. When disabled (default), nano-banana is stripped from disk cache reads and loadCatalog.
 	oldWithImage := []modelInfo{
 		{ID: "agy/gemini-4-hydrogen-low", Object: "model", OwnedBy: "google-antigravity-cli", Name: "agy/gemini-4-hydrogen-low"},
 		{ID: imageModelID, Object: "model", OwnedBy: "google-antigravity-cli", Name: imageModelID},
 	}
-	writeModelCatalogCache(cfg, oldWithImage, map[string]string{"agy/gemini-4-hydrogen-low": "gemini-4-hydrogen-low"})
+	writeModelCatalogCache(cfg, oldWithImage, map[string]string{
+		"agy/gemini-4-hydrogen-low": "gemini-4-hydrogen-low",
+		imageModelID:                imageModelID,
+	})
+	disabledModels, disabledMap := readModelCatalogCache(cfg)
+	for _, m := range disabledModels {
+		if m.ID == imageModelID {
+			t.Fatalf("readModelCatalogCache included %q when ImageGenerationEnabled is false", imageModelID)
+		}
+	}
+	if _, ok := disabledMap[imageModelID]; ok {
+		t.Fatalf("readModelCatalogCache included %q in nativeByID when ImageGenerationEnabled is false", imageModelID)
+	}
+
+	// 2. When enabled, older disk cache containing nano-banana without Type gets upgraded on read.
+	cfg.ImageGenerationEnabled = true
 	cachedModels, _ := readModelCatalogCache(cfg)
 	var upgraded *modelInfo
 	for i := range cachedModels {
@@ -336,7 +387,11 @@ func TestImageRequestValidationErrors(t *testing.T) {
 		})
 	}
 
-	// Streaming must be rejected with 400 request_scoped.
+	// Streaming must be rejected with 400 request_scoped when image generation is enabled.
+	cfg := defaultConfig()
+	cfg.ImageGenerationEnabled = true
+	setConfig(cfg)
+	t.Cleanup(func() { setConfig(defaultConfig()) })
 	streamReq, _ := json.Marshal(rpcExecutorRequest{
 		Model:   imageModelID,
 		Format:  imageFormatOpenAI,
@@ -439,18 +494,36 @@ func TestImageExecutionJSONGenerationAndTranscoding(t *testing.T) {
 	}
 }
 
-func TestImageExecutionPrintModeOneShotAndTranscodeToJPEG(t *testing.T) {
+func TestImageExecutionPrintModeRejectedAndTranscodeToJPEG(t *testing.T) {
 	pngFixture := testPNGBytes(t, color.RGBA{0, 200, 0, 255})
-	_, home, _, _, _ := setupFakeImageACP(t, modePrint, pngFixture, "png")
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modePrint, pngFixture, "png")
 
 	execReq, _ := json.Marshal(rpcExecutorRequest{
 		Model:        "agy/" + imageModelID,
+		Format:       imageFormatOpenAI,
 		AuthMetadata: map[string]any{"home": home},
 		Payload:      []byte(`{"prompt":"a green square","output_format":"jpg"}`),
 	})
+	_, err := handleMethod(methodExecutorExecute, execReq)
+	if err == nil {
+		t.Fatalf("expected mode: print image request to fail")
+	}
+	pe := asPluginError(err)
+	if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+	}
+	if !strings.Contains(pe.Message, "mode: acp") {
+		t.Fatalf("expected clear mode: acp requirement error, got %q", pe.Message)
+	}
+	if _, statErr := os.Stat(promptLog); !os.IsNotExist(statErr) {
+		t.Fatalf("mode: print should not spawn agy, promptLog stat=%v", statErr)
+	}
+
+	// In mode: acp, output_format: "jpg" transcodes PNG to JPEG.
+	setupFakeImageACP(t, modeACP, pngFixture, "png")
 	rawEnv, err := handleMethod(methodExecutorExecute, execReq)
 	if err != nil {
-		t.Fatalf("handleMethod error: %v", err)
+		t.Fatalf("handleMethod(acp) error: %v", err)
 	}
 	var env envelope
 	if err := json.Unmarshal(rawEnv, &env); err != nil || !env.OK {
@@ -466,15 +539,6 @@ func TestImageExecutionPrintModeOneShotAndTranscodeToJPEG(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(imgResp.Data[0].B64JSON)
 	if err != nil || http.DetectContentType(decoded) != "image/jpeg" {
 		t.Fatalf("decoded output is not jpeg: err=%v ct=%s", err, http.DetectContentType(decoded))
-	}
-
-	// Ensure mode: print left no resident workers in acpPool.
-	acpPool.Lock()
-	residents := len(acpPool.clients)
-	temps := len(acpPool.temps)
-	acpPool.Unlock()
-	if residents != 0 || temps != 0 {
-		t.Fatalf("mode: print left ACP workers behind: residents=%d temps=%d", residents, temps)
 	}
 }
 
@@ -1019,6 +1083,11 @@ func TestImageJSONMaskObjectAndString(t *testing.T) {
 }
 
 func TestImageModelRejectedOnChatAndCountTokensEndpoints(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ImageGenerationEnabled = true
+	setConfig(cfg)
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+
 	chatPayload := []byte(`{"model":"nano-banana","messages":[{"role":"user","content":"hi"}]}`)
 	cases := []struct {
 		name   string
@@ -1121,7 +1190,8 @@ func TestImageFallbackSkipsIdenticalInputImage(t *testing.T) {
 	_ = os.Chtimes(genPath, older, older)
 	_ = os.Chtimes(refCopyPath, newer, newer)
 
-	gotPath, gotBytes, _, err := findGeneratedImage(brainDir, "Done", refData)
+	refHash := sha256.Sum256(refData)
+	gotPath, gotBytes, _, err := findGeneratedImage(brainDir, "Done", refHash)
 	if err != nil {
 		t.Fatalf("findGeneratedImage: %v", err)
 	}
@@ -1130,7 +1200,7 @@ func TestImageFallbackSkipsIdenticalInputImage(t *testing.T) {
 	}
 
 	// Named path matching input bytes must also be skipped in favor of generated output.
-	gotPath, gotBytes, _, err = findGeneratedImage(brainDir, refCopyPath, refData)
+	gotPath, gotBytes, _, err = findGeneratedImage(brainDir, refCopyPath, refHash)
 	if err != nil {
 		t.Fatalf("findGeneratedImage(named input): %v", err)
 	}
@@ -1147,7 +1217,7 @@ func TestImageFallbackSkipsIdenticalInputImage(t *testing.T) {
 	newest := time.Now().Add(5 * time.Second)
 	_ = os.Chtimes(oversizedPath, newest, newest)
 	for _, reply := range []string{"Done", oversizedPath} {
-		gotPath, gotBytes, _, err = findGeneratedImage(brainDir, reply, refData)
+		gotPath, gotBytes, _, err = findGeneratedImage(brainDir, reply, refHash)
 		if err != nil {
 			t.Fatalf("findGeneratedImage(%q) with oversized candidate: %v", reply, err)
 		}
@@ -1220,5 +1290,332 @@ func TestImageACPRetriesOnceWhenResidentExits(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(out.Data[0].B64JSON)
 	if err != nil || !bytes.Equal(decoded, pngFixture) {
 		t.Fatalf("decoded image mismatch after retry: err=%v", err)
+	}
+}
+
+func TestImageDisabledByDefaultRejectsEndpoints(t *testing.T) {
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+	setConfig(defaultConfig())
+
+	if models := cachedEnabledModels(defaultConfig()); len(models) > 0 {
+		for _, m := range models {
+			if m.ID == imageModelID {
+				t.Fatalf("cachedEnabledModels included %q when disabled", imageModelID)
+			}
+		}
+	}
+	builtinModels, builtinMap := builtinCatalog(defaultConfig())
+	for _, m := range builtinModels {
+		if m.ID == imageModelID {
+			t.Fatalf("builtinCatalog included %q when disabled", imageModelID)
+		}
+	}
+	if _, ok := builtinMap[imageModelID]; ok {
+		t.Fatalf("builtinCatalog nativeByID included %q when disabled", imageModelID)
+	}
+
+	cases := []struct {
+		name   string
+		method string
+		format string
+		model  string
+	}{
+		{"execute_openai_image", methodExecutorExecute, imageFormatOpenAI, imageModelID},
+		{"execute_chat_nano_banana", methodExecutorExecute, "chat-completions", imageModelID},
+		{"stream_openai_image", methodExecutorExecuteStream, imageFormatOpenAI, imageModelID},
+		{"count_tokens_nano_banana", methodExecutorCountTokens, "chat-completions", imageModelID},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(rpcExecutorRequest{
+				Model:   tc.model,
+				Format:  tc.format,
+				Payload: []byte(`{"model":"nano-banana","prompt":"test"}`),
+			})
+			_, err := handleMethod(tc.method, raw)
+			if err == nil {
+				t.Fatalf("expected %s to fail when image_generation_enabled is false", tc.method)
+			}
+			pe := asPluginError(err)
+			if pe.Code != errorCodeModelNotFound || pe.HTTPStatus != http.StatusNotFound {
+				t.Fatalf("got %s/%d, want %s/404", pe.Code, pe.HTTPStatus, errorCodeModelNotFound)
+			}
+		})
+	}
+}
+
+func TestImageUnknownModelRejectedWith404(t *testing.T) {
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+	cfg := defaultConfig()
+	cfg.ImageGenerationEnabled = true
+	cfg.Mode = modeACP
+	setConfig(cfg)
+
+	cases := []struct {
+		name      string
+		reqModel  string
+		bodyModel string
+	}{
+		{"unknown_req_model", "gpt-image-1", ""},
+		{"unknown_body_model", imageModelID, "dall-e-3"},
+		{"mismatched_req_model", "gpt-image-1", imageModelID},
+		{"empty_both_models", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{
+				"model":  tc.bodyModel,
+				"prompt": "a red apple",
+			})
+			_, err := executeImage(rpcExecutorRequest{
+				Model:   tc.reqModel,
+				Format:  imageFormatOpenAI,
+				Payload: body,
+			})
+			if err == nil {
+				t.Fatalf("expected 404 model_not_found")
+			}
+			pe := asPluginError(err)
+			if pe.Code != errorCodeModelNotFound || pe.HTTPStatus != http.StatusNotFound {
+				t.Fatalf("got %s/%d, want %s/404", pe.Code, pe.HTTPStatus, errorCodeModelNotFound)
+			}
+		})
+	}
+
+	streamRaw, _ := json.Marshal(rpcExecutorRequest{
+		Model:   "gpt-image-1",
+		Format:  imageFormatOpenAI,
+		Payload: []byte(`{"model":"gpt-image-1","prompt":"a red apple"}`),
+	})
+	_, err := handleMethod(methodExecutorExecuteStream, streamRaw)
+	if err == nil {
+		t.Fatalf("expected streaming unknown image model to fail")
+	}
+	pe := asPluginError(err)
+	if pe.Code != errorCodeModelNotFound || pe.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("stream got %s/%d, want %s/404", pe.Code, pe.HTTPStatus, errorCodeModelNotFound)
+	}
+}
+
+func TestImageMaxPromptBytesEnforced(t *testing.T) {
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	cfg, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	cfg.MaxPromptBytes = 32
+	setConfig(cfg)
+
+	longPrompt := strings.Repeat("a", 40)
+	jsonBody, _ := json.Marshal(map[string]any{
+		"model":  imageModelID,
+		"prompt": longPrompt,
+	})
+	_, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      jsonBody,
+	})
+	if err == nil {
+		t.Fatalf("expected oversized JSON image prompt to fail")
+	}
+	pe := asPluginError(err)
+	if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("JSON got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+	}
+
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	_ = mw.WriteField("prompt", longPrompt)
+	w, _ := mw.CreateFormFile("image", "ref.png")
+	_, _ = w.Write(pngFixture)
+	_ = mw.Close()
+
+	_, err = executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Headers:      http.Header{"Content-Type": []string{mw.FormDataContentType()}},
+		Payload:      mpBuf.Bytes(),
+	})
+	if err == nil {
+		t.Fatalf("expected oversized multipart image prompt to fail")
+	}
+	pe = asPluginError(err)
+	if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("multipart got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+	}
+	if _, statErr := os.Stat(promptLog); !os.IsNotExist(statErr) {
+		t.Fatalf("oversized prompt should be rejected before spawning agy, stat=%v", statErr)
+	}
+}
+
+func TestImageCoordinatorFallbackAndLimitHeaders(t *testing.T) {
+	// Without lightweight models, pickCoordinatorFromSessionModels falls back to
+	// the first non-image, non-default model in Variants then Bases.
+	got := pickCoordinatorFromSessionModels(acpModelSet{
+		Bases:    []acpModelOption{{ID: "default"}, {ID: imageModelID}, {ID: "gemini-4-pro"}},
+		Variants: []acpModelOption{{ID: "claude-sonnet-4"}},
+	})
+	if got != "claude-sonnet-4" {
+		t.Fatalf("pickCoordinatorFromSessionModels(variants) = %q, want claude-sonnet-4", got)
+	}
+	got = pickCoordinatorFromSessionModels(acpModelSet{
+		Bases: []acpModelOption{{ID: "default"}, {ID: imageModelID}, {ID: "gemini-4-pro"}},
+	})
+	if got != "gemini-4-pro" {
+		t.Fatalf("pickCoordinatorFromSessionModels(bases) = %q, want gemini-4-pro", got)
+	}
+	if got = pickCoordinatorFromSessionModels(acpModelSet{}); got != "" {
+		t.Fatalf("pickCoordinatorFromSessionModels(empty) = %q, want empty", got)
+	}
+	if h := limitHeaders(defaultConfig(), ""); len(h) != 0 {
+		t.Fatalf("limitHeaders(\"\") = %v, want empty", h)
+	}
+}
+
+func TestImageTotalOutputLimitAndConcurrencyLimiter(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("image_max_concurrency: 0\n"))
+	if err != nil || cfg.ImageMaxConcurrency != defaultImageMaxConcurrency {
+		t.Fatalf("image_max_concurrency: 0 -> (%d, %v), want %d", cfg.ImageMaxConcurrency, err, defaultImageMaxConcurrency)
+	}
+	cfg, err = parsePluginConfig([]byte("image_max_concurrency: 4\n"))
+	if err != nil || cfg.ImageMaxConcurrency != 4 {
+		t.Fatalf("image_max_concurrency: 4 -> (%d, %v), want 4", cfg.ImageMaxConcurrency, err)
+	}
+	for _, bad := range []string{"image_max_concurrency: -1\n", "image_max_concurrency: 17\n"} {
+		if _, err := parsePluginConfig([]byte(bad)); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+
+	// Concurrency limiter respects limit and canceled ctx without leaking slots.
+	rel1, err := acquireImageSlot(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("acquireImageSlot(1): %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := acquireImageSlot(waitCtx, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while slot held, got %v", err)
+	}
+	rel1()
+	rel2, err := acquireImageSlot(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("expected slot to be available after release, got %v", err)
+	}
+	rel2()
+
+	// Total output byte limit rejects n=2 when cumulative raw bytes > 32 MiB.
+	var jpegBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	_ = jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: 80})
+	rawJPG := jpegBuf.Bytes()
+	// Insert JPEG COM (0xFF, 0xFE) padding segments right after SOI (first 2 bytes)
+	// so the image remains a valid 17 MiB JPEG.
+	var largeJPG bytes.Buffer
+	largeJPG.Write(rawJPG[:2])
+	segPayload := bytes.Repeat([]byte{'A'}, 65531)
+	segHeader := []byte{0xFF, 0xFE, 0xFF, 0xFD} // length = 65533 (2 + 65531)
+	for largeJPG.Len() < 17<<20 {
+		largeJPG.Write(segHeader)
+		largeJPG.Write(segPayload)
+	}
+	largeJPG.Write(rawJPG[2:])
+
+	_, home, _, _, _ := setupFakeImageACP(t, modeACP, largeJPG.Bytes(), "jpg")
+	_, err = executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"two huge images","n":2}`),
+	})
+	if err == nil {
+		t.Fatalf("expected agy_image_too_large when total output exceeds 32 MiB")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_image_too_large" || pe.HTTPStatus != http.StatusBadGateway {
+		t.Fatalf("got %s/%d, want agy_image_too_large/502", pe.Code, pe.HTTPStatus)
+	}
+}
+
+func TestImageTruncatedHeaderOnlyRejectedOnPassThrough(t *testing.T) {
+	validPNG := testPNGBytes(t, color.RGBA{1, 2, 3, 255})
+	truncated := validPNG[:33] // PNG signature + IHDR chunk only, missing IDAT/IEND.
+
+	for _, target := range []string{"", "png"} {
+		_, _, err := transcodeImageIfNeeded(truncated, "image/png", target)
+		if err == nil {
+			t.Fatalf("transcodeImageIfNeeded(target=%q) accepted truncated header-only PNG", target)
+		}
+		pe := asPluginError(err)
+		if pe.Code != "agy_image_transcode_failed" || pe.HTTPStatus != http.StatusBadGateway {
+			t.Fatalf("target=%q got %s/%d, want agy_image_transcode_failed/502", target, pe.Code, pe.HTTPStatus)
+		}
+	}
+}
+
+func TestAcquireACPContextRespectsCanceledCtx(t *testing.T) {
+	resetACPQuiesceForTest()
+	t.Cleanup(func() {
+		closeAllACP()
+		resetACPQuiesceForTest()
+	})
+
+	cfg := defaultConfig()
+	cfg.BinaryPath = "/nonexistent/agy"
+	cfg.AccountHome = t.TempDir()
+
+	// 1. Pre-canceled context returns immediately before starting.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := acquireACPContext(canceledCtx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 2. Waiter on pending startup respects ctx cancellation without leaking pending.waiters.
+	key := acpPoolKey(cfg)
+	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
+	acpPool.Lock()
+	acpPool.starting[key] = pending
+	acpPool.Unlock()
+	t.Cleanup(func() {
+		acpPool.Lock()
+		if acpPool.starting[key] == pending {
+			delete(acpPool.starting, key)
+		}
+		acpPool.Unlock()
+		close(pending.done)
+	})
+
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var waitErr error
+	go func() {
+		defer wg.Done()
+		_, waitErr = acquireACPContext(waitCtx, cfg)
+	}()
+
+	// Wait until the waiter registers on pending.waiters.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		acpPool.Lock()
+		w := pending.waiters
+		acpPool.Unlock()
+		if w == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitCancel()
+	wg.Wait()
+
+	if !errors.Is(waitErr, context.Canceled) {
+		t.Fatalf("expected waiter to return context.Canceled, got %v", waitErr)
+	}
+	acpPool.Lock()
+	remaining := pending.waiters
+	acpPool.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pending.waiters = %d after waiter canceled, want 0", remaining)
 	}
 }

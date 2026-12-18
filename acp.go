@@ -163,11 +163,12 @@ func (t *tailBuffer) String() string {
 }
 
 type acpStart struct {
-	home    string
-	done    chan struct{}
-	client  *acpClient
-	err     error
-	waiters int // acquires blocked on done; each holds a reservation
+	home      string
+	done      chan struct{}
+	client    *acpClient
+	err       error
+	waiters   int // acquires blocked on done; each holds a reservation
+	completed bool
 }
 
 var acpPool = struct {
@@ -258,6 +259,25 @@ func resolveSessionWorkdir(workdir string) string {
 
 // acquireACP returns the live resident client for cfg's account, starting one when needed.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
+	return acquireACPContext(context.Background(), cfg)
+}
+
+func acquireACPContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return classifyAgyError(err, "")
+	}
+	return err
+}
+
+// acquireACPContext returns the live resident client for cfg's account, starting one when needed
+// while respecting ctx cancellation and deadlines.
+func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, acquireACPContextError(err)
+	}
 	key := acpPoolKey(cfg)
 	// Read the cap before taking acpPool: setConfig holds configState while it
 	// detaches pool generations, so the reverse order would deadlock.
@@ -279,15 +299,31 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	if pending := acpPool.starting[key]; pending != nil {
 		pending.waiters++
 		acpPool.Unlock()
-		<-pending.done
-		return pending.client, pending.err
+		select {
+		case <-pending.done:
+			return pending.client, pending.err
+		case <-ctx.Done():
+			acpPool.Lock()
+			if pending.completed {
+				client, err := pending.client, pending.err
+				acpPool.Unlock()
+				if client != nil && err == nil {
+					client.busy.Add(-1)
+					trimACPAfterWork()
+				}
+				return nil, acquireACPContextError(ctx.Err())
+			}
+			pending.waiters--
+			acpPool.Unlock()
+			return nil, acquireACPContextError(ctx.Err())
+		}
 	}
 	gen := acpPool.generation
 	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
 	acpPool.starting[key] = pending
 	acpPool.Unlock()
 
-	client, err := startACP(cfg, key, false)
+	client, err := startACPContext(ctx, cfg, key, false)
 
 	var evicted []*acpClient
 	acpPool.Lock()
@@ -314,7 +350,7 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 		}
 		evicted = evictIdleACPLocked(key, maxWorkers)
 	}
-	pending.client, pending.err = client, err
+	pending.client, pending.err, pending.completed = client, err, true
 	acpPool.Unlock()
 	for _, c := range evicted {
 		c := c
@@ -564,6 +600,16 @@ func retireAllACP() {
 }
 
 func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) {
+	return startACPContext(context.Background(), cfg, key, temporary)
+}
+
+func startACPContext(ctx context.Context, cfg pluginConfig, key string, temporary bool) (*acpClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, acquireACPContextError(err)
+	}
 	if err := validateBinaryPath(cfg.BinaryPath); err != nil {
 		return nil, pError("invalid_binary", err.Error(), http.StatusBadRequest)
 	}
@@ -621,9 +667,9 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 	acpPool.temps[c] = struct{}{}
 	acpPool.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), acpInitTimeout)
+	initCtx, cancel := context.WithTimeout(ctx, acpInitTimeout)
 	defer cancel()
-	_, err = c.call(ctx, "initialize", map[string]any{
+	_, err = c.call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": pluginID, "version": pluginVersion},
