@@ -431,6 +431,8 @@ Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antig
 
 The plugin pauses the whole account only for a retryable invalid-license error and retires its idle ACP worker. Quota errors stay scoped to the affected model or the quota group reported by the usage cache, so another group with available quota remains usable.
 
+When a leading client tool-call block is followed by a simulated bridge turn (for example, a `role=tool` transcript header inside `<USER_REQUEST>`), the plugin rejects the entire reply rather than treating the model’s claimed result as text or forwarding the original calls. ACP can request a clean replacement within `tool_call_repair_attempts`. Without a successful repair the client receives `invalid_tool_call`. Ordinary examples followed by explanatory prose remain text.
+
 Errors use the codes CLIProxyAPI's routing pipeline understands: malformed client payloads are `request_scoped` (HTTP 400, no credential cooldown), and models `agy` does not recognise are `model_not_found` (HTTP 404). Streaming failures are reported through `host.stream.close` with a structured `error_detail`, so they keep their HTTP status instead of collapsing into a generic 500.
 
 ### Multiple accounts
