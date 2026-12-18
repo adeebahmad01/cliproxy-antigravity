@@ -94,8 +94,21 @@ func isImageModel(model string) bool {
 	return trimmed == imageModelID
 }
 
+func isImageEndpointFormat(format string) bool {
+	return strings.EqualFold(strings.TrimSpace(format), imageFormatOpenAI)
+}
+
 func isImageRequest(req rpcExecutorRequest) bool {
-	return strings.EqualFold(strings.TrimSpace(req.Format), imageFormatOpenAI) || isImageModel(req.Model)
+	return isImageEndpointFormat(req.Format) || isImageModel(req.Model)
+}
+
+func isUnsupportedImageModelFormat(req rpcExecutorRequest) bool {
+	format := strings.TrimSpace(req.Format)
+	return isImageModel(req.Model) && format != "" && !isImageEndpointFormat(format)
+}
+
+func imageModelEndpointError() error {
+	return pError(errorCodeRequestScoped, "nano-banana only supports /v1/images/generations and /v1/images/edits", http.StatusBadRequest)
 }
 
 // upgradeBuiltinImageModel fills in Type and metadata on an existing cached
@@ -322,7 +335,7 @@ func parseJSONImageRequest(body []byte, defaultModel string) (imageGenerationReq
 		ResponseFormat string          `json:"response_format"`
 		Image          json.RawMessage `json:"image"`
 		Images         json.RawMessage `json:"images"`
-		Mask           string          `json:"mask"`
+		Mask           json.RawMessage `json:"mask"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return imageGenerationRequest{}, pError(errorCodeRequestScoped, "invalid JSON image request: "+err.Error(), http.StatusBadRequest)
@@ -358,8 +371,12 @@ func parseJSONImageRequest(body []byte, defaultModel string) (imageGenerationReq
 		}
 		parsed.Images = append(parsed.Images, img)
 	}
-	if strings.TrimSpace(raw.Mask) != "" {
-		mask, err := decodeJSONImageInput(raw.Mask)
+	maskRef, err := extractJSONImageRef(raw.Mask, "mask")
+	if err != nil {
+		return imageGenerationRequest{}, err
+	}
+	if maskRef != "" {
+		mask, err := decodeJSONImageInput(maskRef)
 		if err != nil {
 			return imageGenerationRequest{}, err
 		}
@@ -440,6 +457,26 @@ func extractJSONImageRefs(rawImage, rawImages json.RawMessage) ([]string, error)
 		}
 	}
 	return refs, nil
+}
+
+func extractJSONImageRef(raw json.RawMessage, field string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return strings.TrimSpace(s), nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", pError(errorCodeRequestScoped, field+" must be a string or object with image_url/url", http.StatusBadRequest)
+	}
+	ref := extractImageObjectRef(obj)
+	if ref == "" {
+		return "", pError(errorCodeRequestScoped, field+" object missing image_url or url", http.StatusBadRequest)
+	}
+	return ref, nil
 }
 
 func extractImageObjectRef(obj map[string]any) string {
@@ -609,7 +646,12 @@ func stageImageInputs(images []imageInputData, mask *imageInputData) (string, []
 	if len(images) == 0 && mask == nil {
 		return "", nil, "", nil, nil
 	}
-	dir, err := os.MkdirTemp("", "cliproxy-agy-img-*")
+	base, err := ensurePrivateStagingDir()
+	if err != nil {
+		return "", nil, "", nil, fmt.Errorf("preparing image staging root: %w", err)
+	}
+	sweepStaleStagingDirs(base)
+	dir, err := os.MkdirTemp(base, "img-*")
 	if err != nil {
 		return "", nil, "", nil, fmt.Errorf("creating image staging directory: %w", err)
 	}
@@ -658,7 +700,16 @@ func stageImageInputs(images []imageInputData, mask *imageInputData) (string, []
 			"mimeType": mask.MIMEType,
 		})
 	}
+	activeStagedDirs.Store(dir, struct{}{})
 	return dir, refPaths, maskPath, blocks, nil
+}
+
+func removeStagedImageDir(dir string) {
+	if dir == "" {
+		return
+	}
+	activeStagedDirs.Delete(dir)
+	_ = os.RemoveAll(dir)
 }
 
 func sanitizePromptHint(s string) string {
@@ -770,28 +821,15 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, pError("agy_image_stage_failed", "failed to stage input images", http.StatusInternalServerError)
 	}
 	if stageDir != "" {
-		defer os.RemoveAll(stageDir)
+		defer removeStagedImageDir(stageDir)
 	}
 
-	var client *acpClient
-	if cfg.Mode == modeACP {
-		client, err = acquireACP(cfg)
-		if err != nil {
-			return executorResponse{}, handleTOSFailover(cfg.AccountHome, err)
-		}
-		defer func() {
-			client.busy.Add(-1)
-			trimACPAfterWork()
-		}()
-	} else {
-		client, err = startACP(cfg, "", true)
-		if err != nil {
-			return executorResponse{}, handleTOSFailover(cfg.AccountHome, err)
-		}
-		defer func() {
-			untrackTempACP(client)
-			client.shutdown(errors.New("image generation complete"))
-		}()
+	inputBytes := make([][]byte, 0, len(imgReq.Images)+1)
+	for _, img := range imgReq.Images {
+		inputBytes = append(inputBytes, img.Data)
+	}
+	if imgReq.Mask != nil {
+		inputBytes = append(inputBytes, imgReq.Mask.Data)
 	}
 
 	promptText := buildImageCoordinatorPrompt(imgReq, refPaths, maskPath)
@@ -799,12 +837,15 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	blocks = append(blocks, acpPromptBlock{"type": "text", "text": promptText})
 	blocks = append(blocks, attachmentBlocks...)
 
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
+	defer cancel()
+
 	items := make([]openAIImageItem, 0, imgReq.N)
 	var totalUsage agyUsage
 	effectiveCoordinator := coordinatorModel
 
 	for i := 0; i < imgReq.N; i++ {
-		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(cfg, client, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat)
+		imgBytes, imgMIME, usage, usedModel, genErr := generateOneImage(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, imgReq.OutputFormat, inputBytes)
 		if genErr != nil {
 			return executorResponse{}, genErr
 		}
@@ -853,19 +894,47 @@ func executeImage(req rpcExecutorRequest) (executorResponse, error) {
 	}, nil
 }
 
-func generateOneImage(cfg pluginConfig, client *acpClient, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string) ([]byte, string, agyUsage, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
-	defer cancel()
+func generateOneImage(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputBytes [][]byte) ([]byte, string, agyUsage, string, error) {
+	imgBytes, imgMIME, usage, usedModel, err, retryable := generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
+	var violation *structuredTOSError
+	if err != nil && cfg.Mode == modeACP && retryable && ctx.Err() == nil && !errors.As(err, &violation) {
+		imgBytes, imgMIME, usage, usedModel, err, _ = generateOneImageAttempt(ctx, cfg, coordinatorModel, explicitCoordinator, blocks, outputFormat, inputBytes)
+	}
+	return imgBytes, imgMIME, usage, usedModel, err
+}
+
+func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorModel string, explicitCoordinator bool, blocks []acpPromptBlock, outputFormat string, inputBytes [][]byte) ([]byte, string, agyUsage, string, error, bool) {
+	var client *acpClient
+	var err error
+	if cfg.Mode == modeACP {
+		client, err = acquireACP(cfg)
+		if err != nil {
+			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), false
+		}
+		defer func() {
+			client.busy.Add(-1)
+			trimACPAfterWork()
+		}()
+	} else {
+		client, err = startACP(cfg, "", true)
+		if err != nil {
+			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), false
+		}
+		defer func() {
+			untrackTempACP(client)
+			client.shutdown(errors.New("image generation complete"))
+		}()
+	}
 
 	info, err := client.newSession(ctx, resolveSessionWorkdir(cfg.Workdir))
 	if err != nil {
-		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err)), !client.alive()
 	}
 	sessionID := info.SessionID
 	brainDir, brainErr := imageBrainSessionDir(cfg.AccountHome, sessionID)
 	if brainErr != nil {
 		client.closeSession(sessionID)
-		return nil, "", agyUsage{}, "", pError("agy_image_brain_invalid", brainErr.Error(), http.StatusBadGateway)
+		return nil, "", agyUsage{}, "", pError("agy_image_brain_invalid", brainErr.Error(), http.StatusBadGateway), false
 	}
 	defer func() {
 		client.closeSession(sessionID)
@@ -892,33 +961,37 @@ func generateOneImage(cfg pluginConfig, client *acpClient, coordinatorModel stri
 		effectiveModel = coordinatorModel
 	}
 	if err := checkModelLimits(cfg, effectiveModel); err != nil {
-		return nil, "", agyUsage{}, "", err
+		return nil, "", agyUsage{}, "", err, false
 	}
 	if modelToSet != "" {
 		if _, err := client.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": modelToSet}); err != nil {
 			var rpcErr *acpRPCError
 			if errors.As(err, &rpcErr) && isACPModelRejection(rpcErr) && acpStructuredAccountError(rpcErr) == nil {
-				return nil, "", agyUsage{}, "", pError(errorCodeModelNotFound, "Antigravity model not available: "+modelToSet+" ("+rpcErr.Message+")", http.StatusNotFound)
+				return nil, "", agyUsage{}, "", pError(errorCodeModelNotFound, "Antigravity model not available: "+modelToSet+" ("+rpcErr.Message+")", http.StatusNotFound), false
 			}
-			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err))
+			return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, client.wrapErr(err)), !client.alive()
 		}
 	}
 
 	sink := client.register(sessionID)
-	result, err, _ := runACPTurn(ctx, client, sessionID, sink, blocks, func(acpUpdate) error { return nil }, cfg, nil)
+	// image-generator runs as a blocking subagent without streaming intermediate chunks;
+	// disable chat inactivity timeout while keeping the overall request ctx deadline.
+	turnCfg := cfg
+	turnCfg.ACPInactivityTimeout = 0
+	result, err, retryable := runACPTurn(ctx, client, sessionID, sink, blocks, func(acpUpdate) error { return nil }, turnCfg, nil)
 	if err != nil {
-		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err)
+		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable
 	}
 
-	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response)
+	_, imgBytes, imgMIME, err := findGeneratedImage(brainDir, result.Response, inputBytes...)
 	if err != nil {
-		return nil, "", agyUsage{}, "", err
+		return nil, "", agyUsage{}, "", err, false
 	}
 	imgBytes, imgMIME, err = transcodeImageIfNeeded(imgBytes, imgMIME, outputFormat)
 	if err != nil {
-		return nil, "", agyUsage{}, "", err
+		return nil, "", agyUsage{}, "", err, false
 	}
-	return imgBytes, imgMIME, result.Usage, effectiveModel, nil
+	return imgBytes, imgMIME, result.Usage, effectiveModel, nil, false
 }
 
 func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
@@ -947,7 +1020,16 @@ func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
 	return sessionDir, nil
 }
 
-func findGeneratedImage(brainDir, responseText string) (string, []byte, string, error) {
+func matchesAnyImageBytes(data []byte, excluded [][]byte) bool {
+	for _, ref := range excluded {
+		if len(ref) > 0 && bytes.Equal(data, ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func findGeneratedImage(brainDir, responseText string, excludeInputs ...[]byte) (string, []byte, string, error) {
 	info, err := os.Lstat(brainDir)
 	if err != nil {
 		return "", nil, "", pError("agy_image_missing", "Antigravity image-generator did not produce an image directory", http.StatusBadGateway)
@@ -990,6 +1072,9 @@ func findGeneratedImage(brainDir, responseText string) (string, []byte, string, 
 		}
 		mimeType, ok := detectGeneratedImageMIME(data)
 		if !ok {
+			return
+		}
+		if matchesAnyImageBytes(data, excludeInputs) {
 			return
 		}
 		best = foundImage{

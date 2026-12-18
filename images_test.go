@@ -79,6 +79,10 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     session/prompt)
+      if [ -n "$IMG_CRASH_ONCE_MARKER" ] && [ ! -f "$IMG_CRASH_ONCE_MARKER" ]; then
+        : > "$IMG_CRASH_ONCE_MARKER"
+        exit 1
+      fi
       if [ -n "$IMG_PROMPT_LOG" ]; then
         printf '%s\n' "$line" >> "$IMG_PROMPT_LOG"
       fi
@@ -918,5 +922,225 @@ func TestImageFallbackCoordinatorQuotaEnforcementAndHeaders(t *testing.T) {
 	}
 	if gotGroup := resp.Headers.Get("X-AGY-Limit-Group"); gotGroup != "Hydrogen Group" {
 		t.Fatalf("X-AGY-Limit-Group = %q, want %q", gotGroup, "Hydrogen Group")
+	}
+}
+
+func TestImageJSONMaskObjectAndString(t *testing.T) {
+	refB64 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testPNGBytes(t, color.RGBA{10, 20, 30, 255}))
+	maskBytes := testPNGBytes(t, color.RGBA{255, 255, 255, 255})
+	maskB64 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(maskBytes)
+
+	validCases := []struct {
+		name     string
+		mask     any
+		wantMask bool
+	}{
+		{"object_image_url_string", map[string]any{"image_url": maskB64}, true},
+		{"object_image_url_nested", map[string]any{"image_url": map[string]any{"url": maskB64}}, true},
+		{"object_url_string", map[string]any{"url": maskB64}, true},
+		{"plain_string", maskB64, true},
+		{"null_mask", nil, false},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, _ := json.Marshal(map[string]any{
+				"model":  imageModelID,
+				"prompt": "replace background",
+				"image":  refB64,
+				"mask":   tc.mask,
+			})
+			parsed, err := parseImageRequest(rpcExecutorRequest{
+				Model:    imageModelID,
+				Format:   imageFormatOpenAI,
+				Metadata: map[string]any{"request_path": "/v1/images/edits"},
+				Payload:  payload,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantMask {
+				if parsed.Mask == nil || !bytes.Equal(parsed.Mask.Data, maskBytes) {
+					t.Fatalf("expected decoded mask bytes to match")
+				}
+			} else if parsed.Mask != nil {
+				t.Fatalf("expected nil mask for %s", tc.name)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		mask any
+	}{
+		{"empty_object", map[string]any{}},
+		{"file_id_only_object", map[string]any{"file_id": "file-123"}},
+		{"number_mask", 123},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, _ := json.Marshal(map[string]any{
+				"model":  imageModelID,
+				"prompt": "replace background",
+				"image":  refB64,
+				"mask":   tc.mask,
+			})
+			_, err := parseImageRequest(rpcExecutorRequest{
+				Model:    imageModelID,
+				Format:   imageFormatOpenAI,
+				Metadata: map[string]any{"request_path": "/v1/images/edits"},
+				Payload:  payload,
+			})
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			pe := asPluginError(err)
+			if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+				t.Fatalf("got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+			}
+		})
+	}
+}
+
+func TestImageModelRejectedOnChatAndCountTokensEndpoints(t *testing.T) {
+	chatPayload := []byte(`{"model":"nano-banana","messages":[{"role":"user","content":"hi"}]}`)
+	cases := []struct {
+		name   string
+		method string
+		model  string
+	}{
+		{"non_stream_chat", methodExecutorExecute, imageModelID},
+		{"stream_chat", methodExecutorExecuteStream, "agy/" + imageModelID},
+		{"count_tokens", methodExecutorCountTokens, imageModelID},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(rpcExecutorRequest{
+				Model:   tc.model,
+				Format:  "chat-completions",
+				Payload: chatPayload,
+			})
+			_, err := handleMethod(tc.method, raw)
+			if err == nil {
+				t.Fatalf("expected %s with %s to fail", tc.method, tc.model)
+			}
+			pe := asPluginError(err)
+			if pe.Code != errorCodeRequestScoped || pe.HTTPStatus != http.StatusBadRequest {
+				t.Fatalf("got %s/%d, want %s/400", pe.Code, pe.HTTPStatus, errorCodeRequestScoped)
+			}
+			if !strings.Contains(pe.Message, "/v1/images/generations") {
+				t.Fatalf("expected clear endpoint error message, got %q", pe.Message)
+			}
+		})
+	}
+}
+
+func TestImageStagingUsesPrivateDirAndSweepsStale(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldOverride := stagingDirOverride
+	stagingDirOverride = base
+	t.Cleanup(func() { stagingDirOverride = oldOverride })
+
+	staleDir := filepath.Join(base, "img-stale")
+	activeDir := filepath.Join(base, "img-active")
+	for _, d := range []string{staleDir, activeDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(d, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	activeStagedDirs.Store(activeDir, struct{}{})
+	t.Cleanup(func() { activeStagedDirs.Delete(activeDir) })
+
+	pngData := testPNGBytes(t, color.RGBA{1, 2, 3, 255})
+	dir, refs, _, _, err := stageImageInputs([]imageInputData{{Data: pngData, MIMEType: "image/png"}}, nil)
+	if err != nil {
+		t.Fatalf("stageImageInputs: %v", err)
+	}
+	if filepath.Dir(dir) != base || len(refs) != 1 {
+		t.Fatalf("staged dir = %q (parent %q), want under %q", dir, filepath.Dir(dir), base)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale staging dir to be swept, stat err=%v", err)
+	}
+	if _, err := os.Stat(activeDir); err != nil {
+		t.Fatalf("expected active staging dir to be preserved, stat err=%v", err)
+	}
+	if _, active := activeStagedDirs.Load(dir); !active {
+		t.Fatalf("expected new staged dir to be tracked in activeStagedDirs")
+	}
+	removeStagedImageDir(dir)
+	if _, active := activeStagedDirs.Load(dir); active {
+		t.Fatalf("expected staged dir to be removed from activeStagedDirs")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected staged dir to be deleted, stat err=%v", err)
+	}
+}
+
+func TestImageFallbackSkipsIdenticalInputImage(t *testing.T) {
+	brainDir := filepath.Join(t.TempDir(), "brain", "sess-dedup")
+	if err := os.MkdirAll(brainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refData := testPNGBytes(t, color.RGBA{200, 10, 10, 255})
+	genData := testPNGBytes(t, color.RGBA{10, 200, 10, 255})
+
+	genPath := filepath.Join(brainDir, "generated.png")
+	refCopyPath := filepath.Join(brainDir, "ref_copy.png")
+	if err := os.WriteFile(genPath, genData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refCopyPath, refData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	older := time.Now().Add(-5 * time.Second)
+	newer := time.Now()
+	_ = os.Chtimes(genPath, older, older)
+	_ = os.Chtimes(refCopyPath, newer, newer)
+
+	gotPath, gotBytes, _, err := findGeneratedImage(brainDir, "Done", refData)
+	if err != nil {
+		t.Fatalf("findGeneratedImage: %v", err)
+	}
+	if gotPath != genPath || !bytes.Equal(gotBytes, genData) {
+		t.Fatalf("got %q, want %q (generated image, not input copy)", gotPath, genPath)
+	}
+}
+
+func TestImageACPRetriesOnceWhenResidentExits(t *testing.T) {
+	pngFixture := testPNGBytes(t, color.RGBA{50, 100, 150, 255})
+	_, home, _, _, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+
+	marker := filepath.Join(t.TempDir(), "crashed-once")
+	t.Setenv("IMG_CRASH_ONCE_MARKER", marker)
+
+	resp, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"retry after worker crash"}`),
+	})
+	if err != nil {
+		t.Fatalf("expected executeImage to recover after single resident exit, got: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected crash marker to be created on first attempt: %v", err)
+	}
+	var out openAIImageResponse
+	if err := json.Unmarshal(resp.Payload, &out); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if len(out.Data) != 1 {
+		t.Fatalf("got %d images, want 1", len(out.Data))
+	}
+	decoded, err := base64.StdEncoding.DecodeString(out.Data[0].B64JSON)
+	if err != nil || !bytes.Equal(decoded, pngFixture) {
+		t.Fatalf("decoded image mismatch after retry: err=%v", err)
 	}
 }

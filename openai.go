@@ -397,6 +397,23 @@ func ensurePrivateStagingDir() (string, error) {
 	return dir, nil
 }
 
+// sweepStaleStagingDirs removes staging directories older than an hour that are not active.
+func sweepStaleStagingDirs(base string) {
+	entries, readErr := os.ReadDir(base)
+	if readErr != nil {
+		return
+	}
+	for _, entry := range entries {
+		stale := filepath.Join(base, entry.Name())
+		if _, active := activeStagedDirs.Load(stale); active {
+			continue
+		}
+		if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.RemoveAll(stale)
+		}
+	}
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
@@ -405,17 +422,7 @@ func writePromptFile(prompt string) (string, error) {
 		return "", err
 	}
 	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
-	if entries, readErr := os.ReadDir(base); readErr == nil {
-		for _, entry := range entries {
-			stale := filepath.Join(base, entry.Name())
-			if _, active := activeStagedDirs.Load(stale); active {
-				continue
-			}
-			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(stale)
-			}
-		}
-	}
+	sweepStaleStagingDirs(base)
 	dir, err := os.MkdirTemp(base, "turn-")
 	if err != nil {
 		return "", err

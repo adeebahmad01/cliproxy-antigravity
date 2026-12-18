@@ -218,7 +218,7 @@ curl http://127.0.0.1:8317/v1/images/generations \
   }'
 ```
 
-For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`, `images`, `mask`). Responses return `b64_json` (`response_format: "url"` and streaming are not supported). Set `image_coordinator_model` in the plugin config to pin the `agy` model that invokes the built-in `image-generator` subagent, or leave it empty to auto-select a lightweight available model.
+For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`, `images`, `mask`, where object entries accept `image_url` or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout. Set `image_coordinator_model` in the plugin config to pin the `agy` model that invokes the built-in `image-generator` subagent, or leave it empty to auto-select a lightweight available model.
 
 ### Audio, Video, and File Attachments
 

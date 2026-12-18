@@ -360,6 +360,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isUnsupportedImageModelFormat(req) {
+			return nil, imageModelEndpointError()
+		}
 		if isImageRequest(req) {
 			resp, err := executeImage(req)
 			if err != nil {
@@ -377,6 +380,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isUnsupportedImageModelFormat(req) {
+			return nil, imageModelEndpointError()
 		}
 		if isImageRequest(req) {
 			return nil, pError(errorCodeRequestScoped, "streaming image generation is not supported", http.StatusBadRequest)
@@ -439,6 +445,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			return nil, imageModelEndpointError()
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.
