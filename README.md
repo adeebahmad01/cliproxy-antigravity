@@ -42,6 +42,7 @@ Google Antigravity
 - Multi-turn conversation resumption through `agy --conversation <id>`
 - Reasoning effort control via `agy --effort` (`low`, `medium`, `high`, `xhigh`, `max`)
 - Multimodal image support via automatic workspace staging
+- OpenAI-compatible image generation and editing (`/v1/images/generations`, `/v1/images/edits`) via the built-in `nano-banana` model (`agy`'s `image-generator` subagent)
 - Audio, video, and file attachments (`input_audio`, `video_url`, `file`) staged for `agy` to read natively, with no external decoder or transcription dependency
 - Client-side OpenAI `tools[]` calling emulation (`tool_calls`)
 - Web search requests (Gemini `googleSearch`, OpenAI and Anthropic `web_search`) served by agy's own `search_web` tool, with `groundingMetadata` for Gemini clients
@@ -138,6 +139,7 @@ plugins:
       auto_disable_tos: false # opt in only for a structured Terms of Service reason
       auto_disable_invalid_license: false # keep license failures retryable by default
       model_api_max_retries: 0 # explicit 0 disables internal retries; omit to inherit the environment
+      image_coordinator_model: "" # optional agy model used to invoke image-generator; empty auto-selects a lightweight model
 ```
 
 3. Start CLIProxyAPI and inspect `/v1/models`.
@@ -149,6 +151,7 @@ gemini-3.8-flash-high
 gemini-3.8-flash-medium
 gemini-3.8-flash-low
 agy/default
+nano-banana
 ```
 
 When `agy models` succeeds, it also discovers and publishes installed models.
@@ -198,6 +201,24 @@ Clients can pass images using OpenAI-format `image_url` blocks (including base64
 ```
 
 The plugin decodes the image and stages it locally into `<workdir>/.cliproxy_cache/images/` for `agy` to inspect.
+
+### Image Generation and Editing
+
+Use the built-in `nano-banana` model with `/v1/images/generations` (JSON) or `/v1/images/edits` (JSON or `multipart/form-data`):
+
+```bash
+curl http://127.0.0.1:8317/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer YOUR_CLIPROXY_API_KEY' \
+  -d '{
+    "model": "nano-banana",
+    "prompt": "A minimalist isometric illustration of a lighthouse at dusk",
+    "n": 1,
+    "output_format": "png"
+  }'
+```
+
+For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`, `images`, `mask`). Responses return `b64_json` (`response_format: "url"` and streaming are not supported). Set `image_coordinator_model` in the plugin config to pin the `agy` model that invokes the built-in `image-generator` subagent, or leave it empty to auto-select a lightweight available model.
 
 ### Audio, Video, and File Attachments
 

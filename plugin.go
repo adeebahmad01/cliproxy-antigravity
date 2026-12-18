@@ -187,6 +187,7 @@ type modelInfo struct {
 	ID                         string   `json:"ID"`
 	Object                     string   `json:"Object"`
 	OwnedBy                    string   `json:"OwnedBy"`
+	Type                       string   `json:"Type,omitempty"`
 	DisplayName                string   `json:"DisplayName"`
 	Name                       string   `json:"Name"`
 	Description                string   `json:"Description"`
@@ -219,6 +220,9 @@ func decodeExecutorRequest(raw []byte) (rpcExecutorRequest, error) {
 	var req rpcExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return req, pError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	if isImageRequest(req) {
+		return req, nil
 	}
 	var err error
 	req.webSearch, err = requestsWebSearch(req.OriginalRequest)
@@ -356,6 +360,13 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isImageRequest(req) {
+			resp, err := executeImage(req)
+			if err != nil {
+				return nil, err
+			}
+			return okEnvelope(resp)
+		}
 		resp, err := executeNonStream(req)
 		if err != nil {
 			return nil, err
@@ -366,6 +377,9 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			return nil, pError(errorCodeRequestScoped, "streaming image generation is not supported", http.StatusBadRequest)
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", 500)
@@ -617,6 +631,7 @@ func pluginRegistration() registration {
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
 				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
+				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model or agy's default."},
 			},
 		},
 		Capabilities: registrationCapability{
@@ -628,8 +643,8 @@ func pluginRegistration() registration {
 			ModelRouter:               false,
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
-			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions", "gemini"},
+			ExecutorInputFormats:      []string{"chat-completions", "openai-image"},
+			ExecutorOutputFormats:     []string{"chat-completions", "gemini", "openai-image"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,

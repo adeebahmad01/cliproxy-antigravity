@@ -89,7 +89,7 @@ func (e discoveryEnv) authFile(t *testing.T, file, content string) {
 func modelIDs(models []modelInfo) []string {
 	var ids []string
 	for _, m := range models {
-		if !strings.HasPrefix(m.ID, "agy/default") && !strings.HasPrefix(m.ID, "gemini-3.8") {
+		if !strings.HasPrefix(m.ID, "agy/default") && !strings.HasPrefix(m.ID, "gemini-3.8") && m.ID != imageModelID {
 			ids = append(ids, m.ID)
 		}
 	}

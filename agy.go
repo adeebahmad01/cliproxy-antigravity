@@ -249,7 +249,7 @@ func readModelCatalogCache(cfg pluginConfig) ([]modelInfo, map[string]string) {
 	if cached.BinaryPath != cfg.BinaryPath || cached.AccountHome != cfg.AccountHome || len(cached.Models) == 0 {
 		return nil, nil
 	}
-	return cached.Models, cached.NativeByID
+	return upgradeBuiltinImageModel(cached.Models), cached.NativeByID
 }
 
 // mergeCatalogModels keeps the first entry per ID so a stale cache cannot shadow
@@ -321,6 +321,8 @@ func cachedEnabledModels(cfg pluginConfig) []modelInfo {
 	modelCatalog.Unlock()
 	if len(merged) == 0 {
 		merged, _ = builtinCatalog()
+	} else {
+		merged = ensureBuiltinImageModel(merged)
 	}
 	return cloneModels(merged)
 }
@@ -396,6 +398,7 @@ func standardBuiltinModels() []modelInfo {
 			SupportedGenerationMethods: []string{"chat"},
 			UserDefined:                true,
 		},
+		builtinImageModel(),
 	}
 }
 
@@ -419,6 +422,9 @@ func builtinCatalog() ([]modelInfo, map[string]string) {
 		"Gemini 3.8 Flash (Medium)":       "gemini-3.8-flash-medium",
 		"gemini-3.8-flash-low":            "gemini-3.8-flash-low",
 		"Gemini 3.8 Flash (Low)":          "gemini-3.8-flash-low",
+		imageModelID:                      imageModelID,
+		"agy/" + imageModelID:             imageModelID,
+		"antigravity/" + imageModelID:     imageModelID,
 	}
 	return models, nativeByID
 }
@@ -591,7 +597,7 @@ func containsFold(values []string, target string) bool {
 }
 
 func normalizeCachedModelNames(models []modelInfo) []modelInfo {
-	out := cloneModels(models)
+	out := cloneModels(ensureBuiltinImageModel(models))
 	for i := range out {
 		if out[i].ID != "" {
 			out[i].Name = out[i].ID
