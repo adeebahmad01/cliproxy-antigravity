@@ -72,7 +72,7 @@ func TestEmptyPrintResponseErrorVariants(t *testing.T) {
 		want   []string
 		reject []string
 	}{
-		{name: "no denial, not staged", want: []string{"executed its own tools"}},
+		{name: "no denial, not staged", want: []string{"no assistant text"}, reject: []string{"staged"}},
 		{name: "no denial, staged", staged: 10, want: []string{"may have blocked reading the staged temp file"}},
 		{name: "read denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)", "if the denied read was the staged prompt"}, reject: []string{"deny_native_tools"}},
 		{name: "command denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "command", DisplayName: "Bash"}}, want: []string{"Bash (command)", "deny_native_tools", "replaces the deny rules"}, reject: []string{"staged prompt file", "staged temp file"}},

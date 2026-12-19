@@ -1151,14 +1151,14 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
-// assistant text. The CLI usually spent that turn running its own built-in
-// tools, so the bridge has nothing to forward and an empty completion would make
-// clients retry the identical request in a loop. Retryable: a fresh attempt, or
+// assistant text or client tool call, often because it spent the turn running
+// its own built-in tools. An empty completion would make clients retry the
+// identical request in a loop. Retryable: a fresh attempt, or
 // a fallback model, can still answer.
 func emptyResponseError() error {
 	return pRetryableError(
 		"empty_assistant_response",
-		"agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		"agy returned no assistant text or client tool call; it may have run its own tools instead of answering. Retry the request or switch models.",
 		http.StatusBadGateway,
 	)
 }

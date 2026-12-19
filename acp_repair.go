@@ -9,6 +9,40 @@ import (
 	"time"
 )
 
+func (u *agyUsage) addTurn(next agyUsage) {
+	u.InputTokens += next.InputTokens
+	u.OutputTokens += next.OutputTokens
+	u.ThinkingTokens += next.ThinkingTokens
+	u.CacheReadTokens += next.CacheReadTokens
+	u.TotalTokens += next.TotalTokens
+}
+
+// Never replay the transcript or open a fresh session. Buffer the continuation
+// until we know whether it is text, a client tool call, or another failure.
+func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
+	const note = "The previous turn ended without a reply to the client. Continue from the current state and provide the requested answer using the original response format. Do not repeat completed actions."
+	for attempt := 1; attempt <= cfg.EmptyResponseRepairAttempts; attempt++ {
+		if strings.TrimSpace(result.Response) != "" || !result.completion.canContinue() {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			closeConvs([]*acpConv{conv})
+			if err == context.Canceled {
+				return result, nil, errACPClientGone
+			}
+			return result, nil, classifyAgyError(err, "")
+		}
+		next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next.Usage.addTurn(result.Usage)
+		log.Printf("cliproxy-antigravity: ACP empty response continuation attempt=%d failed=%t empty=%t", attempt, err != nil, strings.TrimSpace(next.Response) == "")
+		if err != nil {
+			return next, session, err
+		}
+		result, conv = next, session
+	}
+	return result, conv, nil
+}
+
 // Keep rejected output inside its ACP session. Buffer correction turns entirely:
 // neither malformed markup nor a prose apology can replace a client tool call.
 func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, tools []json.RawMessage, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
@@ -42,11 +76,7 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 			return next, session, err
 		}
 		conv = session
-		usage.InputTokens += next.Usage.InputTokens
-		usage.OutputTokens += next.Usage.OutputTokens
-		usage.ThinkingTokens += next.Usage.ThinkingTokens
-		usage.CacheReadTokens += next.Usage.CacheReadTokens
-		usage.TotalTokens += next.Usage.TotalTokens
+		usage.addTurn(next.Usage)
 		reason = "expected_tool_call"
 		if _, valid, _ := decodeToolReplyReason(next.Response, tools, &reason); valid {
 			log.Printf("cliproxy-antigravity: repaired client tool call after %d attempt(s)", attempt)
