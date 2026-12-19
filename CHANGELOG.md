@@ -12,16 +12,19 @@ All notable changes to this project will be documented here.
 
 - Classify standalone AGY executor stream idle timeout warnings as retryable HTTP 504 errors instead of assistant content, even when split across streaming chunks (#104, by @chuducandev).
 
-## [0.16.0] - 2026-12-16
+## [0.16.0] - 2026-12-19
 
 ### Added
 
+- `deny_native_tools` (opt-in, print-routed runs): passes agy a per-run `permissions.deny` list for its shell, file-write, MCP and URL-fetch tools, so an accidental native tool call returns a tool error the model can recover from instead of cancelling the turn (#106).
 - Opt-in ACP turn deadlines, all default off (`0s`): `acp_first_response_timeout`, `acp_small_prompt_timeout`, `acp_inactivity_timeout`, and `acp_stream_grace_period`. Native tool progress and non-blank text/thought re-arm the timers, startup keepalives are held only when a first-response deadline is set, and a stalled resident worker is retired into a draining set instead of being reused (#100, by @ivanarifin).
 - Opt-in replay/compaction helpers, all default off: `acp_hybrid_staging` (stage only the suffix of oversized text replays, cut at renderer-recorded message boundaries), `acp_reference_repeated_results` (reference byte-identical tool outputs of 4 KiB or more instead of replaying them), and `acp_repair_jsx_spaces` (repair unescaped `{" "}` in declared object/array params, revalidated before acceptance) (#100, by @ivanarifin).
 - `acp_cache_metrics_file` (default empty): opt-in, content-free session/cache metrics written to a local file with symlink and shared-file refusal on Unix (#100, by @ivanarifin).
 
 ### Fixed
 
+- An empty print-mode turn now names the native tool agy soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged. It suggests `deny_native_tools` only for tools that option covers (#106).
+- A reply that finishes a client tool-call block and then keeps going, writing the client's side of the conversation (a fake tool-result header or an echoed tool reminder), is now rejected as a whole. ACP asks the model for a clean replacement through the bounded repair loop; otherwise the request fails with `invalid_tool_call`. Ordinary prose and examples after a block are still treated as text (#101, by @ivanarifin).
 - ACP session reuse is now insensitive to tool declaration order: canonical tool specs are sorted before fingerprinting while preserving the tool multiset, so reordered declarations reuse the session and a different tool set still gets a different key (#100, by @ivanarifin).
 - Native print-mode token totals now include cache reads on the print parse paths (ACP totals unchanged, no double-count), so reported totals rise where cache reads occur (#100, by @ivanarifin).
 - With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT` now disable the matching auth like `TOS_VIOLATION`. A ToS banner without a structured reason still never disables an account; it returns a manual-review error and logs the account home. With the option off, behaviour is unchanged (#97).

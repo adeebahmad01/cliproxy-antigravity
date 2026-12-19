@@ -1171,6 +1171,55 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	)
 }
 
+// emptyPrintResponseError explains an empty print-mode turn. agy cancels the
+// turn on the first soft-denied native tool call, so whenever it reports one,
+// that tool is the cause and is named instead of guessing at the staged read.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
+	var names []string
+	readDenied, covered := false, false
+	for _, action := range denied {
+		name := strings.TrimSpace(action.DisplayName)
+		kind := strings.TrimSpace(action.Action)
+		if kind == "read_file" || strings.EqualFold(name, "read") {
+			readDenied = true
+		}
+		if coveredByNativeToolDeny(kind) {
+			covered = true
+		}
+		switch {
+		case name != "" && kind != "" && !strings.EqualFold(name, kind):
+			name += " (" + kind + ")"
+		case name == "":
+			name = kind
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		if stagedBytes > 0 {
+			return emptyResponseErrorForStaged(stagedBytes)
+		}
+		return emptyResponseError()
+	}
+	staged := ""
+	if stagedBytes > 0 {
+		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+	}
+	advice := "Retry the request or use mode: acp"
+	if covered && !denyEnabled {
+		advice = "Retry the request, use mode: acp, or set deny_native_tools: true so the model gets a tool error and can recover (it replaces the deny rules in agy's settings.json for each print run)"
+	}
+	if readDenied && stagedBytes > 0 {
+		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"
+	}
+	return pRetryableError(
+		"empty_assistant_response",
+		fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the native tool call %s and cancelled the turn. %s", staged, strings.Join(names, ", "), advice),
+		http.StatusBadGateway,
+	)
+}
+
 // promptTooLargeError marks a request that exceeded max_prompt_bytes when
 // max_prompt_action is set to error. Non-retryable at the same payload so
 // clients know to compact before retrying.
