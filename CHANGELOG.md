@@ -6,6 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Added
 
+- Opt-in OpenAI-compatible image generation and editing (`/v1/images/generations`, `/v1/images/edits`) via the `nano-banana` model (`image_generation_enabled: true`, default `false`; requires `mode: acp`), backed by `agy`'s built-in `image-generator` subagent, with `image_coordinator_model`, `image_max_concurrency` (default `2`, range `1`–`16`), `max_prompt_bytes` enforcement, PNG/JPEG transcoding, and per-image/per-request output bounds (#105, by @iiimabbie).
 - Automatically continue eligible empty or thinking-only ACP replies in the same session without replaying the transcript. `empty_response_repair_attempts` defaults to `1`; set it to `0` to disable continuation (#104, by @chuducandev).
 
 ### Fixed

@@ -59,6 +59,13 @@ type pluginConfig struct {
 	ACPSessionIdleTTL    time.Duration
 	ACPOneShotSessionTTL time.Duration
 	ACPSessionCacheSize  int
+	// ImageGenerationEnabled opts in to OpenAI-compatible image generation via nano-banana.
+	ImageGenerationEnabled bool
+	// ImageMaxConcurrency caps concurrent image generation requests (default 2, range 1..16).
+	ImageMaxConcurrency int
+	// ImageCoordinatorModel optionally selects the agy model that invokes the
+	// built-in image-generator subagent; empty auto-selects a lightweight model.
+	ImageCoordinatorModel string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
 	AccountHome string
@@ -80,6 +87,7 @@ func defaultConfig() pluginConfig {
 		ACPSessionIdleTTL:       defaultACPSessionIdleTTL,
 		ACPOneShotSessionTTL:    defaultACPSessionIdleTTL,
 		ACPSessionCacheSize:     defaultACPSessionCacheSize,
+		ImageMaxConcurrency:     defaultImageMaxConcurrency,
 	}
 }
 
@@ -99,6 +107,9 @@ const (
 	maxACPSessionTTL           = 168 * time.Hour
 	minACPSessionCacheSize     = 16
 	maxACPSessionCacheSize     = 10000
+	defaultImageMaxConcurrency = 2
+	minImageMaxConcurrency     = 1
+	maxImageMaxConcurrency     = 16
 )
 
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
@@ -583,6 +594,24 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: invalid accounts_dir: %w", lineNo+1, err)
 			}
 			cfg.AccountsDir = cleaned
+		case "image_generation_enabled":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: image_generation_enabled must be true or false", lineNo+1)
+			}
+			cfg.ImageGenerationEnabled = parsed
+		case "image_max_concurrency":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || (parsed != 0 && (parsed < minImageMaxConcurrency || parsed > maxImageMaxConcurrency)) {
+				return pluginConfig{}, fmt.Errorf("line %d: invalid image_max_concurrency %q: must be 0 (default %d) or an integer from %d to %d", lineNo+1, value, defaultImageMaxConcurrency, minImageMaxConcurrency, maxImageMaxConcurrency)
+			}
+			if parsed == 0 {
+				cfg.ImageMaxConcurrency = defaultImageMaxConcurrency
+			} else {
+				cfg.ImageMaxConcurrency = parsed
+			}
+		case "image_coordinator_model":
+			cfg.ImageCoordinatorModel = strings.TrimSpace(value)
 		}
 	}
 

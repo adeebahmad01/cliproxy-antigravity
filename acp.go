@@ -163,11 +163,12 @@ func (t *tailBuffer) String() string {
 }
 
 type acpStart struct {
-	home    string
-	done    chan struct{}
-	client  *acpClient
-	err     error
-	waiters int // acquires blocked on done; each holds a reservation
+	home      string
+	done      chan struct{}
+	client    *acpClient
+	err       error
+	waiters   int // acquires blocked on done; each holds a reservation
+	completed bool
 }
 
 var acpPool = struct {
@@ -258,10 +259,54 @@ func resolveSessionWorkdir(workdir string) string {
 
 // acquireACP returns the live resident client for cfg's account, starting one when needed.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
+	return acquireACPContext(context.Background(), cfg)
+}
+
+func acquireACPContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return classifyAgyError(err, "")
+	}
+	return err
+}
+
+func waitForACPStart(ctx context.Context, pending *acpStart) (*acpClient, error) {
+	select {
+	case <-pending.done:
+		if err := ctx.Err(); err != nil {
+			if pending.client != nil && pending.err == nil {
+				pending.client.busy.Add(-1)
+				trimACPAfterWork()
+			}
+			return nil, acquireACPContextError(err)
+		}
+		return pending.client, pending.err
+	case <-ctx.Done():
+		acpPool.Lock()
+		if pending.completed {
+			client, err := pending.client, pending.err
+			acpPool.Unlock()
+			if client != nil && err == nil {
+				client.busy.Add(-1)
+				trimACPAfterWork()
+			}
+			return nil, acquireACPContextError(ctx.Err())
+		}
+		pending.waiters--
+		acpPool.Unlock()
+		return nil, acquireACPContextError(ctx.Err())
+	}
+}
+
+// acquireACPContext returns the live resident client for cfg's account, starting one when needed
+// while respecting ctx cancellation and deadlines.
+func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, acquireACPContextError(err)
+	}
 	key := acpPoolKey(cfg)
-	// Read the cap before taking acpPool: setConfig holds configState while it
-	// detaches pool generations, so the reverse order would deadlock.
-	maxWorkers := currentConfig().ACPMaxWorkers
 	acpPool.Lock()
 	if acpPool.retired {
 		acpPool.Unlock()
@@ -279,51 +324,65 @@ func acquireACP(cfg pluginConfig) (*acpClient, error) {
 	if pending := acpPool.starting[key]; pending != nil {
 		pending.waiters++
 		acpPool.Unlock()
-		<-pending.done
-		return pending.client, pending.err
+		return waitForACPStart(ctx, pending)
 	}
 	gen := acpPool.generation
-	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{})}
+	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{}), waiters: 1}
 	acpPool.starting[key] = pending
 	acpPool.Unlock()
 
-	client, err := startACP(cfg, key, false)
+	safeGo("startACP", func() {
+		client, err := startACP(cfg, key, false)
 
-	var evicted []*acpClient
-	acpPool.Lock()
-	delete(acpPool.temps, client)
-	stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
-	if acpPool.starting[key] == pending {
-		delete(acpPool.starting, key)
-	}
-	if err == nil && !stillValid {
-		err = pRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
-		if client != nil {
-			go client.shutdown(err)
-			client = nil
+		var evicted []*acpClient
+		// Read the current cap before taking acpPool: setConfig holds configState
+		// while it detaches pool generations, so the reverse order would deadlock.
+		maxWorkers := currentConfig().ACPMaxWorkers
+		acpPool.Lock()
+		delete(acpPool.temps, client)
+		stillValid := !acpPool.retired && acpPool.generation == gen && acpPool.starting[key] == pending
+		if acpPool.starting[key] == pending {
+			delete(acpPool.starting, key)
 		}
-	}
-	if err == nil && stillValid {
-		acpPool.clients[key] = client
-		// Reserve one slot for this caller and one for every acquire that
-		// joined while the worker was starting. This must happen under the
-		// pool lock: once it is unlocked an idle worker is evictable and the
-		// caller has no safe window to increment busy itself.
-		for i := 0; i <= pending.waiters; i++ {
-			reserveACPClientLocked(client)
+		if err == nil && !stillValid {
+			err = pRetryableError("agy_acp_invalidated", "agy acp pool was invalidated during startup", http.StatusServiceUnavailable)
+			if client != nil {
+				go client.shutdown(err)
+				client = nil
+			}
 		}
-		evicted = evictIdleACPLocked(key, maxWorkers)
-	}
-	pending.client, pending.err = client, err
-	acpPool.Unlock()
-	for _, c := range evicted {
-		c := c
-		safeGo("evictACP", func() {
-			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
-		})
-	}
-	close(pending.done)
-	return pending.client, pending.err
+		if err == nil && stillValid {
+			acpPool.clients[key] = client
+			// Reserve one slot for every caller waiting on this startup.
+			// This must happen under the pool lock: once it is unlocked an idle
+			// worker is evictable and callers have no safe window to increment busy.
+			for i := 0; i < pending.waiters; i++ {
+				reserveACPClientLocked(client)
+			}
+			keepKey := key
+			if pending.waiters == 0 {
+				client.lastUsed.Store(time.Now().UnixNano())
+				keepKey = ""
+			}
+			evicted = evictIdleACPLocked(keepKey, maxWorkers)
+		}
+		pending.client, pending.err, pending.completed = client, err, true
+		acpPool.Unlock()
+		for _, c := range evicted {
+			c := c
+			safeGo("evictACP", func() {
+				c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+			})
+		}
+		if err == nil && stillValid {
+			if latest := currentConfig().ACPMaxWorkers; latest > 0 && latest != maxWorkers {
+				trimACPIdle(latest)
+			}
+		}
+		close(pending.done)
+	})
+
+	return waitForACPStart(ctx, pending)
 }
 
 // reserveACPClientLocked marks c as in use. The caller must hold acpPool.
@@ -621,9 +680,9 @@ func startACP(cfg pluginConfig, key string, temporary bool) (*acpClient, error) 
 	acpPool.temps[c] = struct{}{}
 	acpPool.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), acpInitTimeout)
+	initCtx, cancel := context.WithTimeout(context.Background(), acpInitTimeout)
 	defer cancel()
-	_, err = c.call(ctx, "initialize", map[string]any{
+	_, err = c.call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo":         map[string]any{"name": pluginID, "version": pluginVersion},
