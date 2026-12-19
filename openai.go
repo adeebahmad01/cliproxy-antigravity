@@ -1176,12 +1176,15 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 // that tool is the cause and is named instead of guessing at the staged read.
 func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
 	var names []string
-	readDenied := false
+	readDenied, covered := false, false
 	for _, action := range denied {
 		name := strings.TrimSpace(action.DisplayName)
 		kind := strings.TrimSpace(action.Action)
 		if kind == "read_file" || strings.EqualFold(name, "read") {
 			readDenied = true
+		}
+		if coveredByNativeToolDeny(kind) {
+			covered = true
 		}
 		switch {
 		case name != "" && kind != "" && !strings.EqualFold(name, kind):
@@ -1204,8 +1207,8 @@ func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnab
 		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
 	}
 	advice := "Retry the request or use mode: acp"
-	if !denyEnabled {
-		advice = "Retry the request, set deny_native_tools: true so the model gets a tool error and can recover, or use mode: acp"
+	if covered && !denyEnabled {
+		advice = "Retry the request, use mode: acp, or set deny_native_tools: true so the model gets a tool error and can recover (it replaces the deny rules in agy's settings.json for each print run)"
 	}
 	if readDenied && stagedBytes > 0 {
 		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"

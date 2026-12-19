@@ -1129,7 +1129,7 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 		args = append(args, "--sandbox")
 	}
 	if deniesNativeTools(cfg) {
-		args = append(args, "--settings", nativeToolDenySettings(opts.WebSearch))
+		args = append(args, "--settings", nativeToolDenySettings())
 	}
 	model := strings.TrimSpace(opts.NativeModel)
 	effort := strings.TrimSpace(opts.ReasoningEffort)
@@ -1158,18 +1158,31 @@ func deniesNativeTools(cfg pluginConfig) bool {
 	return cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions
 }
 
+// nativeToolDenyRules are the agy actions deny_native_tools refuses. Web search
+// turns forbid URL fetching too, so the list is the same for every turn.
+var nativeToolDenyRules = []string{"command", "write_file", "mcp", "execute_url"}
+
 // nativeToolDenySettings denies agy's side-effecting native tools for one print
 // run. Print mode cancels the whole turn when a tool needs confirmation, while an
 // explicit deny rule returns a tool error the model can recover from in the same
 // turn. agy merges the allow list from settings.json, so staged-prompt reads stay
-// allowed. URL fetching stays available when the turn uses web search.
-func nativeToolDenySettings(webSearch bool) string {
-	deny := []string{"command(*)", "write_file(*)", "mcp(*)"}
-	if !webSearch {
-		deny = append(deny, "execute_url(*)")
+// allowed, but this list replaces settings.json deny rules for the run.
+func nativeToolDenySettings() string {
+	deny := make([]string, 0, len(nativeToolDenyRules))
+	for _, action := range nativeToolDenyRules {
+		deny = append(deny, action+"(*)")
 	}
 	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"deny": deny}})
 	return string(raw)
+}
+
+func coveredByNativeToolDeny(action string) bool {
+	for _, rule := range nativeToolDenyRules {
+		if action == rule {
+			return true
+		}
+	}
+	return false
 }
 
 func commandTimeout(cfg pluginConfig) time.Duration {

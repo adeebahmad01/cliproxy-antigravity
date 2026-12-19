@@ -10,7 +10,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- An empty print-mode turn now names the native tool agy soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged (#106).
+- An empty print-mode turn now names the native tool agy soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged. It suggests `deny_native_tools` only for tools that option covers (#106).
 
 ## [0.16.0] - 2026-12-16
 

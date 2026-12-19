@@ -74,8 +74,8 @@ func TestEmptyPrintResponseErrorVariants(t *testing.T) {
 	}{
 		{name: "no denial, not staged", want: []string{"executed its own tools"}},
 		{name: "no denial, staged", staged: 10, want: []string{"may have blocked reading the staged temp file"}},
-		{name: "read denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)", "if the denied read was the staged prompt"}},
-		{name: "command denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "command", DisplayName: "Bash"}}, want: []string{"Bash (command)", "deny_native_tools"}, reject: []string{"staged prompt file", "staged temp file"}},
+		{name: "read denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)", "if the denied read was the staged prompt"}, reject: []string{"deny_native_tools"}},
+		{name: "command denied, staged", staged: 10, denied: []agyDeniedAction{{Action: "command", DisplayName: "Bash"}}, want: []string{"Bash (command)", "deny_native_tools", "replaces the deny rules"}, reject: []string{"staged prompt file", "staged temp file"}},
 		{name: "read denied, unstaged", denied: []agyDeniedAction{{Action: "read_file", DisplayName: "Read"}}, want: []string{"Read (read_file)"}, reject: []string{"staging"}},
 		{name: "option already on", denied: []agyDeniedAction{{Action: "execute_url"}}, on: true, want: []string{"execute_url"}, reject: []string{"deny_native_tools"}},
 	}
@@ -104,8 +104,8 @@ func TestAgyArgsDenyNativeTools(t *testing.T) {
 	if !strings.Contains(args, `--settings {"permissions":{"deny":["command(*)","write_file(*)","mcp(*)","execute_url(*)"]}}`) {
 		t.Fatalf("expected deny settings, got %s", args)
 	}
-	if args := strings.Join(agyArgs(cfg, agyOptions{WebSearch: true}), " "); strings.Contains(args, "execute_url") || !strings.Contains(args, "command(*)") {
-		t.Fatalf("web search turns must keep URL access, got %s", args)
+	if args := strings.Join(agyArgs(cfg, agyOptions{WebSearch: true}), " "); !strings.Contains(args, "execute_url(*)") {
+		t.Fatalf("web search turns must still deny URL fetching, got %s", args)
 	}
 	cfg.DangerouslySkipPermissions = true
 	if args := strings.Join(agyArgs(cfg, agyOptions{}), " "); strings.Contains(args, "--settings") {
