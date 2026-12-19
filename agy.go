@@ -1128,7 +1128,7 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 	if cfg.Sandbox {
 		args = append(args, "--sandbox")
 	}
-	if cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions {
+	if deniesNativeTools(cfg) {
 		args = append(args, "--settings", nativeToolDenySettings(opts.WebSearch))
 	}
 	model := strings.TrimSpace(opts.NativeModel)
@@ -1152,6 +1152,10 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 		args = append(args, "--effort", effort)
 	}
 	return args
+}
+
+func deniesNativeTools(cfg pluginConfig) bool {
+	return cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions
 }
 
 // nativeToolDenySettings denies agy's side-effecting native tools for one print
@@ -1846,7 +1850,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	if err != nil {
 		var pe *pluginError
 		if errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
-			return executorResponse{}, emptyPrintResponseError(run.stagedBytes, result.DeniedActions)
+			return executorResponse{}, emptyPrintResponseError(run.stagedBytes, result.DeniedActions, deniesNativeTools(cfg))
 		}
 		return executorResponse{}, err
 	}
@@ -2066,7 +2070,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
-		out.closeError(emptyPrintResponseError(run.stagedBytes, terminal.DeniedActions))
+		out.closeError(emptyPrintResponseError(run.stagedBytes, terminal.DeniedActions, deniesNativeTools(cfg)))
 		return
 	}
 	// The final result may complete the held deltas or trim their outer

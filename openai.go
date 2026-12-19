@@ -1171,18 +1171,17 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	)
 }
 
-// emptyPrintResponseError explains an empty print-mode turn. A soft-denied
-// native tool call is the actual cause whenever agy reports one, so it takes
-// precedence over the staged-file guess unless only a read was denied.
-func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction) error {
+// emptyPrintResponseError explains an empty print-mode turn. agy cancels the
+// turn on the first soft-denied native tool call, so whenever it reports one,
+// that tool is the cause and is named instead of guessing at the staged read.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
 	var names []string
 	readDenied := false
 	for _, action := range denied {
 		name := strings.TrimSpace(action.DisplayName)
 		kind := strings.TrimSpace(action.Action)
-		if isReadAction(kind) || isReadAction(name) {
+		if kind == "read_file" || strings.EqualFold(name, "read") {
 			readDenied = true
-			continue
 		}
 		switch {
 		case name != "" && kind != "" && !strings.EqualFold(name, kind):
@@ -1194,32 +1193,28 @@ func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction) error {
 			names = append(names, name)
 		}
 	}
-	if len(names) > 0 {
-		staged := ""
+	if len(names) == 0 {
 		if stagedBytes > 0 {
-			staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+			return emptyResponseErrorForStaged(stagedBytes)
 		}
-		return pRetryableError(
-			"empty_assistant_response",
-			fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the model's native tool call %s and cancelled the turn. Retry the request, set deny_native_tools: true so the model gets a tool error and can recover, or use mode: acp", staged, strings.Join(names, ", ")),
-			http.StatusBadGateway,
-		)
+		return emptyResponseError()
 	}
+	staged := ""
 	if stagedBytes > 0 {
-		if readDenied {
-			return pRetryableError(
-				"empty_assistant_response",
-				fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy denied reading the staged temp file (allow read_file for the staging directory, use agy >= 1.5.14 auto mode, or set dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
-				http.StatusBadGateway,
-			)
-		}
-		return emptyResponseErrorForStaged(stagedBytes)
+		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
 	}
-	return emptyResponseError()
-}
-
-func isReadAction(name string) bool {
-	return strings.Contains(strings.ToLower(name), "read")
+	advice := "Retry the request or use mode: acp"
+	if !denyEnabled {
+		advice = "Retry the request, set deny_native_tools: true so the model gets a tool error and can recover, or use mode: acp"
+	}
+	if readDenied && stagedBytes > 0 {
+		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"
+	}
+	return pRetryableError(
+		"empty_assistant_response",
+		fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the native tool call %s and cancelled the turn. %s", staged, strings.Join(names, ", "), advice),
+		http.StatusBadGateway,
+	)
 }
 
 // promptTooLargeError marks a request that exceeded max_prompt_bytes when
