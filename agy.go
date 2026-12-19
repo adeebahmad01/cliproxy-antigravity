@@ -1546,7 +1546,6 @@ func agyAccountNotEligibleError(msg string) error {
 	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
 }
 
-// Match only the complete CLI warning, not explanations mentioning a 404.
 // Recognize only the complete executor warning. While streaming, hold its
 // prefixes too, but never buffer an unbounded duration or trailing prose.
 func agyIdleBanner(body string, partial bool) bool {
@@ -1567,6 +1566,7 @@ func agyIdleBanner(body string, partial bool) bool {
 	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, strings.TrimLeftFunc(tail, unicode.IsSpace))))
 }
 
+// Match only the complete CLI warning, not explanations mentioning a 404.
 const agyNotFoundBanner = "not_found (code 404): requested entity was not found."
 
 // agyErrorBanner reports whether the agent surfaced a terminal upstream error

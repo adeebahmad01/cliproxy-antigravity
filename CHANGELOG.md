@@ -10,7 +10,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
-- Classify standalone AGY executor stream idle timeout warnings as retryable HTTP 504 errors instead of assistant content, even when split across streaming chunks (#104, by @chuducandev).
+- In `mode: acp`, classify standalone AGY executor stream idle timeout warnings as retryable HTTP 504 errors instead of assistant content, even when split across streaming chunks (#104, by @chuducandev).
 
 ## [0.16.0] - 2026-12-19
 
