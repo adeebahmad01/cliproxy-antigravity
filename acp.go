@@ -830,6 +830,17 @@ func (c *acpClient) dispatch(msg acpMessage) {
 // (so agy cannot touch the CLIProxyAPI host) and fs/terminal methods are not offered.
 func (c *acpClient) answerAgentRequest(msg acpMessage) {
 	if msg.Method == "session/request_permission" {
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(msg.Params, &p) == nil {
+			c.mu.Lock()
+			sink := c.sessions[p.SessionID]
+			c.mu.Unlock()
+			if sink != nil {
+				sink.push(acpUpdate{Kind: msg.Method})
+			}
+		}
 		outcome := map[string]any{"outcome": acpPermissionCancel}
 		if c.skipPermissions {
 			if id := firstAllowOption(msg.Params); id != "" {
@@ -1187,7 +1198,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 
 	// Reserve the successful initial worker before its per-turn release can
 	// trigger eviction. Failed attempts retain nothing across a full replay.
-	if opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+	if (opts.HasTools && cfg.ToolCallRepairAttempts > 0) || cfg.EmptyResponseRepairAttempts > 0 {
 		var held *acpClient
 		opts.holdForRepair = func(c *acpClient) {
 			c.busy.Add(1)
@@ -1253,10 +1264,15 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		}
 		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
 	}
-	if err == nil && conv != nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 && (plan.canRepair == nil || plan.canRepair()) {
+	if err == nil && conv != nil && (plan.canRepair == nil || plan.canRepair()) {
 		opts.holdForRepair = nil
 		opts.onStreamGrace = nil
-		result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+		if plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
+			result, conv, err = repairACPEmpty(ctx, cfg, opts, result, conv)
+		}
+		if err == nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
+			result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+		}
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
@@ -1381,6 +1397,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		grace = timer.C
 	}
 	var text strings.Builder
+	var completion acpCompletion
 	cancelTurn := func() error {
 		// Never send cancel ahead of the prompt on a busy worker.
 		select {
@@ -1405,6 +1422,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 	handle := func(items []acpUpdate) error {
 		var deliveryErr error
 		for _, u := range items {
+			completion.observe(u)
 			watch.observe(u)
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
@@ -1492,7 +1510,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 			StopReason string          `json:"stopReason"`
 			Usage      json.RawMessage `json:"usage"`
 		}
-		_ = json.Unmarshal(out.raw, &res)
+		if json.Unmarshal(out.raw, &res) == nil {
+			completion.stop = res.StopReason
+		}
 		if res.StopReason == "cancelled" {
 			return agyResult{}, pRetryableError("agy_cancelled", "Antigravity turn was cancelled", http.StatusBadGateway), false
 		}
@@ -1501,6 +1521,10 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		}
 		usage := acpUsageToAgy(res.Usage)
 		result, err := acpTurnResult(sessionID, text.String(), usage)
+		result.completion = completion
+		if err == nil && strings.TrimSpace(result.Response) == "" {
+			completion.logEmpty()
+		}
 		if cfg.ACPCacheMetricsFile != "" {
 			var metricsUsage acpCacheMetricsUsage
 			if json.Unmarshal(res.Usage, &metricsUsage) == nil {

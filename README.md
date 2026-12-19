@@ -129,6 +129,7 @@ plugins:
       acp_max_workers: 0 # 0 = one resident per account (no cap)
       acp_cache_metrics_file: "" # optional privacy-preserving ACP cache/token JSONL
       tool_call_repair_attempts: 2 # ACP only; 0 disables repair
+      empty_response_repair_attempts: 1 # ACP only; 0 disables continuation
       print_timeout: "30m"
       dangerously_skip_permissions: false
       sandbox: false
@@ -269,6 +270,12 @@ The client application can execute the function and pass the result back with `r
 
 The model emits an internal `<function_calls>` block; the client API still uses JSON. Parameter names must be listed in the tool's `parameters.properties` and may appear only once per call. Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar, such as `oops` for an `integer`), cause a recognizable, leading tool attempt to return `invalid_tool_call` instead of emitting raw markup or running any of the calls. Ordinary prose and quoted examples outside a leading tool attempt remain text. This applies to any client using the bridge, in print and ACP modes. The plugin doesn't tell scalar types apart (`true` passes for an `integer`) or validate nested values; the client still validates arguments against its schema. Parameter tags are reserved: there is no way to escape a literal `</parameter>` inside a value, and text that looks like a second declared parameter can be interpreted as one. One leading and one trailing line break (LF or CRLF) are removed from each value; other whitespace is preserved in string values.
 
+### Empty ACP replies
+
+When an inline turn ends normally but produces no answer or client call, the plugin can ask the same session to finish without replaying the transcript. It skips continuation after observed native tool activity or permission requests, staged prompts, web search, cancellation, refusal, unknown stop reasons, or delivered answer text. Activity detection depends on the events the CLI reports; set `empty_response_repair_attempts: 0` if extra turns are undesirable. A malformed continuation can still use the separate client tool repair budget.
+
+Empty-turn logs include a normalized stop reason, thought byte count and activity counts, not prompt or tool content. A standalone AGY executor stream idle timeout warning is a retryable upstream timeout (504 before streaming starts), not an empty reply. It does not trigger continuation.
+
 ### Web search
 
 Gemini `googleSearch`, `google_search`, and `googleSearchRetrieval` enable agy's `search_web`. OpenAI `web_search` / `web_search_preview` and Anthropic `web_search_20250305` respect `tool_choice` (`"none"` or `{"type":"none"}`) and cite URLs in text. Active search tools with `max_uses`, `allowed_domains`, or `blocked_domains` (including under `filters`) return HTTP 400: agy cannot enforce them.
@@ -369,6 +376,7 @@ acp_hybrid_staging: true
 acp_reference_repeated_results: true
 acp_repair_jsx_spaces: true
 tool_call_repair_attempts: 2
+empty_response_repair_attempts: 1
 # acp_cache_metrics_file: "/absolute/private/directory/acp-cache.jsonl"
 ```
 
@@ -402,6 +410,7 @@ Without the new options, reordered declarations of the same tools can reuse a se
 | `acp_defer_stream_start` | `false` | In ACP streams, delay keepalives and buffer initial reasoning until the first answer text or a validated tool call. This lets CLIProxyAPI retry eligible errors (e.g. quota, capacity or malformed tool calls) before any payload is sent. Above 64 KiB of reasoning, normal streaming resumes. No plugin-side retries are added. Host retry limits and account availability still apply. Allow enough client/proxy idle time for a silent first turn and retries. |
 | `stream_keepalive_interval` | `15s` | Shorter intervals can surface failed writes sooner but commit the stream earlier. ACP waits up to 3s after sending cancel. Only confirmed cancellations without answer text or staged prompts and with prior assistant history qualify for exact retry reuse. Optional duration (minimum `2s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
 | `mode` | `print` | Execution mode: `print` (default, spawns `agy -p` per request) or `acp` (keeps a resident `agy acp` process per enabled account home and reuses matching sessions by transcript fingerprint to hit Antigravity's prompt cache). Requests with a `conversation_id` or a video attachment in the current turn use `print` mode. Audio and document attachments can stay on ACP as resource links. |
+| `empty_response_repair_attempts` | `1` | Extra buffered same-session ACP turns after an empty or thinking-only `end_turn` (0–5; 0 disables). Shares the original deadline. Adds latency and can consume quota; reported usage is summed. |
 | `tool_call_repair_attempts` | `2` | Extra same-session ACP turns for rejected tool calls before any answer text or calls have been sent (0–5). Uses the original timeout. Only a parsed tool call can replace the rejected reply. Additional turns can incur token charges. |
 | `acp_max_workers` | `0` | Cap resident `agy acp` workers. When a new account pushes the pool over the cap, idle workers are evicted least-recently-used first; busy workers are never killed, so the cap is soft during bursty fan-out. `0` keeps one resident per account (the historical behavior). |
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |

@@ -344,6 +344,9 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	if agyIdleBanner(lower, true) {
+		return true
+	}
 	// NOT_FOUND is classified only as an exact standalone banner, so release
 	// the hold as soon as non-space text follows it.
 	if strings.HasPrefix(agyNotFoundBanner, lower) {
@@ -568,8 +571,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() > emittedLen {
-		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+	// An empty turn can be replaced by a buffered same-session continuation.
+	answer := streamed.String()
+	if emittedLen == 0 && strings.TrimSpace(answer) == "" {
+		answer = result.Response
+	}
+	if len(answer) > emittedLen {
+		if err := out.emit(map[string]any{"content": answer[emittedLen:]}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}
