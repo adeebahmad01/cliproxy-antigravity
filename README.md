@@ -354,6 +354,27 @@ tool_call_repair_attempts: 2
 
 Without the new options, reordered declarations of the same tools can reuse a session, disabled conversation debugging avoids building transcript descriptions, and native print usage includes cache reads in the OpenAI prompt count. The last change may increase reported token totals; it does not cause extra inference.
 
+### Optional protection for long ACP conversations
+
+A credential retry can require a new resident session and another staged copy of the full transcript. These settings let operators bound that work independently of the host’s general retry policy. All limits and the detection threshold default to zero (off). Example values under `plugins.configs.cliproxy-antigravity`:
+
+```yaml
+mode: acp
+acp_first_response_timeout: "90s"
+acp_small_prompt_timeout: "25s"
+acp_inactivity_timeout: "60s"
+acp_congested_timeout: "120s"
+acp_replay_retry_budget: "180s"
+acp_max_slow_replays: 2
+acp_max_replay_attempts: 3
+acp_zero_cache_guard_tokens: 300000
+acp_zero_cache_guard_mode: monitor
+```
+
+- **Time versus retries:** longer silence limits can save an expensive restart but also prolong a real stall. The replay window limits starting another staged attempt, not total HTTP duration. It does not cancel active generations, prevent all host-side credential selection, or count retries internal to `agy`. The limit also applies to a worker-recovery attempt using an already prepared file. If a hybrid handoff is too large, up to two earlier message boundaries are tried before normal staging.
+- **Scope:** replay limits require nonempty host `caller_scope` and `request_id` strings stable across retries. Each new request ID gets a separate budget. The cache guard uses caller scope, model, effort, workspace, tools and the existing transcript fingerprint, excluding the account. Identical histories within a caller scope may match; edited or compacted histories may not. Independently of these controls, a nonempty host caller scope is now hashed into normal and exact-retry session keys so different callers cannot share a resident session by sending the same history. Unscoped hosts retain the old key format.
+- **Limits:** these are best-effort, per-process protections, not billing limits. The two guard maps store hashes, timestamps and counts, not transcripts or credentials. They allow untracked keys through when full (4096 entries each). Replay entries expire after an hour or clear on a validated nonempty reply. Restarting loses in-memory state. The guards require no metrics file. No messages are removed or summarized. Missing cache counters are not zeros.
+
 ### Field reference
 
 | Field | Default | Description |
@@ -382,6 +403,12 @@ Without the new options, reordered declarations of the same tools can reuse a se
 | `conv_debug_file` | empty | Optional JSONL log file path for troubleshooting ACP session lookup/store fingerprints (contains message excerpts; enable only during short debugging sessions). |
 | `acp_repair_jsx_spaces` | `false` | With ACP tool repair enabled, try escaping the quotes in literal JSX `{" "}` inside malformed JSON strings in explicitly closed object/array parameters. Reparse the entire batch before accepting it. Other failures use the existing model-assisted repair path. This is not general JSON repair or full JSON Schema validation. |
 | `acp_reference_repeated_results` | `false` | Experimental. Within a single all-text tool result batch on a reused ACP turn (`stage` mode), or on oversized text-only hybrid ACP replays, replace exact duplicate plain-text tool bodies of at least 4096 bytes with references to their first message. Retains all headers, tool calls and original session keys. Changes the model-visible representation; disable for literal transcript reproduction. |
+| `acp_zero_cache_guard_mode` | `monitor` | With a positive threshold, `monitor` logs a content-free warning on the second consecutive qualifying warm miss. It never interrupts, retries or switches accounts. `off` disables detection. Only explicit `block` pauses the next matching continuation (request-scoped HTTP 413) for 15 minutes after the last miss. Compact or start a new thread to continue sooner. Replay limits are independent. |
+| `acp_zero_cache_guard_tokens` | `0` | Minimum input tokens per reused turn with explicitly zero cache reads. Zero disables all modes. Missing usage and fresh turns do not count. A large zero-cache replay carries a prior warm miss forward without incrementing it. Requires CPA caller scope. A positive threshold alone now monitors rather than blocks; set `acp_zero_cache_guard_mode: block` to retain the earlier draft behavior. |
+| `acp_max_replay_attempts` | `0` | Maximum staged history attempts (0–40) per CPA request (including rapid upstream errors). Returns a request-scoped HTTP 409 before another model call. Requires a stable request ID. Zero disables. |
+| `acp_max_slow_replays` | `0` | Maximum timed-out staged full replays (0–20) per CPA request (0 disables). Further staged attempts return a request-scoped 504. Quick quota and capacity rejections do not increment this count. |
+| `acp_replay_retry_budget` | `0s` | Time window (up to 1h) for **starting** staged full replays, measured from the first staged replay. A turn in progress is not interrupted by this window. Requires stable CPA request metadata; a client retry with a new request ID starts a new window. |
+| `acp_congested_timeout` | `0s` | Opt in to adaptive startup deadlines. With the main timer enabled, allow up to this longer deadline for staged history replays or reused turns with ≥100k previous input tokens (when AGY reports usage). A silent startup timeout or first progress slower than the small deadline suppresses the short deadline for that model for 5 minutes across accounts. For staged full replays only, also extends a nonzero inactivity timeout to this duration. No change to absolute limits. |
 | `acp_small_prompt_timeout` | `0s` | Optional shorter first-progress deadline for fresh inline text-only prompts up to 120000 bytes when the normal first-response timer is enabled. Does not shorten a warm session, replay, repair or staged request. Zero inherits the normal deadline. |
 | `acp_first_response_timeout` | `0s` | Optional ACP prompt deadline until the first nonblank answer, thought or tool event. Zero disables. Use with deferred streaming to allow failover before sending any payload. |
 | `acp_inactivity_timeout` | `0s` | Optional maximum gap after first progress. Usage notifications and whitespace do not reset the timer. Each repair prompt gets its own timer within the existing overall deadline. Expiry cancels and discards the session; streams already sent cannot transparently fail over. With cache metrics enabled, the server log includes per-turn timing and byte counts, not prompt text. |

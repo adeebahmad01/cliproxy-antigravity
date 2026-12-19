@@ -163,21 +163,25 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair     func() bool // Streaming only: false after answer text is sent.
-	full          []acpPromptBlock
-	hasFull       bool
-	follow        []acpPromptBlock
-	reuse         *acpConv
-	scope         string
-	tools         []json.RawMessage
-	messages      []chatMessage
-	chatReq       chatCompletionRequest
-	opts          agyOptions
-	cfg           pluginConfig
-	debug         string
-	cacheMetric   string
-	followupSaved int
-	mediaRefs     []string
+	initialUsage   *acpCacheMetricsUsage
+	guardScope     string
+	previousMisses int
+	replayID       replayKey
+	canRepair      func() bool // Streaming only: false after answer text is sent.
+	full           []acpPromptBlock
+	hasFull        bool
+	follow         []acpPromptBlock
+	reuse          *acpConv
+	scope          string
+	tools          []json.RawMessage
+	messages       []chatMessage
+	chatReq        chatCompletionRequest
+	opts           agyOptions
+	cfg            pluginConfig
+	debug          string
+	cacheMetric    string
+	followupSaved  int
+	mediaRefs      []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
 	stagedBytes int
@@ -192,8 +196,8 @@ func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 		return nil, err
 	}
 	p.full = full
-	p.hasFull = true
 	p.mediaRefs = append(p.mediaRefs, paths...)
+	p.hasFull = true
 	return p.full, nil
 }
 
@@ -257,6 +261,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		return nil, err
 	}
 	plan := &acpPlan{
+		replayID: replayRequestKey(req, cfg),
 		scope:    convScope(cfg, opts),
 		tools:    chatReq.Tools,
 		messages: chatReq.Messages,
@@ -265,7 +270,13 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		cfg:      cfg,
 		debug:    cfg.ConvDebugFile,
 	}
+	if caller, _ := req.Metadata["caller_scope"].(string); caller != "" {
+		plan.scope += fmt.Sprintf("\x00caller:%x", sha256.Sum256([]byte(caller)))
+	}
 	last := lastAssistantIndex(chatReq.Messages)
+	if err := plan.checkCacheMisses(req, last, time.Now()); err != nil {
+		return nil, err
+	}
 	if last < 0 || last == len(chatReq.Messages)-1 {
 		plan.cacheMetric = "fresh"
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
@@ -393,6 +404,8 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		assistant.Content, _ = json.Marshal(reply)
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
+	p.recordReplay(false, true)
+	p.trackCacheMiss(history, p.initialUsage, time.Now())
 	key := convKey(p.scope, p.tools, history)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
