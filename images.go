@@ -1233,7 +1233,7 @@ func findAndDecodeGeneratedImage(brainDir, responseText string, excludeHashes ..
 			if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 				continue
 			}
-			decoded, _, decodeErr := image.Decode(bytes.NewReader(data))
+			decoded, _, decodeErr := safeDecodeImage(data)
 			if decodeErr != nil {
 				continue
 			}
@@ -1271,7 +1271,7 @@ func findAndDecodeGeneratedImage(brainDir, responseText string, excludeHashes ..
 		if matchesAnyImageHash(data, excludeHashes) || validateImageDimensions(data) != nil {
 			return
 		}
-		decoded, _, decodeErr := image.Decode(bytes.NewReader(data))
+		decoded, _, decodeErr := safeDecodeImage(data)
 		if decodeErr != nil {
 			return
 		}
@@ -1461,14 +1461,47 @@ func transcodeImageIfNeeded(data []byte, currentMIME, targetFormat string) ([]by
 	if err := validateImageDimensions(data); err != nil {
 		return nil, "", pError("agy_image_transcode_failed", "generated image failed validation: "+err.Error(), http.StatusBadGateway)
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, _, err := safeDecodeImage(data)
 	if err != nil {
 		return nil, "", pError("agy_image_transcode_failed", "generated image failed decode validation: "+err.Error(), http.StatusBadGateway)
 	}
 	return transcodeDecodedImage(data, img, currentMIME, targetFormat)
 }
 
-func transcodeDecodedImage(data []byte, img image.Image, currentMIME, targetFormat string) ([]byte, string, error) {
+// safeDecodeImage decodes an image without letting a decoder bug take down the
+// host process. golang.org/x/image v0.25.0's WebP decoder (GO-2026-5061) can
+// return an image whose pixel data does not match its declared bounds, which
+// panics later when the image is encoded. Reject any image whose decoded bounds
+// differ from its header, and turn a decoder panic into an error.
+func safeDecodeImage(data []byte) (img image.Image, format string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			img, format, err = nil, "", fmt.Errorf("image decoder panicked: %v", r)
+		}
+	}()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", err
+	}
+	img, format, err = image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", err
+	}
+	if b := img.Bounds(); b.Dx() != cfg.Width || b.Dy() != cfg.Height {
+		return nil, "", fmt.Errorf("decoded image is %dx%d but its header declares %dx%d", b.Dx(), b.Dy(), cfg.Width, cfg.Height)
+	}
+	return img, format, nil
+}
+
+// transcodeDecodedImage also recovers from encoder panics, so a malformed
+// decoded image fails one request instead of the host process.
+func transcodeDecodedImage(data []byte, img image.Image, currentMIME, targetFormat string) (out []byte, mimeType string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, mimeType = nil, ""
+			err = pError("agy_image_transcode_failed", fmt.Sprintf("failed to encode %s output: encoder panicked: %v", targetFormat, r), http.StatusBadGateway)
+		}
+	}()
 	switch targetFormat {
 	case "":
 		return data, currentMIME, nil
