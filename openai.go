@@ -1171,6 +1171,57 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	)
 }
 
+// emptyPrintResponseError explains an empty print-mode turn. A soft-denied
+// native tool call is the actual cause whenever agy reports one, so it takes
+// precedence over the staged-file guess unless only a read was denied.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction) error {
+	var names []string
+	readDenied := false
+	for _, action := range denied {
+		name := strings.TrimSpace(action.DisplayName)
+		kind := strings.TrimSpace(action.Action)
+		if isReadAction(kind) || isReadAction(name) {
+			readDenied = true
+			continue
+		}
+		switch {
+		case name != "" && kind != "" && !strings.EqualFold(name, kind):
+			name += " (" + kind + ")"
+		case name == "":
+			name = kind
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) > 0 {
+		staged := ""
+		if stagedBytes > 0 {
+			staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+		}
+		return pRetryableError(
+			"empty_assistant_response",
+			fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the model's native tool call %s and cancelled the turn. Retry the request, set deny_native_tools: true so the model gets a tool error and can recover, or use mode: acp", staged, strings.Join(names, ", ")),
+			http.StatusBadGateway,
+		)
+	}
+	if stagedBytes > 0 {
+		if readDenied {
+			return pRetryableError(
+				"empty_assistant_response",
+				fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy denied reading the staged temp file (allow read_file for the staging directory, use agy >= 1.5.14 auto mode, or set dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
+				http.StatusBadGateway,
+			)
+		}
+		return emptyResponseErrorForStaged(stagedBytes)
+	}
+	return emptyResponseError()
+}
+
+func isReadAction(name string) bool {
+	return strings.Contains(strings.ToLower(name), "read")
+}
+
 // promptTooLargeError marks a request that exceeded max_prompt_bytes when
 // max_prompt_action is set to error. Non-retryable at the same payload so
 // clients know to compact before retrying.
