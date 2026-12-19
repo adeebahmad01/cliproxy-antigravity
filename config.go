@@ -19,15 +19,18 @@ type pluginConfig struct {
 	PrintTimeout               string
 	DangerouslySkipPermissions bool
 	Sandbox                    bool
-	DefaultReasoningEffort     string
-	LimitsTracking             bool
-	LimitsRefreshInterval      string
-	EnforceLimits              bool
-	AutoDisableTOS             bool
-	AutoDisableInvalidLicense  bool
-	ModelAPIMaxRetries         int
-	ModelAPIMaxRetriesSet      bool
-	AccountsDir                string
+	// DenyNativeTools passes print-mode agy a --settings deny list for its
+	// side-effecting native tools when permissions are not skipped.
+	DenyNativeTools           bool
+	DefaultReasoningEffort    string
+	LimitsTracking            bool
+	LimitsRefreshInterval     string
+	EnforceLimits             bool
+	AutoDisableTOS            bool
+	AutoDisableInvalidLicense bool
+	ModelAPIMaxRetries        int
+	ModelAPIMaxRetriesSet     bool
+	AccountsDir               string
 	// MaxPromptBytes, when > 0, applies MaxPromptAction ("stage", "error" or "trim") to
 	// requests larger than this many bytes. Defaults to 150000 (below agy's ~190-198 KB
 	// inline prompt truncation cliff); set to 0 to disable.
@@ -438,6 +441,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: sandbox must be true or false", lineNo+1)
 			}
 			cfg.Sandbox = parsed
+		case "deny_native_tools":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: deny_native_tools must be true or false", lineNo+1)
+			}
+			cfg.DenyNativeTools = parsed
 		case "reasoning_effort", "effort":
 			effort := normalizeEffort(value)
 			if effort == "" {

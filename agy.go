@@ -42,14 +42,22 @@ func (u *agyUsage) includePrintCache() {
 }
 
 type agyResult struct {
-	ConversationID    string   `json:"conversation_id"`
-	Status            string   `json:"status"`
-	Response          string   `json:"response"`
-	Error             string   `json:"error"`
-	DurationSeconds   float64  `json:"duration_seconds"`
-	NumTurns          int      `json:"num_turns"`
-	Usage             agyUsage `json:"usage"`
+	ConversationID  string   `json:"conversation_id"`
+	Status          string   `json:"status"`
+	Response        string   `json:"response"`
+	Error           string   `json:"error"`
+	DurationSeconds float64  `json:"duration_seconds"`
+	NumTurns        int      `json:"num_turns"`
+	Usage           agyUsage `json:"usage"`
+	// DeniedActions lists native tool calls print mode soft-denied. agy
+	// cancels the turn on the first one, so it explains an empty response.
+	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
+}
+
+type agyDeniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
 }
 
 type agyStreamEvent struct {
@@ -65,10 +73,11 @@ type agyStreamEvent struct {
 	Result *agyResult `json:"result"`
 
 	// Some older builds can emit a terminal result without an event wrapper.
-	Status   string   `json:"status"`
-	Response string   `json:"response"`
-	Error    string   `json:"error"`
-	Usage    agyUsage `json:"usage"`
+	Status        string            `json:"status"`
+	Response      string            `json:"response"`
+	Error         string            `json:"error"`
+	Usage         agyUsage          `json:"usage"`
+	DeniedActions []agyDeniedAction `json:"denied_actions"`
 }
 
 type agyOptions struct {
@@ -1160,6 +1169,9 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 	if cfg.Sandbox {
 		args = append(args, "--sandbox")
 	}
+	if deniesNativeTools(cfg) {
+		args = append(args, "--settings", nativeToolDenySettings())
+	}
 	model := strings.TrimSpace(opts.NativeModel)
 	effort := strings.TrimSpace(opts.ReasoningEffort)
 
@@ -1181,6 +1193,37 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 		args = append(args, "--effort", effort)
 	}
 	return args
+}
+
+func deniesNativeTools(cfg pluginConfig) bool {
+	return cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions
+}
+
+// nativeToolDenyRules are the agy actions deny_native_tools refuses. Web search
+// turns forbid URL fetching too, so the list is the same for every turn.
+var nativeToolDenyRules = []string{"command", "write_file", "mcp", "execute_url"}
+
+// nativeToolDenySettings denies agy's side-effecting native tools for one print
+// run. Print mode cancels the whole turn when a tool needs confirmation, while an
+// explicit deny rule returns a tool error the model can recover from in the same
+// turn. agy merges the allow list from settings.json, so staged-prompt reads stay
+// allowed, but this list replaces settings.json deny rules for the run.
+func nativeToolDenySettings() string {
+	deny := make([]string, 0, len(nativeToolDenyRules))
+	for _, action := range nativeToolDenyRules {
+		deny = append(deny, action+"(*)")
+	}
+	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"deny": deny}})
+	return string(raw)
+}
+
+func coveredByNativeToolDeny(action string) bool {
+	for _, rule := range nativeToolDenyRules {
+		if action == rule {
+			return true
+		}
+	}
+	return false
 }
 
 func commandTimeout(cfg pluginConfig) time.Duration {
@@ -1860,8 +1903,8 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 	if err != nil {
 		var pe *pluginError
-		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
-			return executorResponse{}, emptyResponseErrorForStaged(run.stagedBytes)
+		if errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+			return executorResponse{}, emptyPrintResponseError(run.stagedBytes, result.DeniedActions, deniesNativeTools(cfg))
 		}
 		return executorResponse{}, err
 	}
@@ -2021,7 +2064,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		default:
 			if event.Status != "" {
 				rememberEntitlement(event.Error, event.Response)
-				terminal = &agyResult{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
+				terminal = &agyResult{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID, DeniedActions: event.DeniedActions}
 				updateConversationID(event.ConversationID)
 			}
 		}
@@ -2081,11 +2124,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
-		if run.stagedBytes > 0 {
-			out.closeError(emptyResponseErrorForStaged(run.stagedBytes))
-		} else {
-			out.closeError(emptyResponseError())
-		}
+		out.closeError(emptyPrintResponseError(run.stagedBytes, terminal.DeniedActions, deniesNativeTools(cfg)))
 		return
 	}
 	// The final result may complete the held deltas or trim their outer
