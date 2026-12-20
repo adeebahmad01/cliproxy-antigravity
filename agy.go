@@ -82,8 +82,10 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	recovery        *acpRecovery
 	onStreamGrace   func() error
-	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
+	holdForRepair   func(*acpClient)    // Called before releasing the successful initial ACP turn.
+	parkConv        func(*acpConv) bool // Takes an idle session whose turn ended in a rejected tool batch.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string

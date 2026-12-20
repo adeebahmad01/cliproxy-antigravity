@@ -4,6 +4,18 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in bounded silent recovery for ACP streams (`acp_recovery_timeout`, default `0s` = disabled): recoverable failures stay inside one client stream, malformed tool batches are corrected in the same session with backoff until the deadline, and exhaustion surfaces a single `request_scoped` 422 instead of parser details. Mixed prose/tool replies only produce calls after a same-session confirmation that matches the whole ordered batch; required keys and simple scalar types are checked.
+- Keep the ACP session after a rejected client tool batch, so the client's exact retry (nothing streamed) or a follow-up carrying the streamed text (for example "Continue") continues it instead of replaying the whole history into a new, uncached session. Once per lineage; the next prompt notes that no tool from the failed reply ran.
+- Opt-in `acp_session_index_file`: a private index (fingerprints and session IDs only) lets retained sessions survive plugin restarts, config reloads and worker eviction through `session/resume`, with a full-replay fallback. Antigravity's prompt cache follows the session ID, so resumed sessions keep their cache.
+- Opt-in `acp_repair_parameter_tags`: rewrite damaged parameter tags that still name a declared argument and close explicitly (`<key>v</key>`, `<key">v</parameter>`, `<parameter name="key>v</parameter>`) and a repeated closing wrapper locally before model-assisted repair.
+
+### Fixed
+
+- Accept a mixed-batch confirmation that repeats the reference's shorthand parameter tags when it reproduces every action, name and value exactly; models echo the damaged tag on every retry, which previously exhausted recovery.
+- Wait up to 5 seconds before stopping a worker that just finished a turn (shutdown, config reload, eviction): agy persists turns asynchronously, and an early kill made resumed sessions lose most of their cache.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added

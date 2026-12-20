@@ -1100,7 +1100,7 @@ func TestMalformedToolCallNonStreaming(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, response := range []string{echoCall + echoSuffix, malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
 				payload, err := render(agyResult{Response: response}, tools)
-				if err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+				if pe := asPluginError(err); pe.Code != "invalid_tool_call" || pe.HTTPStatus != 422 || pe.Retryable || pe.RetryAfterSeconds != 0 || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
 					t.Fatalf("expected an error without raw arguments; got err=%v payload=%s", err, payload)
 				}
 			}

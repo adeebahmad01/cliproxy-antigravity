@@ -181,8 +181,8 @@ Streaming works with the normal Chat Completions shape:
 {
   "model": "gemini-3.8-flash-high",
   "stream": true,
-  "stream_options": {"include_usage": true},
-  "messages": [{"role": "user", "content": "Write a short Go example."}]
+  "stream_options": { "include_usage": true },
+  "messages": [{ "role": "user", "content": "Write a short Go example." }]
 }
 ```
 
@@ -194,10 +194,10 @@ Clients can pass images using OpenAI-format `image_url` blocks (including base64
 {
   "role": "user",
   "content": [
-    {"type": "text", "text": "Describe this architecture diagram."},
+    { "type": "text", "text": "Describe this architecture diagram." },
     {
       "type": "image_url",
-      "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}
+      "image_url": { "url": "data:image/png;base64,iVBORw0KGgo..." }
     }
   ]
 }
@@ -235,8 +235,11 @@ In ACP, the prompt lists staged resource links on both initial and reused turns 
 {
   "role": "user",
   "content": [
-    {"type": "text", "text": "What does the video say?"},
-    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA..."}}
+    { "type": "text", "text": "What does the video say?" },
+    {
+      "type": "video_url",
+      "video_url": { "url": "data:video/mp4;base64,AAAA..." }
+    }
   ]
 }
 ```
@@ -249,20 +252,24 @@ When client applications (like Cline, RooCode, or Cursor) provide OpenAI `tools[
 
 ```json
 {
-  "choices": [{
-    "finish_reason": "tool_calls",
-    "message": {
-      "role": "assistant",
-      "tool_calls": [{
-        "id": "call_12345_0",
-        "type": "function",
-        "function": {
-          "name": "get_weather",
-          "arguments": "{\"location\":\"Paris\"}"
-        }
-      }]
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "message": {
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "id": "call_12345_0",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"location\":\"Paris\"}"
+            }
+          }
+        ]
+      }
     }
-  }]
+  ]
 }
 ```
 
@@ -406,6 +413,9 @@ Without the new options, reordered declarations of the same tools can reuse a se
 | `auto_disable_invalid_license` | `false` | A recognized invalid-license banner returns `agy_license_unavailable` (retryable HTTP 503, 30-second cooldown) by default. Set to `true` to return a non-retryable HTTP 403 instead. Despite the setting name, neither result disables the credential, regardless of `auto_disable_tos`. |
 | `max_prompt_bytes` | `150000` | Threshold in bytes above which `max_prompt_action` triggers (`stage` or `error`, in both `print` and `acp` modes), instead of letting `agy` truncate the prompt tail (`0` disables). `agy` accepts roughly 190–198 KB of inline prompt on the tested version and drops the tail beyond it, which loses the newest user turn. In `stage` mode, requires the active agy permission mode to allow reading the staged path (auto mode does since 1.5.14; `ask` rules or older CLIs may block it), reports `agy_prompt_bytes` / `agy_prompt_staged_bytes` (metadata) and `X-AGY-Prompt-Bytes` / `X-AGY-Prompt-Staged` (headers), and validates a private staging root (`0700` owned by the current user on Unix; inside `%LOCALAPPDATA%` or the user profile on Windows — if `TEMP`/`TMP` points at a shared directory, staging refuses to run). `mode: acp` stages the full prompt, or only the new messages when it continues a reused session; it reports the staged size on non-streaming responses only, and it cancels a permission prompt for that read like any other unless `dangerously_skip_permissions` is set. |
 | `max_prompt_action` | `stage` | Action when a built prompt exceeds `max_prompt_bytes`: `stage` (default, write to a private temp file that `agy` reads in full), `error` (reject with non-retryable HTTP `413` `request_scoped` so the client compacts before retrying), or `trim`. With `trim`, a full `mode: acp` prompt drops the oldest messages after the system messages and the first user message until it fits, and marks the gap with a note; the newest messages stay complete and no file read round is needed. If the kept head and the newest message alone are still over the limit, or the request carries attachments, the full prompt is staged as with `stage`. Follow-ups on a reused session and `mode: print` also stage. Ignored when `max_prompt_bytes` is `0`. |
+| `acp_recovery_timeout` | `0s` | Opt in to bounded background recovery for ACP streams (e.g. `180s`). Omitted or zero disables additional recovery, not existing repair settings. The window starts on the first failure and is shared across retries within one plugin invocation. Earlier request deadlines, cancellation and retry limits still apply. CPA controls pre-output account failover; a new account invocation has its own window. One extra replay is allowed for a confirmed upstream idle banner before output and without native actions. After the configured immediate attempts, eligible malformed tool batches continue in the same session with 1, 2, 4, 8, then 16 seconds between attempts until the deadline. This can consume additional quota. The retry decision is independent of parser error names. Rejected calls and empty corrections share a deadline; native actions, simulated transcripts, non-call text during correction and unsafe confirmations stop recovery. A mixed confirmation must match the original actions in order. Required keys and simple scalar types are checked for ACP tool recovery; nested schema validation remains the client’s responsibility. |
+| `acp_repair_parameter_tags` | `false` | Before asking the model to repair a rejected client tool batch, rewrite damaged parameter tags locally: `<key>value</key>`, `<key">value</parameter>`, `<parameter name="key>value</parameter>` and a repeated closing `</function_calls>`. Only tags at parameter boundaries are touched, only for arguments the invoked tool declares, and only when an explicit closing tag ends the value; values are copied unchanged and the result must pass the normal parser (and, with recovery enabled, the required-key and type check). Anything else still goes to model-assisted repair. |
+| `acp_session_index_file` | `""` | Optional path to a private JSON index (`0600`, transcript fingerprints and agy session IDs only) of retained ACP sessions. Antigravity's prompt cache follows the session ID rather than the `agy acp` process, so with an index a retained session survives a plugin restart, a config reload or a worker eviction: the next matching turn reopens it with `session/resume` (and the requested model) instead of replaying the whole transcript into a new, uncached session. A failed resume falls back to the full replay. Do not place the file in CLIProxyAPI's `auth-dir`. agy writes a finished turn to disk asynchronously, so on shutdown the plugin waits up to 5 seconds for workers that finished a turn recently. A process manager that signals the whole process tree (for example pm2's default `treekill`) interrupts agy's own shutdown and leaves sessions that resume with most of their cache lost: run CLIProxyAPI with `pm2 ... --no-treekill --kill-timeout 10000` or equivalent. |
 | `acp_stream_grace_period` | `0s` | With deferred ACP streaming, release buffered reasoning after this delay from prompt start, or when it first arrives if later. No synthetic progress or early tool arguments. Ordinary answers still stream immediately. Once output is sent the host cannot transparently fail over on later errors. Zero preserves normal deferral. |
 | `acp_defer_stream_start` | `false` | In ACP streams, delay keepalives and buffer initial reasoning until the first answer text or a validated tool call. This lets CLIProxyAPI retry eligible errors (e.g. quota, capacity or malformed tool calls) before any payload is sent. Above 64 KiB of reasoning, normal streaming resumes. No plugin-side retries are added. Host retry limits and account availability still apply. Allow enough client/proxy idle time for a silent first turn and retries. |
 | `stream_keepalive_interval` | `15s` | Shorter intervals can surface failed writes sooner but commit the stream earlier. ACP waits up to 3s after sending cancel. Only confirmed cancellations without answer text or staged prompts and with prior assistant history qualify for exact retry reuse. Optional duration (minimum `2s`; `0s` disables) to emit no-op streaming content deltas (`""`) while waiting on `agy` after turn initialization, preventing idle client or reverse-proxy timeouts on long staged turns. |
@@ -429,7 +439,7 @@ Without the new options, reordered declarations of the same tools can reuse a se
 
 ### Usage limits
 
-Antigravity groups models (for example *Gemini Models* and *Claude and GPT models*) and gives every group a weekly limit and a 5-hour limit. With `limits_tracking` enabled the plugin reads them from `agy usage --json` (or `/usage` in print mode on older CLI builds) and surfaces them in three places:
+Antigravity groups models (for example _Gemini Models_ and _Claude and GPT models_) and gives every group a weekly limit and a 5-hour limit. With `limits_tracking` enabled the plugin reads them from `agy usage --json` (or `/usage` in print mode on older CLI builds) and surfaces them in three places:
 
 - **Management API** — `GET /v0/management/agy/limits` (requires the CLIProxyAPI management key; add `?refresh=1` to bypass the cache):
 
@@ -443,8 +453,18 @@ Antigravity groups models (for example *Gemini Models* and *Claude and GPT model
         "name": "Gemini Models",
         "description": "Models within this group: Gemini 3.8 Flash",
         "buckets": [
-          {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.93, "reset_time": "2026-11-21T06:20:27Z"},
-          {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "2026-11-15T19:16:01Z"}
+          {
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "remaining_fraction": 0.93,
+            "reset_time": "2026-11-21T06:20:27Z"
+          },
+          {
+            "id": "gemini-5h",
+            "window": "5h",
+            "remaining_fraction": 1,
+            "reset_time": "2026-11-15T19:16:01Z"
+          }
         ]
       }
     ]
@@ -466,7 +486,11 @@ Quota errors from `agy` are returned as HTTP 429 with `retryable` set from Antig
 
 The plugin pauses the whole account only for a retryable invalid-license error and retires its idle ACP worker. Quota errors stay scoped to the affected model or the quota group reported by the usage cache, so another group with available quota remains usable.
 
-When a leading client tool-call block is followed by a simulated bridge turn (for example, a `role=tool` transcript header inside `<USER_REQUEST>`), the plugin rejects the entire reply rather than treating the model’s claimed result as text or forwarding the original calls. ACP can request a clean replacement within `tool_call_repair_attempts`. Without a successful repair the client receives `invalid_tool_call`. Ordinary examples followed by explanatory prose remain text.
+ACP streams with tools buffer possible protocol markers even when retries are disabled. A mixed prose/tool response, including repeated or adjacent wrappers, can only produce calls after a separate same-session confirmation matches the entire ordered batch. With a positive recovery timeout, one missing invoke close between calls after a closed argument or shorthand opening tags with explicit declared parameter names and complete parameter closes can be used to construct a reference for confirmation. The reference itself is never executed. A confirmation may repeat the reference's shorthand parameter tags, but only if it reproduces every action, name and value exactly, with every invoke and wrapper close present. With stream recovery enabled, completed read events for the exact staged prompt path may precede mixed-batch confirmation. Unrelated, incomplete, unrecognized or conflicting tool activity and permission requests still block it. This exception does not allow full replay. No missing values are inferred. For a complete mixed wrapper that cannot be validated, enabled recovery can request one text-only answer from existing evidence in the same session and deadline. This costs an extra turn and cannot dispatch tools. A declined or unsafe answer still fails without sending partial actions. Explicit code examples remain text.
+
+When a turn ends with a rejected client tool batch, the ACP session is kept instead of closed, so the client's next attempt does not replay the whole history into a new, uncached session. If nothing reached the client, an exact retry of the request continues it; if leading text was streamed, a follow-up that carries that text as the assistant turn (for example "Continue") continues it. Either prompt starts with a note that no tool call from the failed reply was executed. A session is kept this way only once per lineage, so a second consecutive failure starts fresh, and a fresh session whose staged prompt was never read is closed as before.
+
+When a leading client tool-call block is followed by a simulated bridge turn (for example, a `role=tool` transcript header inside `<USER_REQUEST>`), the plugin rejects the entire reply rather than treating the model’s claimed result as text or forwarding the original calls. ACP can request a clean replacement within `tool_call_repair_attempts`. When recovery is enabled, ACP streams keep `invalid_tool_call` internal and report a single `request_scoped` failure (422) if safe completion is impossible. With recovery disabled the original error is preserved. Ordinary examples followed by explanatory prose remain text.
 
 Errors use the codes CLIProxyAPI's routing pipeline understands: malformed client payloads are `request_scoped` (HTTP 400, no credential cooldown), and models `agy` does not recognise are `model_not_found` (HTTP 404). Streaming failures are reported through `host.stream.close` with a structured `error_detail`, so they keep their HTTP status instead of collapsing into a generic 500.
 

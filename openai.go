@@ -854,7 +854,7 @@ var toolCallWrappers = [...]struct{ open, close string }{
 
 var (
 	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	parameterPattern = regexp.MustCompile(`^<parameter[ \t\r\n]+name[ \t\r\n]*=[ \t\r\n]*(?:"([^"<>]+)"|'([^'<>]+)')[ \t\r\n]*>`)
 )
 
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
@@ -896,6 +896,11 @@ func simulatedToolTurn(suffix string) bool {
 	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
 }
 
+// A malformed completion is not an account outage. CPA cools credentials on 502.
+func invalidToolCallError() error {
+	return pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusUnprocessableEntity)
+}
+
 // decodeToolReply separates rejected tool attempts from ordinary text without
 // exposing arguments in either logs or the client error.
 func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
@@ -927,7 +932,7 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 					*rejection = reason
 				}
 				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
-				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+				return nil, false, invalidToolCallError()
 			}
 			break
 		}
@@ -950,6 +955,14 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 }
 
 func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
+	return parseInvokeBatch(body, tools, names, fixes, false)
+}
+
+// A shorthand tag is evidence for matching a separate, strictly parsed
+// confirmation only. Never enable it for ordinary tool decoding.
+var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)">`)
+
+func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, mixedCandidate bool) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -966,7 +979,31 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 	text := body
 	nextParamClose, nextParamOpen, nextInvokeClose := -1, -1, -1
 	var calls []openAIToolCall
+	// Mixed replies sometimes restart the outer wrapper between calls. Only
+	// consume wrappers at invocation boundaries, never inside argument data.
+	depth, lastOpen := 0, false
+	wrapped := mixedCandidate && strings.HasPrefix(body, "<function_calls>")
 	for ; body != ""; body = strings.TrimLeftFunc(body, unicode.IsSpace) {
+		if wrapped {
+			if rest, ok := strings.CutPrefix(body, "<function_calls>"); ok {
+				depth++
+				lastOpen = true
+				body = rest
+				continue
+			}
+			if rest, ok := strings.CutPrefix(body, "</function_calls>"); ok {
+				if depth == 0 || lastOpen {
+					return nil, "invalid_wrapper"
+				}
+				depth--
+				body = rest
+				continue
+			}
+			if depth == 0 {
+				return nil, "outside_wrapper"
+			}
+			lastOpen = false
+		}
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
 			return nil, "invalid_invoke"
@@ -979,10 +1016,33 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
 			param := parameterPattern.FindStringSubmatch(body)
+			if param == nil && mixedCandidate {
+				param = mixedParameterPattern.FindStringSubmatch(body)
+			}
 			if param == nil {
+				// Log only structural categories, never model-generated names or values.
+				shape := "text"
+				switch {
+				case body == "":
+					shape = "end"
+				case strings.HasPrefix(body, "<parameter"):
+					shape = "parameter_open"
+				case strings.HasPrefix(body, "</parameter"):
+					shape = "parameter_close"
+				case strings.HasPrefix(body, "<invoke"):
+					shape = "invoke_open"
+				case strings.HasPrefix(body, "</invoke"):
+					shape = "invoke_close"
+				case strings.HasPrefix(body, "<"):
+					shape = "other_tag"
+				}
+				log.Printf("cliproxy-antigravity: invalid parameter boundary shape=%s call=%d parsed_args=%d", shape, len(calls)+1, len(args))
 				return nil, "invalid_parameter_tag"
 			}
 			key := param[1]
+			if key == "" {
+				key = param[2]
+			}
 			schema, declared := propertiesByTool[name][key]
 			if !declared {
 				return nil, "undeclared_parameter"
@@ -992,9 +1052,19 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 			}
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
-			paramOpen := nextToolDelimiter(text, "<parameter ", valueStart, &nextParamOpen)
+			paramOpen := nextToolDelimiter(text, "<parameter", valueStart, &nextParamOpen)
+			for paramOpen < len(text) {
+				after := paramOpen + len("<parameter")
+				if after < len(text) && strings.ContainsRune(" \t\r\n", rune(text[after])) {
+					break
+				}
+				paramOpen = nextToolDelimiter(text, "<parameter", after, &nextParamOpen)
+			}
 			recovered := paramClose == len(text) || paramOpen < paramClose
 			valueEnd, restStart := paramClose, paramClose
+			if recovered && mixedCandidate {
+				return nil, "missing_parameter_close"
+			}
 			if recovered {
 				// Use only the first boundary before the explicit close (or EOF).
 				// Do not look for a later boundary if validation fails.
@@ -1043,6 +1113,9 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
+	}
+	if lastOpen {
+		return nil, "empty_block"
 	}
 	if len(calls) == 0 {
 		return nil, "empty_block"

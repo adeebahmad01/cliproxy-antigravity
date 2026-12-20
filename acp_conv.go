@@ -27,6 +27,10 @@ type acpConv struct {
 	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
 	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
 	idleTTL time.Duration
+	// note prefixes the next follow-up. parked marks a session kept after a
+	// rejected tool batch; a lineage parks once so a repeating failure starts fresh.
+	note   string
+	parked bool
 }
 
 func (c *acpConv) ttl() time.Duration {
@@ -53,7 +57,8 @@ var acpConvs = struct {
 func sweepConvsLocked(keep *acpConv, now time.Time) []*acpConv {
 	var evict []*acpConv
 	for k, v := range acpConvs.m {
-		if v != keep && (v.expired(now) || !v.client.alive()) {
+		// With resume a session outlives its worker; without it a dead worker ends it.
+		if v != keep && (v.expired(now) || (!v.live() && !resumeEnabled())) {
 			evict = append(evict, v)
 			delete(acpConvs.m, k)
 		}
@@ -64,6 +69,9 @@ func sweepConvsLocked(keep *acpConv, now time.Time) []*acpConv {
 func closeConvs(convs []*acpConv) {
 	for _, v := range convs {
 		v := v
+		if v == nil || v.client == nil {
+			continue
+		}
 		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
 	}
 }
@@ -78,12 +86,13 @@ func takeConv(key string) *acpConv {
 	delete(acpConvs.m, key)
 	evict := sweepConvsLocked(nil, now)
 	acpConvs.Unlock()
-	if c != nil && c.client.alive() && c.expired(now) {
+	if c != nil && c.expired(now) {
 		evict = append(evict, c)
 		c = nil
 	}
 	closeConvs(evict)
-	if c == nil || !c.client.alive() {
+	persistConvs()
+	if c == nil || (!c.live() && !resumeEnabled()) {
 		return nil
 	}
 	return c
@@ -102,6 +111,7 @@ func putConv(key string, c *acpConv) {
 	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
 	acpConvs.Unlock()
 	closeConvs(evict)
+	persistConvs()
 }
 
 // trimConvsLocked evicts the least recently used sessions until at most limit remain.
@@ -133,11 +143,14 @@ func setConvCacheSize(limit int) {
 	evict := trimConvsLocked(limit)
 	acpConvs.Unlock()
 	closeConvs(evict)
+	if len(evict) > 0 {
+		persistConvs()
+	}
 }
 
 // restoreConv puts an unused conversation back unless a newer entry already replaced key.
 func restoreConv(key string, c *acpConv) {
-	if c == nil || !c.client.alive() {
+	if c == nil || (!c.live() && !resumeEnabled()) {
 		return
 	}
 	closeUnused := false
@@ -150,20 +163,23 @@ func restoreConv(key string, c *acpConv) {
 	}
 	acpConvs.Unlock()
 	if closeUnused {
-		safeGo("closeConv", func() { c.client.closeSession(c.sessionID) })
+		closeConvs([]*acpConv{c})
 	}
+	persistConvs()
 }
 
 func dropAllConvs() {
 	acpConvs.Lock()
 	acpConvs.m = map[string]*acpConv{}
 	acpConvs.Unlock()
+	persistConvs()
 }
 
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair     func() bool // Streaming only: false after answer text is sent.
+	canRepair     func() bool      // Streaming only: false after answer text is sent.
+	mixedCalls    []openAIToolCall // Confirmed separately from the streamed prose.
 	full          []acpPromptBlock
 	hasFull       bool
 	follow        []acpPromptBlock
@@ -181,6 +197,7 @@ type acpPlan struct {
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
 	stagedBytes int
+	stagedRead  bool // agy completed a read of a staged prompt file in this request.
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
@@ -281,7 +298,12 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if conv := takeConv(rkey); conv != nil {
 		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+		note := emptyRetryNote
+		if conv.note != "" {
+			note = conv.note
+			plan.cacheMetric = "failure_retry_reuse"
+		}
+		if err := plan.planFollowUp(conv, last, note); err != nil {
 			restoreConv(rkey, conv)
 			return nil, err
 		}
@@ -299,7 +321,10 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 			"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	}
 	if conv != nil {
-		if err := plan.planFollowUp(conv, last, ""); err != nil {
+		if conv.note != "" {
+			plan.cacheMetric = "failure_reuse"
+		}
+		if err := plan.planFollowUp(conv, last, conv.note); err != nil {
 			restoreConv(key, conv)
 			return nil, err
 		}
@@ -385,9 +410,13 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
+	conv.note, conv.parked = "", false
 	assistant := chatMessage{Role: "assistant"}
 	if isToolCall {
 		assistant.Content = json.RawMessage("null")
+		if len(p.mixedCalls) > 0 {
+			assistant.Content, _ = json.Marshal(reply)
+		}
 		assistant.ToolCalls, _ = json.Marshal(toolCalls)
 	} else {
 		assistant.Content, _ = json.Marshal(reply)
@@ -398,6 +427,50 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
 			"scope": p.scope, "msgs": describeMessages(history)})
 	}
+	putConv(key, conv)
+}
+
+// Notes for the next attempt after a rejected tool batch. Neither claims the
+// rejected calls ran: the client received none of them.
+const (
+	failedRetryNote    = "[The previous attempt at this turn failed before reaching the client, and no tool call from it was executed. The same messages follow again; answer them now.]\n\n"
+	failedContinueNote = "[Your previous reply failed: the client received only its leading text, and no tool call from it was executed. Continue from the messages below.]\n\n"
+)
+
+// parkFailed keeps a session whose turn ended in a rejected tool batch, so the
+// client's next attempt continues it instead of replaying the whole history:
+// an exact retry when nothing reached the client, or a follow-up that carries
+// the streamed text as the assistant turn. A lineage parks only once, and a
+// staged prompt must have been read, or the session may not hold the history.
+func (p *acpPlan) parkFailed(conv *acpConv, emitted string) {
+	if conv == nil {
+		return
+	}
+	last := lastAssistantIndex(p.messages)
+	ok := !conv.parked && conv.live() && last >= 0 && last < len(p.messages)-1 && (len(p.staged) == 0 || p.stagedRead)
+	if !ok {
+		closeConvs([]*acpConv{conv})
+		return
+	}
+	conv.parked = true
+	conv.lastUsage = nil
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
+	var key string
+	if strings.TrimSpace(emitted) == "" {
+		conv.note = failedRetryNote
+		key = retryKey(p.scope, p.tools, p.messages)
+	} else {
+		conv.note = failedContinueNote
+		content, _ := json.Marshal(emitted)
+		history := append(append([]chatMessage(nil), p.messages...), chatMessage{Role: "assistant", Content: content})
+		key = convKey(p.scope, p.tools, history)
+	}
+	convDebug(p.debug, map[string]any{"event": "park-failed", "key": key[:12], "n": len(p.messages), "text": emitted != ""})
+	log.Printf("cliproxy-antigravity: parked ACP session after rejected tool batch text=%t", strings.TrimSpace(emitted) != "")
 	putConv(key, conv)
 }
 

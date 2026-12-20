@@ -38,11 +38,13 @@ type pluginConfig struct {
 	MaxPromptAction             string
 	ACPReferenceRepeatedResults bool
 	ACPRepairJSXSpaces          bool
+	ACPRepairParameterTags      bool
 	ACPHybridStaging            bool
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
 	Mode                        string
 	ACPStreamGracePeriod        time.Duration
+	ACPRecoveryTimeout          time.Duration
 	ACPFirstResponseTimeout     time.Duration
 	ACPSmallPromptTimeout       time.Duration
 	ACPInactivityTimeout        time.Duration
@@ -52,6 +54,7 @@ type pluginConfig struct {
 	EmptyResponseRepairAttempts int
 	ConvDebugFile               string
 	ACPCacheMetricsFile         string
+	ACPSessionIndexFile         string
 	StripClientMetadata         bool
 	// ACPSessionIdleTTL keeps an idle mode: acp session of a request that declared tools
 	// (an agent loop) for this long; ACPOneShotSessionTTL applies to tool-less turns, which
@@ -137,6 +140,7 @@ func setConfig(cfg pluginConfig) {
 		closeDetachedACP(detached)
 	}
 	setConvCacheSize(cfg.ACPSessionCacheSize)
+	setConvIndex(cfg.ACPSessionIndexFile)
 	invalidateModels()
 	invalidateLimits()
 	// A lowered acp_max_workers applies without waiting for the next turn.
@@ -409,12 +413,14 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: %w", lineNo+1, err)
 			}
 			cfg.Workdir = cleaned
-		case "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
+		case "acp_recovery_timeout", "acp_stream_grace_period", "acp_first_response_timeout", "acp_inactivity_timeout", "acp_small_prompt_timeout":
 			d, err := time.ParseDuration(value)
 			if err != nil || d < 0 {
 				return pluginConfig{}, fmt.Errorf("line %d: %s must be a non-negative duration", lineNo+1, key)
 			}
-			if key == "acp_stream_grace_period" {
+			if key == "acp_recovery_timeout" {
+				cfg.ACPRecoveryTimeout = d
+			} else if key == "acp_stream_grace_period" {
 				cfg.ACPStreamGracePeriod = d
 			} else if key == "acp_small_prompt_timeout" {
 				cfg.ACPSmallPromptTimeout = d
@@ -548,12 +554,20 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			cfg.ConvDebugFile = expandHome(value)
 		case "acp_cache_metrics_file":
 			cfg.ACPCacheMetricsFile = expandHome(value)
+		case "acp_session_index_file":
+			cfg.ACPSessionIndexFile = expandHome(value)
 		case "acp_repair_jsx_spaces":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {
 				return pluginConfig{}, fmt.Errorf("line %d: acp_repair_jsx_spaces must be true or false", lineNo+1)
 			}
 			cfg.ACPRepairJSXSpaces = parsed
+		case "acp_repair_parameter_tags":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_repair_parameter_tags must be true or false", lineNo+1)
+			}
+			cfg.ACPRepairParameterTags = parsed
 		case "acp_reference_repeated_results":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {
