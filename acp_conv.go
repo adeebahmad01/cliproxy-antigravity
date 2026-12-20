@@ -330,6 +330,21 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		}
 		return plan, nil
 	}
+	// Some clients record a failed turn as their own assistant notice, then add
+	// the next user message. The session kept for a retry of that turn already
+	// holds everything before the notice, so continue it from the notice.
+	if last > 0 && !strings.EqualFold(strings.TrimSpace(chatReq.Messages[last-1].Role), "assistant") && lastAssistantIndex(chatReq.Messages[:last]) >= 0 && !hasToolCalls(chatReq.Messages[last].ToolCalls) {
+		nkey := retryKey(plan.scope, plan.tools, chatReq.Messages[:last])
+		if conv := takeConv(nkey); conv != nil {
+			plan.cacheMetric = "failure_notice_reuse"
+			convDebug(plan.debug, map[string]any{"event": "lookup-notice", "key": nkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+			if err := plan.planFollowUp(conv, last-1, failedNoticeNote); err != nil {
+				restoreConv(nkey, conv)
+				return nil, err
+			}
+			return plan, nil
+		}
+	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
@@ -435,6 +450,7 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 const (
 	failedRetryNote    = "[The previous attempt at this turn failed before reaching the client, and no tool call from it was executed. The same messages follow again; answer them now.]\n\n"
 	failedContinueNote = "[Your previous reply failed: the client received only its leading text, and no tool call from it was executed. Continue from the messages below.]\n\n"
+	failedNoticeNote   = "[The previous attempt at this turn failed before reaching the client, and no tool call from it was executed. The client's messages since then follow; answer the latest one.]\n\n"
 )
 
 // parkFailed keeps a session whose turn ended in a rejected tool batch, so the

@@ -15,6 +15,10 @@ All notable changes to this project will be documented here.
 
 - Accept a mixed-batch confirmation that repeats the reference's shorthand parameter tags when it reproduces every action, name and value exactly; models echo the damaged tag on every retry, which previously exhausted recovery.
 - Wait up to 5 seconds before stopping a worker that just finished a turn (shutdown, config reload, eviction): agy persists turns asynchronously, and an early kill made resumed sessions lose most of their cache.
+- Recover a self-corrected tool batch: when a model writes a malformed batch (for example a nested `<invoke_calls>` wrapper), apologizes and writes a clean batch at the end of the same reply, the clean batch becomes the reference for the usual same-session confirmation instead of failing the turn with a 422. The draft and the apology are not sent to the client.
+- A text-only recovery answer that names a protocol word in prose (for example the `parallel_tool_calls` setting) is no longer rejected as tool markup.
+- Continue the kept session when a client records the failed turn as its own assistant notice (for example "Your request was not processed") before the next user message, instead of replaying the whole history (`failure_notice_reuse` in cache metrics).
+- Rejected tool batches log their element names (never parameter values) so malformed shapes can be diagnosed.
 
 ## [0.17.0] - 2026-12-19
 

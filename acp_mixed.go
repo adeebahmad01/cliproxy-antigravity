@@ -202,6 +202,12 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			log.Printf("cliproxy-antigravity: requesting mixed boundary confirmation calls=%d", len(calls))
 		}
 	}
+	if reason != "" && opts.recovery != nil && !opts.WebSearch {
+		if corrected := selfCorrectedBatch(block, plan.tools); len(corrected) > 0 {
+			log.Printf("cliproxy-antigravity: requesting confirmation of self-corrected batch calls=%d reason=%s tags=%s", len(corrected), reason, protocolTagShape(block))
+			calls, reason = corrected, ""
+		}
+	}
 	if reason == "" && duplicateRepairCalls(calls) {
 		return reject(conv)
 	}
@@ -209,7 +215,7 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		reason = acpSchemaRejection(calls, plan.tools)
 	}
 	if reason != "" {
-		log.Printf("cliproxy-antigravity: rejected mixed tool candidate reason=%s", reason)
+		log.Printf("cliproxy-antigravity: rejected mixed tool candidate reason=%s tags=%s", reason, protocolTagShape(block))
 		complete := strings.HasPrefix(block, "<function_calls>") && strings.HasSuffix(block, "</function_calls>") && strings.Contains(block, "<invoke ")
 		transcript := strings.Contains(block, "--- message") || strings.Contains(block, "<USER_REQUEST>")
 		if opts.recovery != nil && !opts.WebSearch && complete && !transcript && opts.recovery.permitCorrection(result, reason, true, 1, cfg.ToolCallRepairAttempts, false) {
@@ -339,6 +345,72 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 		}
 	}
 	return calls
+}
+
+// A model that notices its own malformed batch often apologizes and writes a
+// clean one in the same reply. That final batch is only a reference for the
+// usual confirmation: it must be the strict, complete tail of the frame, start
+// outside any parameter value, and no earlier batch may parse on its own.
+// The malformed draft and the apology never reach the client.
+func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall {
+	if !strings.HasSuffix(block, "</function_calls>") {
+		return nil
+	}
+	start := strings.LastIndex(block, "<function_calls>")
+	if start <= 0 {
+		return nil
+	}
+	head := block[:start]
+	if strings.Contains(head, "--- message") || strings.Contains(head, "<USER_REQUEST>") || strings.LastIndex(head, "<parameter") > strings.LastIndex(head, "</parameter>") {
+		return nil
+	}
+	for rest := head; ; {
+		open := strings.Index(rest, "<function_calls>")
+		if open < 0 {
+			break
+		}
+		rest = rest[open:]
+		end := strings.Index(rest, "</function_calls>")
+		if end < 0 {
+			break
+		}
+		if len(checkedInvokeBatch(rest[:end+len("</function_calls>")], tools, false)) > 0 {
+			return nil
+		}
+		rest = rest[len("<function_calls>"):]
+	}
+	calls := checkedInvokeBatch(block[start:], tools, false)
+	if len(calls) == 0 || duplicateRepairCalls(calls) || acpSchemaRejection(calls, tools) != "" {
+		return nil
+	}
+	return calls
+}
+
+var protocolTag = regexp.MustCompile(`</?([A-Za-z_][A-Za-z0-9_.-]{0,39})`)
+
+// protocolTagShape names the distinct elements of a rejected frame in order,
+// skipping parameter values, so logs show its structure without its content.
+func protocolTagShape(text string) string {
+	var names []string
+	seen := map[string]bool{}
+	for text != "" && len(names) < 12 {
+		loc := protocolTag.FindStringSubmatchIndex(text)
+		if loc == nil {
+			break
+		}
+		name, opening := text[loc[2]:loc[3]], text[loc[0]+1] != '/'
+		text = text[loc[1]:]
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+		if name == "parameter" && opening {
+			if _, rest, ok := strings.Cut(text, "</parameter>"); ok {
+				text = rest
+			}
+		}
+	}
+	return strings.Join(names, ",")
 }
 
 func sameMixedBatch(expected, got []openAIToolCall) bool {

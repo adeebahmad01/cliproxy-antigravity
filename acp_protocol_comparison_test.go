@@ -34,6 +34,8 @@ func TestProtocolReplay(t *testing.T) {
 	// A restarted wrapper whose final close never arrives.
 	shortWrappers := "<function_calls>\n" + short(xmlCalls[0]) + "\n" + short(xmlCalls[1]) + "\n</function_calls>\n<function_calls>\n" + short(xmlCalls[2])
 	shortConfirm := "<function_calls>\n" + short(xmlCalls[0]) + "\n" + short(xmlCalls[1]) + "\n" + short(xmlCalls[2]) + "\n</function_calls>"
+	// Observed in production: a nested wrapper, an apology, then a clean batch.
+	selfCorrected := "<function_calls>\n<invoke_calls>\n" + strings.Join(xmlCalls, "\n") + "\n</invoke_calls>Wait - oops! Let me write clean markup." + xmlGood
 	for _, tc := range []struct {
 		name, prefix, xml, json string
 		prompts, status         int
@@ -75,6 +77,10 @@ func TestProtocolReplay(t *testing.T) {
 		{"unknown argument after progress", "Checking.\n", strings.Replace(xmlGood, `"change"`, `"unknown"`, 1), strings.Replace(jsonGood, `"change"`, `"unknown"`, 1), 2, 422, "repair"},
 		{"truncated after progress", "Checking.\n", xmlGood[:len(xmlGood)-22], jsonGood[:len(jsonGood)-4], 1, 422, "repair"},
 		{"example", "Example:\n", xmlBad, jsonBad, 1, 200, "literal"},
+		{"self-corrected batch", "", selfCorrected, jsonBad, 2, 200, "repair"},
+		{"self-corrected after progress", "Checking.\n", selfCorrected, jsonBad, 2, 200, "repair"},
+		{"self-corrected altered", "Checking.\n", selfCorrected, jsonBad, 2, 422, "repair"},
+		{"continuation names a setting", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 200, "repair"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useTempModelCache(t)
@@ -128,6 +134,10 @@ func TestProtocolReplay(t *testing.T) {
 				next, _ = json.Marshal(shortConfirm)
 			case "continuation answer":
 				next, _ = json.Marshal("The existing records show `three`")
+			case "continuation names a setting":
+				next, _ = json.Marshal("Set `parallel_tool_calls: false` first")
+			case "self-corrected altered":
+				next, _ = json.Marshal(strings.Replace(xmlGood, "two", "different", 1))
 			case "continuation markup":
 				next, _ = json.Marshal("New plan.\n" + xmlGood)
 			case "continuation error echo":
@@ -205,8 +215,8 @@ func TestProtocolReplay(t *testing.T) {
 					calls = append(calls, ch.Delta.Calls...)
 				}
 			}
-			if tc.name == "continuation answer" {
-				if content != tc.prefix+"The existing records show `three`" || len(calls) != 0 || !strings.Contains(out.String(), `"finish_reason":"stop"`) {
+			if want, ok := map[string]string{"continuation answer": "The existing records show `three`", "continuation names a setting": "Set `parallel_tool_calls: false` first"}[tc.name]; ok {
+				if content != tc.prefix+want || len(calls) != 0 || !strings.Contains(out.String(), `"finish_reason":"stop"`) {
 					t.Fatal("lost continuation or leaked rejected output")
 				}
 				return

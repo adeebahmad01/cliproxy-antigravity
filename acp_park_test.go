@@ -158,3 +158,50 @@ func TestACPParkSkipsUnreadStagedPrompt(t *testing.T) {
 		}
 	}
 }
+
+// Some clients record a failed turn as their own assistant notice before the
+// next user message. The parked session still holds the failed turn, so the
+// follow-up must continue it with the notice and the new message only.
+func TestACPFollowUpAfterClientFailureNoticeReusesSession(t *testing.T) {
+	cfg, promptLog := parkFakeACP(t, true)
+	if _, err := runParkStream(t, cfg, parkHistory); err == nil {
+		t.Fatal("malformed batch succeeded")
+	}
+	next := parkHistory + `,{"role":"assistant","content":"Your request was not processed."},{"role":"user","content":"try again"}`
+	if _, err := runParkStream(t, cfg, next); err != nil {
+		t.Fatalf("follow-up failed: %v", err)
+	}
+	ids, texts := promptSessions(t, promptLog)
+	last := len(ids) - 1
+	if ids[last] != ids[0] {
+		t.Fatalf("sessions = %v; want the failed session continued", ids)
+	}
+	if !strings.HasPrefix(texts[last], failedNoticeNote) || !strings.Contains(texts[last], "Your request was not processed.") || !strings.Contains(texts[last], "try again") || strings.Contains(texts[last], "edit it") {
+		t.Fatalf("follow-up prompt = %q", texts[last])
+	}
+}
+
+// A notice that carries tool calls is not a client-side failure notice.
+func TestACPFailureNoticeWithToolCallsDoesNotReuse(t *testing.T) {
+	cfg, _, _, _ := setupFakeACP(t)
+	t.Cleanup(dropAllConvs)
+	req := rpcExecutorRequest{Payload: []byte(`{"messages":[` + parkHistory + `],"tools":[` + typedEditTool + `]}`)}
+	plan, err := planACP(req, agyOptions{HasTools: true}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.parkFailed(&acpConv{client: &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}, sessionID: "s"}, "")
+	for _, notice := range []string{
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"edit","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}`,
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"edit","arguments":"{}"}}]}`,
+	} {
+		follow := rpcExecutorRequest{Payload: []byte(`{"messages":[` + parkHistory + `,` + notice + `,{"role":"user","content":"next"}],"tools":[` + typedEditTool + `]}`)}
+		got, err := planACP(follow, agyOptions{HasTools: true}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.reuse != nil {
+			t.Fatalf("reused parked session across %s", notice)
+		}
+	}
+}

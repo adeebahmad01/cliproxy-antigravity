@@ -86,7 +86,9 @@ func isContinuationAnswer(answer string) bool {
 	case "", "stop", "text":
 		return false
 	}
-	for _, marker := range []string{"invalid client tool call", "invalid_tool_call", "function_calls", "tool_calls", "<invoke", "<parameter", "</invoke", "</parameter", "--- message", "<user_request>"} {
+	// Match markup, not protocol words: a substantive answer may name a client
+	// setting such as parallel_tool_calls.
+	for _, marker := range []string{"invalid client tool call", "invalid_tool_call", "<function_calls", "</function_calls", "```tool_calls", "<invoke", "<parameter", "</invoke", "</parameter", "--- message", "<user_request>"} {
 		if strings.Contains(lower, marker) {
 			return false
 		}

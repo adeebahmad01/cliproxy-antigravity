@@ -931,7 +931,7 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 				if rejection != nil {
 					*rejection = reason
 				}
-				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
+				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tags=%s)", reason, protocolTagShape(text))
 				return nil, false, invalidToolCallError()
 			}
 			break
