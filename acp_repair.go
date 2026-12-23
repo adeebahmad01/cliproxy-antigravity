@@ -202,6 +202,13 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	if rejected == nil {
 		return result, conv, nil
 	}
+	// Native activity means earlier client actions may already be visible. Never
+	// regenerate this batch; discard it and request only one fresh inspection.
+	if expected == nil && lateInspectionEligible(result, opts.recovery != nil) && !opts.WebSearch && isReplanCandidate(result.Response) {
+		if allowed := replanTools(tools); len(allowed) > 0 {
+			return replanMixedACP(ctx, cfg, opts, plan, result, conv, "", allowed)
+		}
+	}
 	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := repairJSXReply(result.Response, tools); count > 0 {

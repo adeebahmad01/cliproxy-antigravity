@@ -82,6 +82,14 @@ func (r *acpRecovery) retryIdle(ctx context.Context, result agyResult, err error
 
 // The parser decides validity, not retry policy. Never infer permission to
 // retry from ordinary prose, a simulated transcript or native tool activity.
+// lateInspectionEligible permits only a new read-only inspection after a
+// native action was already observed. It never permits replaying the rejected
+// batch: the client may already have executed those earlier actions.
+func lateInspectionEligible(result agyResult, recoveryEnabled bool) bool {
+	c := result.completion
+	return recoveryEnabled && c.stop == "end_turn" && !c.unsupportedRequest && c.permissions == 0 && (c.calls > 0 || c.updates > 0)
+}
+
 func (r *acpRecovery) permitCorrection(result agyResult, reason string, rejected bool, attempt, immediate int, webSearch bool) bool {
 	if immediate <= 0 {
 		return false

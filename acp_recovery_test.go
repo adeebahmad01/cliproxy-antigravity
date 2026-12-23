@@ -219,6 +219,23 @@ func TestRecoveryPolicyTransitions(t *testing.T) {
 	}
 }
 
+func TestRecoveryAllowsFreshInspectionAfterNativeActivity(t *testing.T) {
+	r := &acpRecovery{timeout: time.Minute}
+	result := agyResult{
+		Response:   `<function_calls><invoke name="read_file"><parameter>broken</parameter></invoke></function_calls>`,
+		completion: acpCompletion{stop: "end_turn", calls: 156},
+	}
+	if !lateInspectionEligible(result, true) {
+		t.Fatal("late malformed response should be eligible for a fresh inspection")
+	}
+	if r.permitCorrection(result, "invalid_parameter_tag", true, 1, 2, false) {
+		t.Fatal("native activity must not authorize replaying the rejected batch")
+	}
+	if lateInspectionEligible(agyResult{completion: acpCompletion{stop: "end_turn", calls: 156, permissions: 1}}, true) {
+		t.Fatal("permission activity must block recovery")
+	}
+}
+
 func FuzzRecoveryFragmentation(f *testing.F) {
 	f.Add(`name="change"`, uint8(1))
 	f.Add(`name=change`, uint8(13))

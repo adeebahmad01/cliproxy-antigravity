@@ -1327,7 +1327,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			// response just like the initial turn instead of relying on emittedLen.
 			if plan.canRepair != nil && needsACPClassification(result.Response) {
 				result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
-			} else if uncommitted && cfg.ToolCallRepairAttempts > 0 {
+			} else if (uncommitted || lateInspectionEligible(result, opts.recovery != nil)) && cfg.ToolCallRepairAttempts > 0 {
 				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)
 			}
 		}

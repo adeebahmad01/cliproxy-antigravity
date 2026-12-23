@@ -63,6 +63,8 @@ func TestMixedReplan(t *testing.T) {
 		{"leading unsafe", unclosed, open + write + closeTag, 4, false},
 		{"leading stop", unclosed, "STOP", 4, false},
 		{"leading transcript", unclosed, single, 3, false},
+		{"late native activity", broken, single, 2, true},
+		{"late native permission", broken, single, 1, false},
 		{"second parameter", broken, single, 2, true},
 		{"damaged inner tags", malformed, single, 2, true},
 		{"unfamiliar inner tags", open + `<unknown>bad.go</unknown>` + closeTag, single, 2, true},
@@ -131,8 +133,15 @@ func TestMixedReplan(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.name == "permission" {
+			if tc.name == "permission" || tc.name == "late native permission" {
 				t.Setenv("ACP_EMPTY_EVENT", "session/request_permission")
+			}
+			if tc.name == "late native activity" {
+				t.Setenv("ACP_EMPTY_EVENT", "tool_call")
+				script := strings.Replace(fakeACPAgy, `      if [ -n "$ACP_EMPTY_EVENT" ]; then`, `      if [ -n "$ACP_EMPTY_EVENT" ] && [ -z "$first_reply_sent" ]; then`, 1)
+				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.name == "disabled" {
 				cfg.ACPRecoveryTimeout = 0
@@ -166,7 +175,8 @@ func TestMixedReplan(t *testing.T) {
 				}
 			}
 			prefix := "Checking.\n"
-			leading := strings.HasPrefix(tc.name, "leading ")
+			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native")
+			lateNative := strings.HasPrefix(tc.name, "late native")
 			if leading {
 				prefix = ""
 			}
@@ -202,7 +212,7 @@ func TestMixedReplan(t *testing.T) {
 				t.Fatalf("prompts %d want %d", len(ids), tc.prompts)
 			}
 			for i := 1; i < len(ids); i++ {
-				if ids[i] != ids[0] || strings.Contains(notes[i], "one next action") != (!leading || i >= 3) {
+				if ids[i] != ids[0] || strings.Contains(notes[i], "one next action") != (lateNative || !leading || i >= 3) {
 					t.Fatal("lost session or no replan")
 				}
 			}

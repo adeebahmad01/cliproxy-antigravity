@@ -179,7 +179,8 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	// Completed reads of this turn's staged prompt are not previous client
 	// actions. Allow only exact confirmation, never replay or regeneration.
 	stagedOnly := result.completion.stagedReadOnly
-	if cfg.ToolCallRepairAttempts == 0 || (!result.completion.canContinue() && !stagedOnly) || strings.Contains(prefix, "--- message") || strings.Contains(prefix, "<USER_REQUEST>") {
+	lateInspection := lateInspectionEligible(result, opts.recovery != nil) && !stagedOnly
+	if cfg.ToolCallRepairAttempts == 0 || (!result.completion.canContinue() && !stagedOnly && !lateInspection) || strings.Contains(prefix, "--- message") || strings.Contains(prefix, "<USER_REQUEST>") {
 		log.Printf("cliproxy-antigravity: mixed confirmation blocked calls=%d updates=%d permissions=%d", result.completion.calls, result.completion.updates, result.completion.permissions)
 		return reject(conv)
 	}
@@ -224,6 +225,12 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	if reason != "" {
 		log.Printf("cliproxy-antigravity: rejected mixed tool candidate reason=%s tags=%s", reason, protocolTagShape(block))
+		if lateInspection {
+			if inspections := replanTools(plan.tools); len(inspections) > 0 && isReplanCandidate(block) {
+				return replanMixedACP(ctx, cfg, opts, plan, result, conv, prefix, inspections)
+			}
+			return reject(conv)
+		}
 		if opts.recovery != nil && !opts.WebSearch && isReplanCandidate(block) && opts.recovery.permitCorrection(result, reason, true, 1, cfg.ToolCallRepairAttempts, false) {
 			if inspections := replanTools(plan.tools); len(inspections) > 0 {
 				return replanMixedACP(ctx, cfg, opts, plan, result, conv, prefix, inspections)
