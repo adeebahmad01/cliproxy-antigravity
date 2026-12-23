@@ -28,9 +28,15 @@ func TestMixedReplan(t *testing.T) {
 		batch += strings.Replace(write, "new", fmt.Sprintf("discard%d", i), 1)
 	}
 	unclosed := batch + `<invoke name="edit"><parameter name="change">{</invoke>` + closeTag
+	large := open
+	for i := 1; i <= 12; i++ {
+		large += strings.Replace(write, "new", fmt.Sprintf("large%d", i), 1)
+	}
+	large += `<invoke name="edit"><parameter name="change">{</invoke>` + closeTag
 	badTag := batch + strings.Replace(write, "</invoke>", "<content>bad</content></invoke>", 1) + closeTag
 	nested := batch + `<invoke name="edit">` + write + closeTag
 	intermediate := map[string][]string{
+		"large write batch":      {large},
 		"leading repeated":       {unclosed, badTag, badTag, badTag, nested},
 		"leading repeated stop":  {unclosed, badTag, badTag, badTag, nested},
 		"leading eighth":         {unclosed, badTag},
@@ -63,6 +69,7 @@ func TestMixedReplan(t *testing.T) {
 		{"leading unsafe", unclosed, open + write + closeTag, 4, false},
 		{"leading stop", unclosed, "STOP", 4, false},
 		{"leading transcript", unclosed, single, 3, false},
+		{"large write batch", large, single, 2, true},
 		{"late native activity", broken, single, 2, true},
 		{"late native permission", broken, single, 1, false},
 		{"second parameter", broken, single, 2, true},
@@ -119,7 +126,16 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
 			}
-			if retries := intermediate[tc.name]; len(retries) > 0 {
+			if tc.name == "large write batch" {
+				script := strings.Replace(fakeACPAgy, `if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then`, `if false; then`, 1)
+				script = strings.Replace(script, `      first_reply_sent=1`, `      first_reply_sent=1
+      case "$line" in *one*next*action*) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;; *) ACP_TEST_REPLY_JSON=$ACP_FRAME_0 ;; esac`, 1)
+				raw, _ := json.Marshal(large)
+				t.Setenv("ACP_FRAME_0", string(raw))
+				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			} else if retries := intermediate[tc.name]; len(retries) > 0 {
 				var cases strings.Builder
 				cases.WriteString("case \"$round\" in\n")
 				for i, frame := range retries {
@@ -175,8 +191,8 @@ func TestMixedReplan(t *testing.T) {
 				}
 			}
 			prefix := "Checking.\n"
-			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native")
-			lateNative := strings.HasPrefix(tc.name, "late native")
+			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
+			lateNative := strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
 			if leading {
 				prefix = ""
 			}
@@ -219,7 +235,7 @@ func TestMixedReplan(t *testing.T) {
 			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
 				t.Fatal("schema-specific correction missing")
 			}
-			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) {
+			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) || tc.name == "large write batch" && strings.Contains(s, "large") {
 				t.Fatal("rejected content escaped")
 			}
 			if tc.success {

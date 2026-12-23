@@ -60,6 +60,12 @@ func retryableInspectionFrame(frame string) bool {
 
 // Without a verifiable reference, a fresh request may inspect state but must
 // never substitute a new write, command, or delegation for a rejected batch.
+// Large malformed batches are brittle to regenerate byte-for-byte. Discard
+// rather than repeatedly asking the model to reconstruct every action.
+func malformedBatchNeedsReplan(frame string) bool {
+	return isReplanCandidate(frame) && strings.Count(frame, "<invoke ") > 8
+}
+
 func replanTools(tools []json.RawMessage) []string {
 	var allowed []string
 	for _, name := range toolNamesFromSpecs(tools) {
