@@ -8,6 +8,7 @@ import (
 
 // Keep only activity counts, never tool payloads or reasoning text.
 type acpCompletion struct {
+	unsupportedRequest                        bool
 	stagedReadOnly                            bool
 	stagedRead                                bool // The staged prompt file was read to completion at least once.
 	stop                                      string
@@ -22,13 +23,15 @@ func (c *acpCompletion) observe(u acpUpdate) {
 		c.calls++
 	case "tool_call_update":
 		c.updates++
+	case "unsupported_agent_request":
+		c.unsupportedRequest = true
 	case "session/request_permission":
 		c.permissions++
 	}
 }
 
 func (c acpCompletion) canContinue() bool {
-	return c.stop == "end_turn" && c.calls == 0 && c.updates == 0 && c.permissions == 0
+	return c.stop == "end_turn" && !c.unsupportedRequest && c.calls == 0 && c.updates == 0 && c.permissions == 0
 }
 
 // Retain only the metadata needed to distinguish a prompt handoff from

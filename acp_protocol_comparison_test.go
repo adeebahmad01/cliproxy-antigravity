@@ -133,9 +133,9 @@ func TestProtocolReplay(t *testing.T) {
 			case "echoed short repeated wrappers":
 				next, _ = json.Marshal(shortConfirm)
 			case "continuation answer":
-				next, _ = json.Marshal("The existing records show `three`")
+				next, _ = json.Marshal("{\"status\":\"complete\",\"findings\":[\"The existing records show `three`\"]}")
 			case "continuation names a setting":
-				next, _ = json.Marshal("Set `parallel_tool_calls: false` first")
+				next, _ = json.Marshal("{\"status\":\"complete\",\"findings\":[\"Set `parallel_tool_calls: false` first\"]}")
 			case "self-corrected altered":
 				next, _ = json.Marshal(strings.Replace(xmlGood, "two", "different", 1))
 			case "continuation markup":

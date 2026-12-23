@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -47,7 +48,7 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 // Without a trustworthy reference batch, a regenerated action cannot be
 // verified. Allow one buffered answer from existing evidence, never tools.
 func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, result agyResult, conv *acpConv, prefix string) (agyResult, *acpConv, error) {
-	const note = `No tool was executed from the rejected batch. Reconsider the original task using only results already received. If you can answer, give the user a substantive plain-text answer without repeating progress. Do not execute actions, request tools, include tool markup, simulate results, or claim unperformed work. If more work requires tools, report what is verified and what remains undone, and ask for the smallest missing input. If there is no supported answer, reply only STOP.`
+	const note = `No tool was executed from the malformed batch. This was a formatting failure, not a permission denial. Preserve all actual permissions and restrictions. This is a non-interactive handoff. Return only JSON: {"status":"blocked","findings":["verified fact","work remaining"]}. Use status "complete" only if the original assignment is already complete from existing evidence. Write one declarative finding per item in the original language, keeping quoted examples intact. Do not address the user, ask questions, seek permission, execute actions, include tool markup or claim unperformed work. If there are no verified findings, use an empty array and status "blocked".`
 	ctx = opts.recovery.begin(ctx)
 	next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
 	next.Usage.addTurn(result.Usage)
@@ -59,12 +60,17 @@ func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		releaseRejected(opts, session)
 		return agyResult{Usage: next.Usage}, nil, invalidToolCallError()
 	}
+	answer = renderHandoff(answer)
+	if answer == "" || answer == strings.TrimSpace(prefix) {
+		releaseRejected(opts, session)
+		return agyResult{Usage: next.Usage}, nil, invalidToolCallError()
+	}
 	if strings.TrimSpace(prefix) != "" && !strings.HasSuffix(prefix, "\n") {
 		prefix += "\n"
 	}
 	next.Response = prefix + answer
 	opts.recovery.continued = true
-	log.Print("cliproxy-antigravity: ACP recovered with text-only continuation")
+	log.Printf("cliproxy-antigravity: ACP text-only continuation blocked=%t", strings.HasPrefix(strings.ToLower(answer), "blocked:"))
 	return next, session, nil
 }
 
@@ -80,12 +86,76 @@ func releaseRejected(opts agyOptions, conv *acpConv) {
 	closeConvs([]*acpConv{conv})
 }
 
+// Render only declared findings, never free-form fallback prose or extra
+// fields such as requests for approval. Normal assistant output bypasses this.
+func renderHandoff(raw string) string {
+	const blocked = "Blocked: the rejected batch was not sent. The caller must reassess the unfinished work under the original permissions."
+	var report struct {
+		Status   string   `json:"status"`
+		Findings []string `json:"findings"`
+	}
+	if json.Unmarshal([]byte(raw), &report) != nil || (report.Status != "complete" && report.Status != "blocked") {
+		return blocked
+	}
+	var retained []string
+	for _, fact := range report.Findings {
+		fact = strings.TrimSpace(fact)
+		if fact == "" {
+			continue
+		}
+		if !isContinuationAnswer(fact) {
+			return ""
+		}
+		if cut := handoffRequestStart(fact); cut >= 0 {
+			report.Status = "blocked"
+			fact = strings.TrimSpace(fact[:cut])
+		}
+		if fact != "" {
+			retained = append(retained, fact)
+		}
+	}
+	if len(retained) == 0 {
+		return blocked
+	}
+	answer := strings.Join(retained, "\n")
+	if report.Status == "blocked" {
+		return "Blocked: " + answer
+	}
+	return answer
+}
+
+// Defense in depth for requests incorrectly put in a findings item. Mask
+// quoted literals without moving byte offsets, then retain preceding facts.
+var handoffLiteral = regexp.MustCompile("`[^`\\n]*`|\"[^\"\\n]*\"|“[^”\\n]*”|‘[^’\\n]*’|«[^»\\n]*»")
+var handoffRequestPattern = regexp.MustCompile(`(?i)[?？؟]|\b(?:please\s+(?:allow|approve|authori[sz]e|confirm|permit|reply|let me|grant|retry|provide|send)|(?:need|require|await|waiting for)\s+(?:your|user)\s+(?:permission|approval|authori[sz]ation|confirmation|reply|input)|(?:once|when|if) you (?:give|approve|confirm|allow|send|provide)|(?:can|could|would|will) you (?:send|provide|approve|confirm|allow|let|grant)|(?:can|may|should) I (?:continue|proceed|retry|run)|(?:mohon|tolong) (?:izin|konfirmasi|kirim|setujui)|boleh saya)\b|请(?:确认|允许|批准)`)
+
+func handoffRequestStart(fact string) int {
+	plain := handoffLiteral.ReplaceAllStringFunc(fact, func(s string) string { return strings.Repeat(" ", len(s)) })
+	loc := handoffRequestPattern.FindStringIndex(plain)
+	if loc == nil {
+		return -1
+	}
+	start := 0
+	for i, r := range plain[:loc[0]] {
+		switch r {
+		case '\n', '。', '！', '；', ';':
+			start = i + len(string(r))
+		case '.', '!':
+			if i+1 < len(plain) && strings.ContainsRune(" \t\r\n", rune(plain[i+1])) {
+				start = i + 1
+			}
+		}
+	}
+	return start
+}
+
 func isContinuationAnswer(answer string) bool {
 	lower := strings.ToLower(answer)
 	switch lower {
 	case "", "stop", "text":
 		return false
 	}
+
 	// Match markup, not protocol words: a substantive answer may name a client
 	// setting such as parallel_tool_calls.
 	for _, marker := range []string{"invalid client tool call", "invalid_tool_call", "<function_calls", "</function_calls", "```tool_calls", "<invoke", "<parameter", "</invoke", "</parameter", "--- message", "<user_request>"} {
@@ -203,6 +273,9 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, too
 		if expected != nil {
 			note = `No tool was executed. Was the trailing block in your original response a request to the client to perform actions now? For examples, quotations, transcripts, or any uncertainty, reply only TEXT. Only if requesting execution now, return one <function_calls> wrapper containing every original invoke exactly once, followed by one </function_calls>. No repeated wrappers or prose. Use complete parameter tags and preserve every name, value and the original order.`
 		}
+		if opts.recovery != nil {
+			note += ` This is a format check, not a permission denial. Do not ask the user to reply or approve a retry. Respect all actual restrictions and leave authorization to the client.`
+		}
 		attempts = attempt
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
@@ -225,6 +298,15 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, too
 		}
 		reason = "expected_tool_call"
 		calls, valid, err = decodeToolReplyReason(next.Response, tools, &reason)
+		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
+			if fixed, echoed := normalizedMixedTags(next.Response, tools); len(echoed) > 0 {
+				if !sameMixedBatch(expected, echoed) {
+					break
+				}
+				next.Response = fixed
+				calls, valid, err = echoed, true, nil
+			}
+		}
 		if !valid && expected != nil && next.completion.canContinue() {
 			// The exact-match check below still decides; a changed echo stops.
 			if echoed := checkedBatch(strings.TrimSpace(next.Response), tools, true, false); len(echoed) > 0 {

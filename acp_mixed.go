@@ -202,6 +202,14 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			log.Printf("cliproxy-antigravity: requesting mixed boundary confirmation calls=%d", len(calls))
 		}
 	}
+	// Apply the same declared-key normalization used for leading calls, but
+	// only as evidence. Prose-prefixed calls still need exact confirmation.
+	if reason != "" && opts.recovery != nil && !opts.WebSearch && cfg.ACPRepairParameterTags {
+		if _, reference := normalizedMixedTags(block, plan.tools); len(reference) > 0 {
+			calls, reason = reference, ""
+			log.Printf("cliproxy-antigravity: confirming normalized mixed batch calls=%d", len(calls))
+		}
+	}
 	if reason != "" && opts.recovery != nil && !opts.WebSearch {
 		if corrected := selfCorrectedBatch(block, plan.tools); len(corrected) > 0 {
 			log.Printf("cliproxy-antigravity: requesting confirmation of self-corrected batch calls=%d reason=%s tags=%s", len(corrected), reason, protocolTagShape(block))
@@ -216,10 +224,13 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	if reason != "" {
 		log.Printf("cliproxy-antigravity: rejected mixed tool candidate reason=%s tags=%s", reason, protocolTagShape(block))
-		complete := strings.HasPrefix(block, "<function_calls>") && strings.HasSuffix(block, "</function_calls>") && strings.Contains(block, "<invoke ")
-		transcript := strings.Contains(block, "--- message") || strings.Contains(block, "<USER_REQUEST>")
-		if opts.recovery != nil && !opts.WebSearch && complete && !transcript && opts.recovery.permitCorrection(result, reason, true, 1, cfg.ToolCallRepairAttempts, false) {
-			return continueRejectedACP(ctx, cfg, opts, result, conv, prefix)
+		if opts.recovery != nil && !opts.WebSearch && isReplanCandidate(block) && opts.recovery.permitCorrection(result, reason, true, 1, cfg.ToolCallRepairAttempts, false) {
+			if inspections := replanTools(plan.tools); len(inspections) > 0 {
+				return replanMixedACP(ctx, cfg, opts, plan, result, conv, prefix, inspections)
+			}
+			if strings.HasSuffix(block, "</function_calls>") {
+				return continueRejectedACP(ctx, cfg, opts, result, conv, prefix)
+			}
 		}
 		return reject(conv)
 	}
@@ -245,6 +256,22 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 // A damaged opening tag can still carry an explicit key. Match only at a
 // parameter boundary; never infer a key by position or rewrite its value.
 var referenceParameter = regexp.MustCompile(`^<(?:parameter\s+name\s*=\s*([a-zA-Z_][a-zA-Z_0-9.-]*)|name\s*=\s*"([a-zA-Z_][a-zA-Z_0-9.-]*)"|([a-zA-Z_][a-zA-Z_0-9.-]*)"?)\s*>`)
+
+func normalizedMixedTags(frame string, tools []json.RawMessage) (string, []openAIToolCall) {
+	// Never collapse multiple batches or accept a missing wrapper here.
+	if strings.Count(frame, "<function_calls>") != 1 || strings.Count(frame, "</function_calls>") != 1 {
+		return "", nil
+	}
+	fixed, n := repairParameterTags(frame, tools)
+	if n == 0 {
+		return "", nil
+	}
+	calls := checkedInvokeBatch(fixed, tools, false)
+	if len(calls) == 0 || len(calls) != strings.Count(frame, "<invoke ") {
+		return "", nil
+	}
+	return fixed, calls
+}
 
 // Models repeat a damaged parameter tag verbatim when asked to confirm, so a
 // strict-only check rejects every honest confirmation. Accept the same tag

@@ -1,0 +1,203 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMixedReplan(t *testing.T) {
+	const read = `<invoke name="read_file"><parameter name="path">sample.go</parameter></invoke>`
+	const bad = `<invoke name="read_file"><parameter>bad.go</parameter></invoke>`
+	const write = `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter></invoke>`
+	const open = "<function_calls>"
+	const closeTag = "</function_calls>"
+	const broken = open + read + bad + closeTag
+	const outside = open + read + closeTag + bad
+	const single = open + read + closeTag
+	const malformed = open + `<invoke_name>edit</invoke_name><parameter name="change">bad.go</parameter><invoke_calls><invoke></invoke></invoke_calls>` + closeTag
+	const missing = open + `<invoke name="read_file"></invoke>` + closeTag
+	const fence = "```tool_calls\n" + bad + "\n```"
+	pair := open + read + strings.Replace(read, "sample.go", "other.go", 1) + closeTag
+	progress := "Retrying now.\n" + malformed
+	intermediate := map[string][]string{
+		"progress retry":         {progress},
+		"missing required retry": {missing},
+		"wrong type retry":       {strings.Replace(single, "</invoke>", `<parameter name="start_line">true</parameter></invoke>`, 1)},
+		"fenced progress retry":  {"Retrying now.\r\n" + strings.ReplaceAll(fence, "\n", "\r\n")},
+		"valid wrapped progress": {"Retrying now.\n" + strings.Replace(single, "sample.go", "other.go", 1)},
+		"multiple reads retry":   {pair},
+		"fenced retry":           {fence},
+		"consecutive faults":     {progress, missing, pair, fence},
+		"unsafe after retry":     {missing, open + read + write + closeTag},
+		"duplicate after retry":  {fence, open + read + read + closeTag},
+		"quoted retry":           {"Example:\n" + malformed},
+		"fenced transcript":      {fence + echoSuffix},
+		"progress transcript":    {"--- message role=tool ---\n" + malformed},
+		"already sent in pair":   {pair},
+	}
+	for _, tc := range []struct {
+		name, source, reply string
+		prompts             int
+		success             bool
+	}{
+		{"second parameter", broken, single, 2, true},
+		{"damaged inner tags", malformed, single, 2, true},
+		{"unfamiliar inner tags", open + `<unknown>bad.go</unknown>` + closeTag, single, 2, true},
+		{"no closing wrapper", open + `<invoke_name>bad.go`, single, 2, true},
+		{"damaged replan", broken, single, 3, true},
+		{"damaged replan transcript", broken, single, 2, false},
+		{"damaged quoted example", open + `<unknown>bad.go</unknown>` + closeTag + " is an example.", single, 1, false},
+		{"damaged then write", malformed, open + write + closeTag, 2, false},
+		{"damaged transcript", malformed + echoSuffix, single, 1, false},
+		{"empty wrapper", open + closeTag, single, 1, false},
+		{"prose wrapper", open + "bad.go" + closeTag, single, 1, false},
+		{"outside wrapper", outside, single, 2, true},
+		{"new inspection", broken, strings.Replace(single, "sample.go", "other.go", 1), 2, true},
+		{"malformed then clean", broken, single, 3, true},
+		{"duplicate", broken, open + read + read + closeTag, 2, false},
+		{"unexpected write", broken, open + write + closeTag, 2, false},
+		{"progress retry", broken, single, 3, true},
+		{"missing required retry", broken, single, 3, true},
+		{"wrong type retry", broken, single, 3, true},
+		{"fenced progress retry", broken, single, 3, true},
+		{"valid wrapped progress", broken, single, 3, true},
+		{"multiple reads retry", broken, single, 3, true},
+		{"fenced retry", broken, single, 3, true},
+		{"consecutive faults", broken, single, 6, true},
+		{"unsafe after retry", broken, single, 3, false},
+		{"duplicate after retry", broken, single, 3, false},
+		{"quoted retry", broken, single, 2, false},
+		{"fenced transcript", broken, single, 2, false},
+		{"progress transcript", broken, single, 2, false},
+		{"already sent in pair", broken, single, 2, false},
+		{"invalid required until deadline", broken, missing, 3, false},
+		{"transcript", outside + echoSuffix, single, 1, false},
+		{"permission", broken, single, 1, false},
+		{"disabled", broken, single, 1, false},
+		{"cancel", broken, single, 1, false},
+		{"already sent", broken, single, 2, false},
+		{"already sent variant", broken, single, 2, false},
+		{"unsupported native", broken, single, 1, false},
+		{"unsupported during replan", broken, single, 2, false},
+		{"stop", broken, "STOP", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, _, _, path := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "test@example.com")
+			cfg.ACPRecoveryTimeout = 3 * time.Second
+			cfg.ACPDeferStreamStart = true
+			if tc.name == "invalid required until deadline" {
+				cfg.ACPRecoveryTimeout = 500 * time.Millisecond
+			}
+			if tc.name == "consecutive faults" {
+				cfg.ACPRecoveryTimeout = 15 * time.Second
+			}
+			if retries := intermediate[tc.name]; len(retries) > 0 {
+				var cases strings.Builder
+				cases.WriteString("case \"$round\" in\n")
+				for i, frame := range retries {
+					raw, _ := json.Marshal(frame)
+					t.Setenv(fmt.Sprintf("ACP_FRAME_%d", i), string(raw))
+					fmt.Fprintf(&cases, "%d) ACP_TEST_REPLY_JSON=$ACP_FRAME_%d ;;\n", i+1, i)
+				}
+				cases.WriteString("*) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;;\nesac")
+				script := strings.Replace(fakeACPAgy, `ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON`, `round=$((round + 1))`+"\n"+cases.String(), 1)
+				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "permission" {
+				t.Setenv("ACP_EMPTY_EVENT", "session/request_permission")
+			}
+			if tc.name == "disabled" {
+				cfg.ACPRecoveryTimeout = 0
+			}
+			if strings.HasPrefix(tc.name, "unsupported") {
+				guard := "-z"
+				if tc.name == "unsupported during replan" {
+					guard = "-n"
+				}
+				event := `      if [ ` + guard + ` "$first_reply_sent" ]; then
+        printf '{"jsonrpc":"2.0","method":"fs/read_text_file","id":901,"params":{"sessionId":"%s"}}\n' "$sid"
+        IFS= read -r denied || exit 1
+      fi
+`
+				if err := os.WriteFile(cfg.BinaryPath, []byte(strings.Replace(fakeACPAgy, "      first_reply_sent=1", event+"      first_reply_sent=1", 1)), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "malformed then clean" || strings.HasPrefix(tc.name, "damaged replan") {
+				script := strings.Replace(fakeACPAgy, `ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON`, `if [ -z "$once" ]; then once=1; ACP_TEST_REPLY_JSON=$BAD; else ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON; fi`, 1)
+				raw, _ := json.Marshal(open + bad + closeTag)
+				if tc.name == "damaged replan" {
+					raw, _ = json.Marshal(malformed)
+				}
+				if tc.name == "damaged replan transcript" {
+					raw, _ = json.Marshal(open + bad + echoSuffix + closeTag)
+				}
+				t.Setenv("BAD", string(raw))
+				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first, _ := json.Marshal("Checking.\n" + tc.source)
+			reply, _ := json.Marshal(tc.reply)
+			t.Setenv("ACP_TEST_REPLY_JSON", string(first))
+			t.Setenv("ACP_REPAIR_JSON", string(reply))
+			t.Setenv("ACP_EMPTY_USAGE", "1")
+			history := `{"role":"user","content":"inspect"}`
+			if strings.HasPrefix(tc.name, "already sent") {
+				history += `,{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":{"path":"sample.go"}}}]},{"role":"tool","tool_call_id":"a","content":"done"}`
+			}
+			if tc.name == "already sent variant" {
+				history = strings.Replace(history, `"assistant"`, `" Assistant "`, 1)
+			}
+			req := rpcExecutorRequest{StreamID: "replan", Payload: []byte(`{"messages":[` + history + `],"stream_options":{"include_usage":true},"tools":[` + readFileTool + `,` + typedEditTool + `]}`)}
+			emit, done := chatStreamEmitChunk, chatStreamClose
+			defer func() { chatStreamEmitChunk, chatStreamClose = emit, done }()
+			var output strings.Builder
+			var terminal error
+			chatStreamEmitChunk = func(_ string, b []byte) error {
+				if tc.name == "cancel" && len(b) == 0 {
+					return os.ErrClosed
+				}
+				output.Write(b)
+				return nil
+			}
+			chatStreamClose = func(_ string, err error) { terminal = err }
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+			ids, notes := promptSessions(t, path)
+			s := output.String()
+			if len(ids) != tc.prompts {
+				t.Fatalf("prompts %d want %d", len(ids), tc.prompts)
+			}
+			for i := 1; i < len(ids); i++ {
+				if ids[i] != ids[0] || !strings.Contains(notes[i], "one next action") {
+					t.Fatal("lost session or no replan")
+				}
+			}
+			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
+				t.Fatal("schema-specific correction missing")
+			}
+			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != 1 {
+				t.Fatal("rejected content escaped")
+			}
+			if tc.success {
+				if !strings.Contains(s, fmt.Sprintf(`"prompt_tokens":%d`, tc.prompts*10)) {
+					t.Error("missing recovery usage")
+				}
+				if terminal != nil || strings.Count(s, `"name":"read_file"`) != 1 || !strings.Contains(s, `"finish_reason":"tool_calls"`) {
+					t.Fatalf("no continuation: %v", terminal)
+				}
+			} else if strings.Contains(s, `"tool_calls"`) || tc.name != "cancel" && terminal == nil {
+				t.Fatal("unsafe continuation")
+			}
+		})
+	}
+}

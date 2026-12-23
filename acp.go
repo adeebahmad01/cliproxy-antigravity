@@ -861,18 +861,22 @@ func (c *acpClient) dispatch(msg acpMessage) {
 // answerAgentRequest refuses every agent->client request: built-in tool permissions are denied
 // (so agy cannot touch the CLIProxyAPI host) and fs/terminal methods are not offered.
 func (c *acpClient) answerAgentRequest(msg acpMessage) {
-	if msg.Method == "session/request_permission" {
-		var p struct {
-			SessionID string `json:"sessionId"`
-		}
-		if json.Unmarshal(msg.Params, &p) == nil {
-			c.mu.Lock()
-			sink := c.sessions[p.SessionID]
-			c.mu.Unlock()
-			if sink != nil {
-				sink.push(acpUpdate{Kind: msg.Method})
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(msg.Params, &p) == nil && p.SessionID != "" {
+		c.mu.Lock()
+		sink := c.sessions[p.SessionID]
+		c.mu.Unlock()
+		if sink != nil {
+			kind := "unsupported_agent_request"
+			if msg.Method == "session/request_permission" {
+				kind = msg.Method
 			}
+			sink.push(acpUpdate{Kind: kind})
 		}
+	}
+	if msg.Method == "session/request_permission" {
 		outcome := map[string]any{"outcome": acpPermissionCancel}
 		if c.skipPermissions {
 			if id := firstAllowOption(msg.Params); id != "" {
@@ -1648,7 +1652,7 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		if err != nil && cfg.ACPRecoveryTimeout > 0 {
 			result.Usage = usage
 		}
-		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && !reads.unsafe && len(reads.pending) == 0 && completion.permissions == 0 && completion.stop == "end_turn" {
+		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && !reads.unsafe && len(reads.pending) == 0 && !completion.unsupportedRequest && completion.permissions == 0 && completion.stop == "end_turn" {
 			completion.stagedReadOnly = true
 		}
 		if reads := sink.stagedReads; reads != nil && reads.completed > 0 {

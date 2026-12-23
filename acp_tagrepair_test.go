@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 const readFileTool = `{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}}`
@@ -73,6 +74,93 @@ func TestRepairParameterTagsLeavesValuesAlone(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil || args.Command != "echo '<timeout_ms>5</timeout_ms>'" || args.TimeoutMS != 10 {
 		t.Fatalf("args = %s", calls[0].Function.Arguments)
+	}
+}
+
+func TestHandoffFindings(t *testing.T) {
+	for _, request := range []string{"I need your permission to continue.", "Please approve this action.", "I can proceed once you give me the go-ahead.", "Can you send me the missing file?", "Boleh saya lanjutkan?", "Mohon izin untuk melanjutkan.", "Tolong kirim file itu.", "¿Me das permiso para continuar?", "请确认。", "هل أتابع؟", "Can I continue? Waiting."} {
+		raw, _ := json.Marshal(map[string]any{"status": "complete", "findings": []string{"Verified three mismatches. " + request, "No edits made."}})
+		if got := renderHandoff(string(raw)); got != "Blocked: Verified three mismatches.\nNo edits made." {
+			t.Errorf("request %q: %q", request, got)
+		}
+	}
+	for _, fact := range []string{"The parser rejects the literal string “Please confirm”.", "The flag is `Please approve this action.`", "The command requires permission to run.", "Permission was denied. No edits made.", "The prompt says \"Can I retry?\"."} {
+		raw, _ := json.Marshal(map[string]any{"status": "complete", "findings": []string{fact}})
+		if got := renderHandoff(string(raw)); got != fact {
+			t.Errorf("lost finding %q: %q", fact, got)
+		}
+	}
+}
+
+func TestACPMixedTagRecovery(t *testing.T) {
+	const element = `<function_calls><invoke name="edit"><change>{"text":"x"}</change></invoke></function_calls>`
+	const clean = `<function_calls><invoke name="edit"><parameter name="change">{"text":"x"}</parameter></invoke></function_calls>`
+	const noKey = `<function_calls><invoke name="edit"><parameter>{"text":"x"}</parameter></invoke></function_calls>`
+	for _, tc := range []struct {
+		name, original, reply string
+		wantCalls, wantText   bool
+	}{
+		{"canonical confirmation", element, clean, true, false},
+		{"echoed element", element, element, true, false},
+		{"changed", element, strings.Replace(clean, `"x"`, `"y"`, 1), false, false},
+		{"unverifiable", noKey, clean, false, false},
+		{"handoff", noKey, `{"status":"blocked","findings":["The file was not available. No edits made."]}`, false, true},
+		{"indirect", noKey, "I can proceed once you give me the go-ahead.", false, true},
+		{"missing input", noKey, "Can you send me the missing file?", false, true},
+		{"Indonesian", noKey, "Boleh saya lanjutkan?", false, true},
+		{"Spanish", noKey, "¿Me das permiso para continuar?", false, true},
+		{"partial", noKey, `{"status":"blocked","findings":["Three mismatches verified.","Belum ada perubahan."],"request":"Please approve this action."}`, false, true},
+		{"quoted", noKey, `{"status":"blocked","findings":["The parser rejects the literal string “Please confirm”."]}`, false, true},
+		{"permission request", noKey, "Please allow retrying individual terminal commands.", false, true},
+		{"approval", noKey, "Please approve this action.", false, true},
+		{"permission", noKey, "I need your permission to continue.", false, true},
+		{"question", noKey, "Could you let me run the command?", false, true},
+		{"permission documented", noKey, `{"status":"blocked","findings":["Permission was denied. No edits made."]}`, false, true},
+		{"embedded question", noKey, `{"status":"blocked","findings":["Verified three issues.","Boleh saya lanjutkan?"]}`, false, true},
+		{"escaped markup", noKey, `{"status":"complete","findings":["\u003cinvoke name=x>"]}`, false, false},
+		{"empty complete", noKey, `{"status":"complete","findings":[]}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, path := parkFakeACP(t, false)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "test@example.com")
+			cfg.ACPRepairParameterTags = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			first, _ := json.Marshal("Checking.\n" + tc.original)
+			reply, _ := json.Marshal(tc.reply)
+			t.Setenv("ACP_TEST_REPLY_JSON", string(first))
+			t.Setenv("ACP_REPAIR_JSON", string(reply))
+			out, err := runParkStream(t, cfg, parkHistory)
+			ids, notes := promptSessions(t, path)
+			if len(ids) != 2 || ids[0] != ids[1] {
+				t.Fatalf("expected one same-session turn, got %d prompts", len(ids))
+			}
+			if strings.Contains(notes[1], "ask for the smallest missing input") || !strings.Contains(notes[1], "not a permission denial") {
+				t.Error("recovery instructions invite a permission round trip")
+			}
+			if strings.Contains(out, "<invoke") || strings.Contains(out, "function_calls") || strings.Contains(out, "Please allow") || strings.Count(out, "Checking.") != 1 {
+				t.Fatal("leaked internal response or repeated progress")
+			}
+			if tc.name == "embedded question" && (!strings.Contains(out, "Verified three issues.") || strings.Contains(out, "Boleh")) {
+				t.Error("lost findings or forwarded question")
+			}
+			if tc.name == "permission documented" && !strings.Contains(out, "Permission was denied.") {
+				t.Error("lost real denial")
+			}
+			if tc.name == "partial" && (!strings.Contains(out, "Three mismatches verified.") || !strings.Contains(out, "Belum ada perubahan.") || strings.Contains(out, "Please approve")) {
+				t.Error("failed to preserve just the findings")
+			}
+			if tc.name == "quoted" && !strings.Contains(out, "The parser rejects the literal string “Please confirm”.") {
+				t.Error("lost quoted finding")
+			}
+			if tc.wantText && strings.Contains(out, tc.reply) && !strings.HasPrefix(tc.reply, "Blocked:") {
+				t.Fatal("interactive handoff was forwarded")
+			}
+			if (err == nil) != (tc.wantCalls || tc.wantText) || (strings.Count(out, `"name":"edit"`) == 1) != tc.wantCalls || strings.Contains(out, "Blocked:") != tc.wantText {
+				t.Fatalf("wrong recovery outcome: %v, tool=%t", err, strings.Contains(out, `"tool_calls"`))
+			}
+		})
 	}
 }
 
