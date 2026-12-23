@@ -23,7 +23,20 @@ func TestMixedReplan(t *testing.T) {
 	const fence = "```tool_calls\n" + bad + "\n```"
 	pair := open + read + strings.Replace(read, "sample.go", "other.go", 1) + closeTag
 	progress := "Retrying now.\n" + malformed
+	batch := open
+	for i := 1; i <= 7; i++ {
+		batch += strings.Replace(write, "new", fmt.Sprintf("discard%d", i), 1)
+	}
+	unclosed := batch + `<invoke name="edit"><parameter name="change">{</invoke>` + closeTag
+	badTag := batch + strings.Replace(write, "</invoke>", "<content>bad</content></invoke>", 1) + closeTag
+	nested := batch + `<invoke name="edit">` + write + closeTag
 	intermediate := map[string][]string{
+		"leading repeated":       {unclosed, badTag, badTag, badTag, nested},
+		"leading repeated stop":  {unclosed, badTag, badTag, badTag, nested},
+		"leading eighth":         {unclosed, badTag},
+		"leading unsafe":         {unclosed, badTag},
+		"leading stop":           {unclosed, badTag},
+		"leading transcript":     {unclosed, badTag + echoSuffix},
 		"progress retry":         {progress},
 		"missing required retry": {missing},
 		"wrong type retry":       {strings.Replace(single, "</invoke>", `<parameter name="start_line">true</parameter></invoke>`, 1)},
@@ -44,6 +57,12 @@ func TestMixedReplan(t *testing.T) {
 		prompts             int
 		success             bool
 	}{
+		{"leading repeated", unclosed, single, 7, true},
+		{"leading repeated stop", unclosed, "STOP", 7, false},
+		{"leading eighth", unclosed, single, 4, true},
+		{"leading unsafe", unclosed, open + write + closeTag, 4, false},
+		{"leading stop", unclosed, "STOP", 4, false},
+		{"leading transcript", unclosed, single, 3, false},
 		{"second parameter", broken, single, 2, true},
 		{"damaged inner tags", malformed, single, 2, true},
 		{"unfamiliar inner tags", open + `<unknown>bad.go</unknown>` + closeTag, single, 2, true},
@@ -95,7 +114,7 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "invalid required until deadline" {
 				cfg.ACPRecoveryTimeout = 500 * time.Millisecond
 			}
-			if tc.name == "consecutive faults" {
+			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
 			}
 			if retries := intermediate[tc.name]; len(retries) > 0 {
@@ -146,7 +165,12 @@ func TestMixedReplan(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			first, _ := json.Marshal("Checking.\n" + tc.source)
+			prefix := "Checking.\n"
+			leading := strings.HasPrefix(tc.name, "leading ")
+			if leading {
+				prefix = ""
+			}
+			first, _ := json.Marshal(prefix + tc.source)
 			reply, _ := json.Marshal(tc.reply)
 			t.Setenv("ACP_TEST_REPLY_JSON", string(first))
 			t.Setenv("ACP_REPAIR_JSON", string(reply))
@@ -178,18 +202,18 @@ func TestMixedReplan(t *testing.T) {
 				t.Fatalf("prompts %d want %d", len(ids), tc.prompts)
 			}
 			for i := 1; i < len(ids); i++ {
-				if ids[i] != ids[0] || !strings.Contains(notes[i], "one next action") {
+				if ids[i] != ids[0] || strings.Contains(notes[i], "one next action") != (!leading || i >= 3) {
 					t.Fatal("lost session or no replan")
 				}
 			}
 			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
 				t.Fatal("schema-specific correction missing")
 			}
-			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != 1 {
+			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) {
 				t.Fatal("rejected content escaped")
 			}
 			if tc.success {
-				if !strings.Contains(s, fmt.Sprintf(`"prompt_tokens":%d`, tc.prompts*10)) {
+				if !strings.Contains(s, `"prompt_tokens":10,`) {
 					t.Error("missing recovery usage")
 				}
 				if terminal != nil || strings.Count(s, `"name":"read_file"`) != 1 || !strings.Contains(s, `"finish_reason":"tool_calls"`) {

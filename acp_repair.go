@@ -10,12 +10,25 @@ import (
 	"time"
 )
 
-func (u *agyUsage) addTurn(next agyUsage) {
-	u.InputTokens += next.InputTokens
-	u.OutputTokens += next.OutputTokens
-	u.ThinkingTokens += next.ThinkingTokens
-	u.CacheReadTokens += next.CacheReadTokens
-	u.TotalTokens += next.TotalTokens
+// The receiver is the newest turn. A missing usage report must not
+// destroy the last known context or turn cumulative counts into context.
+func (u *agyUsage) addTurn(previous agyUsage) {
+	if previous == (agyUsage{}) {
+		return
+	}
+	if *u == (agyUsage{}) {
+		*u = previous
+		return
+	}
+	if u.latest == nil {
+		latest := *u
+		u.latest = &latest
+	}
+	u.InputTokens += previous.InputTokens
+	u.OutputTokens += previous.OutputTokens
+	u.ThinkingTokens += previous.ThinkingTokens
+	u.CacheReadTokens += previous.CacheReadTokens
+	u.TotalTokens += previous.TotalTokens
 }
 
 // Never replay the transcript or open a fresh session. Buffer the continuation
@@ -168,15 +181,17 @@ func isContinuationAnswer(answer string) bool {
 
 // Keep rejected output inside its ACP session. Buffer correction turns entirely:
 // neither malformed markup nor a prose apology can replace a client tool call.
-func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, tools []json.RawMessage, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
-	return recoverACPBatch(ctx, cfg, opts, tools, result, conv, nil)
+func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
+	return recoverACPBatch(ctx, cfg, opts, plan, result, conv, nil)
 }
 
 // With an expected batch, corrections must match the original mixed reply
 // exactly. Without one, only a rejected leading tool attempt enters recovery.
-func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, tools []json.RawMessage, result agyResult, conv *acpConv, expected []openAIToolCall) (agyResult, *acpConv, error) {
+func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv, expected []openAIToolCall) (agyResult, *acpConv, error) {
+	tools := plan.tools
 	var reason string
-	calls, valid, rejected := decodeToolReplyReason(result.Response, tools, &reason)
+	var position int
+	calls, valid, rejected := decodeToolFrame(result.Response, tools, &reason, &position)
 	if expected != nil {
 		reason, rejected = "confirmation", invalidToolCallError()
 	} else if valid && opts.recovery != nil {
@@ -217,10 +232,18 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, too
 		immediate = 1
 	}
 	attempts := 0
+	stalled := false
 	for {
 		attempt := attempts + 1
 		if !opts.recovery.permitCorrection(previous, reason, retryable, attempt, immediate, opts.WebSearch) {
 			break
+		}
+		// Don't keep regenerating a whole batch when the parser repeatedly
+		// stalls at the same invocation, even if the inner error changes.
+		if stalled && attempt > immediate && expected == nil && opts.recovery != nil && !opts.WebSearch && isReplanCandidate(result.Response) && isReplanCandidate(previous.Response) {
+			if allowed := replanTools(tools); len(allowed) > 0 {
+				return replanMixedACP(ctx, cfg, opts, plan, previous, conv, "", allowed)
+			}
 		}
 		extended := attempt - immediate
 		if extended > 0 {
@@ -290,14 +313,21 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, too
 			return next, session, err
 		}
 		conv = session
-		usage.addTurn(next.Usage)
+		next.Usage.addTurn(usage)
+		usage = next.Usage
 		previous = next
 		if expected != nil && strings.TrimSpace(next.Response) == "TEXT" && next.completion.canContinue() {
 			// A declined confirmation never authorizes releasing the held XML.
 			break
 		}
 		reason = "expected_tool_call"
-		calls, valid, err = decodeToolReplyReason(next.Response, tools, &reason)
+		lastPosition := position
+		position = 0
+		calls, valid, err = decodeToolFrame(next.Response, tools, &reason, &position)
+		stalled = err != nil && position > 1 && position == lastPosition
+		if err == nil {
+			position = 0
+		}
 		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
 			if fixed, echoed := normalizedMixedTags(next.Response, tools); len(echoed) > 0 {
 				if !sameMixedBatch(expected, echoed) {

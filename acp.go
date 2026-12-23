@@ -1328,7 +1328,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			if plan.canRepair != nil && needsACPClassification(result.Response) {
 				result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
 			} else if uncommitted && cfg.ToolCallRepairAttempts > 0 {
-				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)
 			}
 		}
 	}
@@ -1337,6 +1337,9 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			closeConvs([]*acpConv{conv})
 		}
 		return result, nil, opts.recovery.check()
+	}
+	if u := result.Usage; cfg.ACPCacheMetricsFile != "" && u.latest != nil {
+		log.Printf("cliproxy-antigravity: ACP cumulative usage prompt_tokens=%d cached_tokens=%d output_tokens=%d thinking_tokens=%d latest_prompt_tokens=%d", u.InputTokens, u.CacheReadTokens, u.OutputTokens, u.ThinkingTokens, u.latest.InputTokens)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }

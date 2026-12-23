@@ -195,7 +195,7 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	default:
 		return reject(conv)
 	}
-	calls, reason := parseInvokeBatch(body, plan.tools, toolNamesFromSpecs(plan.tools), nil, true)
+	calls, reason := parseInvokeBatch(body, plan.tools, toolNamesFromSpecs(plan.tools), nil, true, nil)
 	if reason == "invalid_parameter_tag" && opts.recovery != nil && !opts.WebSearch {
 		if reference := checkedInvokeBatch(body, plan.tools, true); len(reference) > 0 {
 			calls, reason = reference, ""
@@ -237,7 +237,7 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	if stagedOnly {
 		log.Print("cliproxy-antigravity: confirming mixed batch after staged prompt read")
 	}
-	next, session, err := recoverACPBatch(ctx, cfg, opts, plan.tools, result, conv, calls)
+	next, session, err := recoverACPBatch(ctx, cfg, opts, plan, result, conv, calls)
 	if err != nil {
 		return next, session, err
 	}

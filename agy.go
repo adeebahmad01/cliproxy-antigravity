@@ -22,6 +22,9 @@ import (
 )
 
 type agyUsage struct {
+	// Retain cumulative counters internally, but never present repeated
+	// context from hidden ACP turns as a single prompt to the client.
+	latest          *agyUsage
 	InputTokens     int `json:"input_tokens"`
 	OutputTokens    int `json:"output_tokens"`
 	ThinkingTokens  int `json:"thinking_tokens"`

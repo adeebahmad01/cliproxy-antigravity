@@ -865,6 +865,10 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 }
 
 func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+	return parseToolFrame(response, tools, names, nil)
+}
+
+func parseToolFrame(response string, tools []json.RawMessage, names []string, position *int) ([]openAIToolCall, string) {
 	if len(names) == 0 {
 		return nil, ""
 	}
@@ -872,7 +876,7 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names, nil)
+				return parseInvokeBatch(body, tools, names, nil, false, position)
 			}
 			return nil, "unclosed_wrapper"
 		}
@@ -908,8 +912,12 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 }
 
 func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]openAIToolCall, bool, error) {
+	return decodeToolFrame(response, tools, rejection, nil)
+}
+
+func decodeToolFrame(response string, tools []json.RawMessage, rejection *string, position *int) ([]openAIToolCall, bool, error) {
 	names := toolNamesFromSpecs(tools)
-	calls, reason := parseToolCallsWithReason(response, tools, names)
+	calls, reason := parseToolFrame(response, tools, names, position)
 	if len(calls) > 0 || len(names) == 0 {
 		return calls, len(calls) > 0, nil
 	}
@@ -955,14 +963,14 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 }
 
 func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
-	return parseInvokeBatch(body, tools, names, fixes, false)
+	return parseInvokeBatch(body, tools, names, fixes, false, nil)
 }
 
 // A shorthand tag is evidence for matching a separate, strictly parsed
 // confirmation only. Never enable it for ordinary tool decoding.
 var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)">`)
 
-func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, mixedCandidate bool) ([]openAIToolCall, string) {
+func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, mixedCandidate bool, position *int) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -1003,6 +1011,9 @@ func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixe
 				return nil, "outside_wrapper"
 			}
 			lastOpen = false
+		}
+		if position != nil {
+			*position = len(calls) + 1
 		}
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
@@ -1409,6 +1420,9 @@ func makeChatCompletion(requestedModel string, tools []json.RawMessage, result a
 }
 
 func openAIUsage(usage agyUsage) map[string]any {
+	if usage.latest != nil {
+		usage = *usage.latest
+	}
 	total := usage.TotalTokens
 	if total == 0 {
 		total = usage.InputTokens + usage.OutputTokens

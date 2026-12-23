@@ -34,7 +34,7 @@ func TestACPRepairLifecycle(t *testing.T) {
 				}
 				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 				defer cancel()
-				_, _, e = repairACPToolCall(ctx, cfg, opts, plan.tools, agyResult{Response: malformedEditCall}, conv)
+				_, _, e = repairACPToolCall(ctx, cfg, opts, plan, agyResult{Response: malformedEditCall}, conv)
 				pe := asPluginError(e)
 				if pe.Code != "agy_timeout" || pe.HTTPStatus != 504 || !pe.Retryable {
 					t.Fatalf("unexpected timeout: %+v", *pe)
