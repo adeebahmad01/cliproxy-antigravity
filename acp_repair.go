@@ -185,6 +185,16 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, p
 	return recoverACPBatch(ctx, cfg, opts, plan, result, conv, nil)
 }
 
+func toolFailureSignature(reason string, position int, schema bool) string {
+	if reason == "" {
+		return ""
+	}
+	if schema {
+		return fmt.Sprintf("schema:%s:%d", reason, position)
+	}
+	return fmt.Sprintf("%s:%d", reason, position)
+}
+
 // With an expected batch, corrections must match the original mixed reply
 // exactly. Without one, only a rejected leading tool attempt enters recovery.
 func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv, expected []openAIToolCall) (agyResult, *acpConv, error) {
@@ -192,11 +202,14 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	var reason string
 	var position int
 	calls, valid, rejected := decodeToolFrame(result.Response, tools, &reason, &position)
+	schemaRejected := false
 	if expected != nil {
 		reason, rejected = "confirmation", invalidToolCallError()
 	} else if valid && opts.recovery != nil {
-		if reason = acpSchemaRejection(calls, tools); reason != "" {
+		if schemaReason, pos := acpSchemaRejectionAt(calls, tools); schemaReason != "" {
+			reason, position = schemaReason, pos
 			rejected = invalidToolCallError()
+			schemaRejected = true
 		}
 	}
 	if rejected == nil {
@@ -208,13 +221,18 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		}
 	}
 	// Native activity means earlier client actions may already be visible. Never
-	// regenerate this batch; discard it and request only one fresh inspection.
-	if expected == nil && lateInspectionEligible(result, opts.recovery != nil) && !opts.WebSearch && isReplanCandidate(result.Response) {
-		if allowed := replanTools(tools); len(allowed) > 0 {
-			return replanMixedACP(ctx, cfg, opts, plan, result, conv, "", allowed)
+	// regenerate or locally repair this batch; only one fresh inspection is safe.
+	if expected == nil && lateInspectionEligible(result, opts.recovery != nil) {
+		if !opts.WebSearch && isReplanCandidate(result.Response) {
+			if allowed := replanTools(tools); len(allowed) > 0 {
+				return replanMixedACP(ctx, cfg, opts, plan, result, conv, "", allowed)
+			}
 		}
+		releaseRejected(opts, conv)
+		return agyResult{ConversationID: result.ConversationID, Usage: result.Usage}, nil, rejected
 	}
-	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
+	localRepair := result.completion.canContinue()
+	if localRepair && cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := repairJSXReply(result.Response, tools); count > 0 {
 			fixedCalls, _ := parseToolCalls(fixed, tools)
@@ -225,7 +243,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 	}
-	if cfg.ACPRepairParameterTags && expected == nil && ctx.Err() == nil {
+	if localRepair && cfg.ACPRepairParameterTags && expected == nil && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := repairParameterTags(result.Response, tools); count > 0 {
 			fixedCalls, ok := parseToolCalls(fixed, tools)
@@ -245,14 +263,34 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	attempts := 0
 	stalled := false
+	lastFailure := ""
+	markFailure := func(reason string, position int, schema bool) {
+		signature := toolFailureSignature(reason, position, schema)
+		if signature == "" {
+			stalled, lastFailure = false, ""
+			return
+		}
+		if signature == lastFailure {
+			if !stalled && attempts >= immediate {
+				log.Printf("cliproxy-antigravity: ACP tool repair stalled reason=%s", reason)
+			}
+			stalled = true
+		} else {
+			stalled = false
+		}
+		lastFailure = signature
+	}
+	if rejected != nil {
+		markFailure(reason, position, schemaRejected)
+	}
 	for {
 		attempt := attempts + 1
 		if !opts.recovery.permitCorrection(previous, reason, retryable, attempt, immediate, opts.WebSearch) {
 			break
 		}
-		// Don't keep regenerating a whole batch when the parser repeatedly
-		// stalls at the same invocation, even if the inner error changes.
-		if stalled && attempt > immediate && expected == nil && opts.recovery != nil && !opts.WebSearch && isReplanCandidate(result.Response) && isReplanCandidate(previous.Response) {
+		// After the immediate repair budget, discard a still-invalid batch and ask
+		// for one safe read-only inspection instead of burning extended repairs.
+		if attempt > immediate && expected == nil && opts.recovery != nil && !opts.WebSearch && isReplanCandidate(result.Response) && isReplanCandidate(previous.Response) {
 			if allowed := replanTools(tools); len(allowed) > 0 {
 				return replanMixedACP(ctx, cfg, opts, plan, previous, conv, "", allowed)
 			}
@@ -332,11 +370,9 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			// A declined confirmation never authorizes releasing the held XML.
 			break
 		}
-		lastPosition, lastReason := position, reason
 		reason = "expected_tool_call"
 		position = 0
 		calls, valid, err = decodeToolFrame(next.Response, tools, &reason, &position)
-		stalled = err != nil && position > 0 && position == lastPosition && (position > 1 || reason == lastReason)
 		if err == nil {
 			position = 0
 		}
@@ -357,8 +393,13 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 		retryable = err != nil
+		if err != nil {
+			markFailure(reason, position, false)
+		}
 		if valid && opts.recovery != nil {
-			if reason = acpSchemaRejection(calls, tools); reason != "" {
+			if schemaReason, pos := acpSchemaRejectionAt(calls, tools); schemaReason != "" {
+				reason, position = schemaReason, pos
+				markFailure(reason, position, true)
 				retryable = true
 				continue
 			}

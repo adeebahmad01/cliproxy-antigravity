@@ -7,6 +7,12 @@ import (
 
 // acpSchemaRejection checks already parsed batches for opt-in recovery only.
 func acpSchemaRejection(calls []openAIToolCall, tools []json.RawMessage) string {
+	reason, _ := acpSchemaRejectionAt(calls, tools)
+	return reason
+}
+
+// acpSchemaRejectionAt also reports the 1-based position of the failing call.
+func acpSchemaRejectionAt(calls []openAIToolCall, tools []json.RawMessage) (string, int) {
 	type parameters struct {
 		Required   []string
 		Properties map[string]json.RawMessage
@@ -23,7 +29,7 @@ func acpSchemaRejection(calls []openAIToolCall, tools []json.RawMessage) string 
 			schemas[tool.Function.Name] = tool.Function.Parameters
 		}
 	}
-	for _, call := range calls {
+	for index, call := range calls {
 		schema, ok := schemas[call.Function.Name]
 		if !ok {
 			continue
@@ -34,16 +40,16 @@ func acpSchemaRejection(calls []openAIToolCall, tools []json.RawMessage) string 
 		}
 		for _, key := range schema.Required {
 			if _, present := args[key]; !present {
-				return "missing_required_parameter"
+				return "missing_required_parameter", index + 1
 			}
 		}
 		for key, value := range args {
 			if property := schema.Properties[key]; property != nil && !acpScalarMatches(property, value) {
-				return "invalid_parameter_type"
+				return "invalid_parameter_type", index + 1
 			}
 		}
 	}
-	return ""
+	return "", 0
 }
 
 func acpScalarMatches(property, value json.RawMessage) bool {

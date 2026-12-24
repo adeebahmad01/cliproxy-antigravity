@@ -10,7 +10,7 @@ import (
 // Damaged parameter openings seen from Gemini. Each still names the argument
 // explicitly; none is accepted by position or for an undeclared key.
 var (
-	unquotedParameterOpen  = regexp.MustCompile(`^<parameter[ \t]+name[ \t]*=[ \t]*"([A-Za-z_][A-Za-z0-9_.-]*)>`)
+	damagedParameterOpen   = regexp.MustCompile(`^<parameter[ \t]+name[ \t]*=[ \t]*(?:"([A-Za-z_][A-Za-z0-9_.-]*)"?|'([A-Za-z_][A-Za-z0-9_.-]*)'?|([A-Za-z_][A-Za-z0-9_.-]*))(?:[ \t]+type[ \t]*=[ \t]*(?:"[^"]*"|'[^']*'|[^\s>]+))*[ \t]*>`)
 	shorthandParameterOpen = regexp.MustCompile(`^<([A-Za-z_][A-Za-z0-9_.-]*)">`)
 	elementParameterOpen   = regexp.MustCompile(`^<([A-Za-z_][A-Za-z0-9_.-]*)>`)
 )
@@ -79,8 +79,14 @@ func repairParameterTags(response string, tools []json.RawMessage) (string, int)
 				continue
 			}
 			key, open, elementClose := "", "", ""
-			if m := unquotedParameterOpen.FindStringSubmatch(rest); m != nil {
-				key, open = m[1], m[0]
+			if m := damagedParameterOpen.FindStringSubmatch(rest); m != nil {
+				for _, candidate := range m[1:4] {
+					if candidate != "" {
+						key = candidate
+						break
+					}
+				}
+				open = m[0]
 			} else if m := shorthandParameterOpen.FindStringSubmatch(rest); m != nil {
 				key, open = m[1], m[0]
 			} else if m := elementParameterOpen.FindStringSubmatch(rest); m != nil {

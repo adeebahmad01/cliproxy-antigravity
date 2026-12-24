@@ -9,9 +9,10 @@ import (
 
 const readFileTool = `{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}},"required":["path"]}}}`
 const terminalTool = `{"type":"function","function":{"name":"terminal","parameters":{"properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}}}}}`
+const stepsTool = `{"type":"function","function":{"name":"steps","parameters":{"properties":{"steps":{"type":"array"}}}}}`
 
 func TestRepairParameterTags(t *testing.T) {
-	tools := []json.RawMessage{json.RawMessage(readFileTool), json.RawMessage(terminalTool)}
+	tools := []json.RawMessage{json.RawMessage(readFileTool), json.RawMessage(terminalTool), json.RawMessage(stepsTool), json.RawMessage(typedEditTool)}
 	const read = `<invoke name="read_file">` + "\n" + `<parameter name="path">README.md</parameter>` + "\n"
 	const second = `<invoke name="read_file">` + "\n" + `<parameter name="path">go.mod</parameter>` + "\n</invoke>\n"
 	for _, tc := range []struct {
@@ -29,6 +30,16 @@ func TestRepairParameterTags(t *testing.T) {
 			[]string{`{"path":"go.mod"}`}},
 		{"element closed by parameter", "<function_calls>\n" + read + "<start_line>1</parameter>\n</invoke>\n</function_calls>",
 			[]string{`{"path":"README.md","start_line":1}`}},
+		{"unquoted name", "<function_calls>\n<invoke name=\"terminal\">\n<parameter name=command>pnpm build</parameter>\n</invoke>\n</function_calls>",
+			[]string{`{"command":"pnpm build"}`}},
+		{"single quoted unclosed name", "<function_calls>\n<invoke name=\"terminal\">\n<parameter name='command>pnpm build</parameter>\n</invoke>\n</function_calls>",
+			[]string{`{"command":"pnpm build"}`}},
+		{"extra type attribute", "<function_calls>\n<invoke name=\"terminal\">\n<parameter name=\"command\" type=\"string\">pnpm build</parameter>\n</invoke>\n</function_calls>",
+			[]string{`{"command":"pnpm build"}`}},
+		{"steps element", "<function_calls>\n<invoke name=\"steps\">\n<steps>[\"one\"]</steps>\n</invoke>\n</function_calls>",
+			[]string{`{"steps":["one"]}`}},
+		{"code-bearing value", "<function_calls>\n<invoke name=\"edit\">\n<change>{\"code\":\"Array<string> PolicyClass typeof\"}</change>\n</invoke>\n</function_calls>",
+			[]string{`{"change":{"code":"Array\u003cstring\u003e PolicyClass typeof"}}`}},
 		// Never guessed.
 		{"undeclared element", "<function_calls>\n" + read + "<offset>1</offset>\n</invoke>\n</function_calls>", nil},
 		{"key of another tool", "<function_calls>\n" + read + "<timeout_ms>1</timeout_ms>\n</invoke>\n</function_calls>", nil},

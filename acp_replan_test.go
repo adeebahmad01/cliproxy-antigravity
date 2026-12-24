@@ -72,6 +72,7 @@ func TestMixedReplan(t *testing.T) {
 		{"leading stop", unclosed, "STOP", 4, false},
 		{"leading transcript", unclosed, single, 3, false},
 		{"large write batch", large, single, 2, true},
+		{"repeated schema", missing, single, 4, true},
 		{"repeated call one", callOne, single, 4, true},
 		{"repeated call one after wrapper", callOneUnclosed, single, 4, true},
 		{"late native activity", broken, single, 2, true},
@@ -130,13 +131,16 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
 			}
-			if tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" {
+			if tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema" {
 				script := strings.Replace(fakeACPAgy, `if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then`, `if false; then`, 1)
 				script = strings.Replace(script, `      first_reply_sent=1`, `      first_reply_sent=1
       case "$line" in *one*next*action*) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;; *) ACP_TEST_REPLY_JSON=$ACP_FRAME_0 ;; esac`, 1)
 				frame := large
 				if tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" {
 					frame = callOne
+				}
+				if tc.name == "repeated schema" {
+					frame = missing
 				}
 				raw, _ := json.Marshal(frame)
 				t.Setenv("ACP_FRAME_0", string(raw))
@@ -199,7 +203,7 @@ func TestMixedReplan(t *testing.T) {
 				}
 			}
 			prefix := "Checking.\n"
-			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper"
+			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema"
 			lateNative := strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
 			if leading {
 				prefix = ""
