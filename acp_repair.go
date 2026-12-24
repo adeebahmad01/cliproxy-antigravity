@@ -332,11 +332,11 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			// A declined confirmation never authorizes releasing the held XML.
 			break
 		}
+		lastPosition, lastReason := position, reason
 		reason = "expected_tool_call"
-		lastPosition := position
 		position = 0
 		calls, valid, err = decodeToolFrame(next.Response, tools, &reason, &position)
-		stalled = err != nil && position > 1 && position == lastPosition
+		stalled = err != nil && position > 0 && position == lastPosition && (position > 1 || reason == lastReason)
 		if err == nil {
 			position = 0
 		}

@@ -20,6 +20,8 @@ func TestMixedReplan(t *testing.T) {
 	const single = open + read + closeTag
 	const malformed = open + `<invoke_name>edit</invoke_name><parameter name="change">bad.go</parameter><invoke_calls><invoke></invoke></invoke_calls>` + closeTag
 	const missing = open + `<invoke name="read_file"></invoke>` + closeTag
+	const callOne = open + `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter><content>bad</content></invoke>` + closeTag
+	const callOneUnclosed = open + `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter><content>bad</content></invoke>`
 	const fence = "```tool_calls\n" + bad + "\n```"
 	pair := open + read + strings.Replace(read, "sample.go", "other.go", 1) + closeTag
 	progress := "Retrying now.\n" + malformed
@@ -70,6 +72,8 @@ func TestMixedReplan(t *testing.T) {
 		{"leading stop", unclosed, "STOP", 4, false},
 		{"leading transcript", unclosed, single, 3, false},
 		{"large write batch", large, single, 2, true},
+		{"repeated call one", callOne, single, 4, true},
+		{"repeated call one after wrapper", callOneUnclosed, single, 4, true},
 		{"late native activity", broken, single, 2, true},
 		{"late native permission", broken, single, 1, false},
 		{"second parameter", broken, single, 2, true},
@@ -126,11 +130,15 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
 			}
-			if tc.name == "large write batch" {
+			if tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" {
 				script := strings.Replace(fakeACPAgy, `if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then`, `if false; then`, 1)
 				script = strings.Replace(script, `      first_reply_sent=1`, `      first_reply_sent=1
       case "$line" in *one*next*action*) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;; *) ACP_TEST_REPLY_JSON=$ACP_FRAME_0 ;; esac`, 1)
-				raw, _ := json.Marshal(large)
+				frame := large
+				if tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" {
+					frame = callOne
+				}
+				raw, _ := json.Marshal(frame)
 				t.Setenv("ACP_FRAME_0", string(raw))
 				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
 					t.Fatal(err)
@@ -191,7 +199,7 @@ func TestMixedReplan(t *testing.T) {
 				}
 			}
 			prefix := "Checking.\n"
-			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
+			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper"
 			lateNative := strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
 			if leading {
 				prefix = ""
