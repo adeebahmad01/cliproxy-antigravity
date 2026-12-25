@@ -41,6 +41,7 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 		}
 		ctx = opts.recovery.begin(ctx)
 		if err := ctx.Err(); err != nil {
+			rememberClosedConv(conv, "error_reset")
 			closeConvs([]*acpConv{conv})
 			if err == context.Canceled {
 				return result, nil, errACPClientGone
@@ -96,6 +97,7 @@ func releaseRejected(opts agyOptions, conv *acpConv) {
 	if opts.parkConv != nil && opts.parkConv(conv) {
 		return
 	}
+	rememberClosedConv(conv, "error_reset")
 	closeConvs([]*acpConv{conv})
 }
 

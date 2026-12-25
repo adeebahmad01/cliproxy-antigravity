@@ -89,6 +89,43 @@ func TestACPSessionResumesAfterRestart(t *testing.T) {
 	}
 }
 
+func TestACPSessionIndexKeepsInFlightSession(t *testing.T) {
+	cfg, promptLog, resumeLog, index := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	follow, _ := json.Marshal(reply)
+	messages := resumeFirst + `,{"role":"assistant","content":` + string(follow) + `},{"role":"user","content":"which word?"}`
+	next := func() *acpPlan {
+		t.Helper()
+		p, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"messages":[` + messages + `]}`)}, agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.release)
+		return p
+	}
+	// Planning the next turn removes the session from memory while it is in flight.
+	p := next()
+	if p.reuse == nil {
+		t.Fatal("expected reuse before restart")
+	}
+	raw, _ := os.ReadFile(index)
+	var records []acpSessionRecord
+	if err := json.Unmarshal(raw, &records); err != nil || len(records) == 0 {
+		t.Fatalf("in-flight turn removed the retained session from the index: %s", raw)
+	}
+	// A plugin restart during the turn must still resume that session.
+	simulateRestart(t, index)
+	text := runResumeTurn(t, cfg, messages)
+	if strings.Contains(text, "kiwi") {
+		t.Fatal("restarted turn replayed the full transcript")
+	}
+	id, prompt := lastPrompt(t, promptLog)
+	if resumedIDs, _ := os.ReadFile(resumeLog); strings.TrimSpace(string(resumedIDs)) != firstID || id != firstID || strings.Contains(prompt, "kiwi") {
+		t.Fatalf("resumed=%q prompt session=%q text=%q; want session %q", resumedIDs, id, prompt, firstID)
+	}
+}
+
 func TestACPSessionResumesAfterWorkerLoss(t *testing.T) {
 	cfg, promptLog, resumeLog, _ := resumeFakeACP(t)
 	reply := runResumeTurn(t, cfg, resumeFirst)

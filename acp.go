@@ -444,6 +444,7 @@ func evictIdleACPLocked(keep string, max int) []*acpClient {
 	if overflow > len(candidates) {
 		overflow = len(candidates)
 	}
+	workerEvictions.Add(uint64(overflow))
 	for _, c := range candidates[:overflow] {
 		delete(acpPool.clients, c.key)
 		evicted = append(evicted, c)
@@ -1289,6 +1290,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		canReplay = false
 	}
 	if canReplay && ((!emitted && (retryable || (reuse != nil && sessionGone(err)))) || (!opts.WebSearch && opts.recovery.retryIdle(ctx, result, err))) {
+		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
 		ctx = opts.recovery.begin(ctx)
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
@@ -1313,7 +1315,11 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if outcome == "" {
 			outcome = "fresh"
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
+		diag := plan.replay
+		if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
+			diag.Reason = "lookup_miss"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow, diag)
 	}
 	if err == nil && conv != nil {
 		opts.holdForRepair = nil
@@ -1334,6 +1340,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	}
 	if err == nil && opts.recovery != nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
 		if conv != nil {
+			rememberClosedConv(conv, "error_reset")
 			closeConvs([]*acpConv{conv})
 		}
 		return result, nil, opts.recovery.check()
@@ -1385,6 +1392,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		}
 		if err != nil {
 			log.Printf("cliproxy-antigravity: ACP session resume failed; replaying: %v", err)
+			rememberClosedConv(reuse, "session_evicted")
 			c.closeSession(sessionID)
 			// Retryable before any output: the caller replays the full transcript.
 			return agyResult{}, nil, errors.New("session not found: resume failed"), true
@@ -1422,6 +1430,9 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	}
 
 	if err := opts.recovery.check(); err != nil {
+		if plan != nil {
+			rememberClosedConv(plan.reuse, "error_reset")
+		}
 		closeConvs([]*acpConv{{client: c, sessionID: sessionID}})
 		return agyResult{}, nil, err, false
 	}
@@ -1454,9 +1465,20 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		err = errACPClientGone
 	}
 	if err != nil {
+		reason := errorReplayReason(err)
+		closed := reuse
+		if closed == nil && plan != nil {
+			closed = plan.reuse
+		}
+		if closed != nil {
+			rememberClosedConv(closed, reason)
+		} else if plan != nil && !plan.fingerprint.empty() {
+			rememberClosedConv(&acpConv{fingerprint: plan.fingerprint}, reason)
+		}
 		if opts.recovery != nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
 			closeConvs([]*acpConv{{client: c, sessionID: sessionID}})
 		} else {
+			forgetInFlightSession(sessionID)
 			c.closeSession(sessionID)
 		}
 		result.ConversationID = sessionID
@@ -1466,7 +1488,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if opts.holdForRepair != nil {
 		opts.holdForRepair(c)
 	}
-	next := &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage}
+	next := &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage, fingerprint: reuseFingerprint(reuse, plan)}
 	if reuse != nil {
 		// A parked lineage stays parked until a turn succeeds (retainConv clears it).
 		next.parked = reuse.parked

@@ -31,6 +31,9 @@ type acpConv struct {
 	// rejected tool batch; a lineage parks once so a repeating failure starts fresh.
 	note   string
 	parked bool
+	// fingerprint holds short hashes of the transcript that stored this session.
+	// It is used only for replay diagnostics and never contains request content.
+	fingerprint transcriptFingerprint
 }
 
 func (c *acpConv) ttl() time.Duration {
@@ -47,10 +50,13 @@ func (c *acpConv) expired(now time.Time) bool {
 var acpConvs = struct {
 	sync.Mutex
 	m map[string]*acpConv
+	// inFlight maps a session taken for an active turn back to its lookup key.
+	// It stays in the persisted index so a restart during the turn can resume it.
+	inFlight map[*acpConv]string
 	// limit mirrors acp_session_cache_size. It lives under this lock, not configState, so an
 	// insertion and a concurrent change of the limit always agree on the cap.
 	limit int
-}{m: map[string]*acpConv{}, limit: defaultACPSessionCacheSize}
+}{m: map[string]*acpConv{}, inFlight: map[*acpConv]string{}, limit: defaultACPSessionCacheSize}
 
 // sweepConvsLocked removes expired or dead sessions other than keep and returns them for closing.
 // The caller holds acpConvs and closes the returned sessions after unlocking.
@@ -67,6 +73,29 @@ func sweepConvsLocked(keep *acpConv, now time.Time) []*acpConv {
 }
 
 func closeConvs(convs []*acpConv) {
+	forgetConv := false
+	acpConvs.Lock()
+	for _, v := range convs {
+		if v == nil {
+			continue
+		}
+		if _, ok := acpConvs.inFlight[v]; ok {
+			delete(acpConvs.inFlight, v)
+			forgetConv = true
+		}
+		if v.sessionID != "" {
+			for c := range acpConvs.inFlight {
+				if c.sessionID == v.sessionID {
+					delete(acpConvs.inFlight, c)
+					forgetConv = true
+				}
+			}
+		}
+	}
+	acpConvs.Unlock()
+	if forgetConv {
+		persistConvs()
+	}
 	for _, v := range convs {
 		v := v
 		if v == nil || v.client == nil {
@@ -74,6 +103,31 @@ func closeConvs(convs []*acpConv) {
 		}
 		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
 	}
+}
+
+func forgetInFlightSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	removed := false
+	acpConvs.Lock()
+	for c := range acpConvs.inFlight {
+		if c.sessionID == sessionID {
+			delete(acpConvs.inFlight, c)
+			removed = true
+		}
+	}
+	acpConvs.Unlock()
+	if removed {
+		persistConvs()
+	}
+}
+
+func evictionReason(c *acpConv) string {
+	if c != nil && c.client != nil && !c.live() {
+		return "worker_lost"
+	}
+	return "session_evicted"
 }
 
 // takeConv removes the conversation stored under key, so two requests never share a live turn.
@@ -85,16 +139,23 @@ func takeConv(key string) *acpConv {
 	c := acpConvs.m[key]
 	delete(acpConvs.m, key)
 	evict := sweepConvsLocked(nil, now)
-	acpConvs.Unlock()
 	if c != nil && c.expired(now) {
 		evict = append(evict, c)
 		c = nil
 	}
+	if c != nil && (!c.live() && !resumeEnabled()) {
+		evict = append(evict, c)
+		c = nil
+	}
+	if c != nil {
+		acpConvs.inFlight[c] = key
+	}
+	acpConvs.Unlock()
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
+	}
 	closeConvs(evict)
 	persistConvs()
-	if c == nil || (!c.live() && !resumeEnabled()) {
-		return nil
-	}
 	return c
 }
 
@@ -102,15 +163,25 @@ func putConv(key string, c *acpConv) {
 	now := time.Now()
 	c.lastUsed = now
 	var evict []*acpConv
+	var replaced []*acpConv
 	acpConvs.Lock()
 	if old := acpConvs.m[key]; old != nil && old != c {
-		evict = append(evict, old)
+		replaced = append(replaced, old)
+	}
+	for v, k := range acpConvs.inFlight {
+		if v == c || k == key || (c.sessionID != "" && v.sessionID == c.sessionID) {
+			delete(acpConvs.inFlight, v)
+		}
 	}
 	acpConvs.m[key] = c
 	evict = append(evict, sweepConvsLocked(c, now)...)
 	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
 	acpConvs.Unlock()
-	closeConvs(evict)
+	forgetClosedConv(c.fingerprint)
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
+	}
+	closeConvs(append(replaced, evict...))
 	persistConvs()
 }
 
@@ -142,6 +213,9 @@ func setConvCacheSize(limit int) {
 	acpConvs.limit = limit
 	evict := trimConvsLocked(limit)
 	acpConvs.Unlock()
+	for _, v := range evict {
+		rememberClosedConv(v, evictionReason(v))
+	}
 	closeConvs(evict)
 	if len(evict) > 0 {
 		persistConvs()
@@ -150,11 +224,19 @@ func setConvCacheSize(limit int) {
 
 // restoreConv puts an unused conversation back unless a newer entry already replaced key.
 func restoreConv(key string, c *acpConv) {
-	if c == nil || (!c.live() && !resumeEnabled()) {
+	if c == nil {
+		return
+	}
+	if !c.live() && !resumeEnabled() {
+		acpConvs.Lock()
+		delete(acpConvs.inFlight, c)
+		acpConvs.Unlock()
+		persistConvs()
 		return
 	}
 	closeUnused := false
 	acpConvs.Lock()
+	delete(acpConvs.inFlight, c)
 	if existing := acpConvs.m[key]; existing == nil {
 		c.lastUsed = time.Now()
 		acpConvs.m[key] = c
@@ -171,7 +253,11 @@ func restoreConv(key string, c *acpConv) {
 func dropAllConvs() {
 	acpConvs.Lock()
 	acpConvs.m = map[string]*acpConv{}
+	acpConvs.inFlight = map[*acpConv]string{}
 	acpConvs.Unlock()
+	closedConvs.Lock()
+	closedConvs.m = map[string]closedConv{}
+	closedConvs.Unlock()
 	persistConvs()
 }
 
@@ -193,6 +279,8 @@ type acpPlan struct {
 	debug         string
 	cacheMetric   string
 	followupSaved int
+	replay        replayDiagnostic
+	fingerprint   transcriptFingerprint
 	mediaRefs     []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged      []string
@@ -291,11 +379,18 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		}
 		return plan, nil
 	}
+	ensureFingerprint := func() transcriptFingerprint {
+		if plan.fingerprint.empty() {
+			plan.fingerprint = fingerprintTranscript(plan.scope, cfg.AccountHome, cfg.Workdir, opts, plan.tools, chatReq.Messages[:last+1])
+		}
+		return plan.fingerprint
+	}
 	// A turn that ended with an empty reply is kept under the whole submitted transcript, so only an
 	// exact retry of that turn resumes it. Its session already holds the new messages, but they are
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
 	if conv := takeConv(rkey); conv != nil {
+		conv.fingerprint = ensureFingerprint()
 		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 		note := emptyRetryNote
@@ -313,6 +408,9 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	conv := takeConv(key)
 	if conv != nil {
 		plan.cacheMetric = "lookup_reuse"
+		if conv.fingerprint.empty() {
+			conv.fingerprint = ensureFingerprint()
+		}
 	} else {
 		plan.cacheMetric = "full_replay"
 	}
@@ -336,6 +434,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if last > 0 && !strings.EqualFold(strings.TrimSpace(chatReq.Messages[last-1].Role), "assistant") && lastAssistantIndex(chatReq.Messages[:last]) >= 0 && !hasToolCalls(chatReq.Messages[last].ToolCalls) {
 		nkey := retryKey(plan.scope, plan.tools, chatReq.Messages[:last])
 		if conv := takeConv(nkey); conv != nil {
+			conv.fingerprint = ensureFingerprint()
 			plan.cacheMetric = "failure_notice_reuse"
 			convDebug(plan.debug, map[string]any{"event": "lookup-notice", "key": nkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 			if err := plan.planFollowUp(conv, last-1, failedNoticeNote); err != nil {
@@ -345,6 +444,8 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 			return plan, nil
 		}
 	}
+	ensureFingerprint()
+	plan.replay = classifyReplayMiss(plan)
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
 	}
@@ -418,6 +519,8 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		fullPromptStaged := p.reuse == nil && len(p.staged) > 0
 		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 && !fullPromptStaged {
 			key := retryKey(p.scope, p.tools, p.messages)
+			conv.fingerprint = p.fingerprint
+			forgetClosedConv(conv.fingerprint)
 			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": key[:12], "n": len(p.messages)})
 			putConv(key, conv)
 			return
@@ -438,6 +541,8 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
 	key := convKey(p.scope, p.tools, history)
+	conv.fingerprint = fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history)
+	forgetClosedConv(conv.fingerprint)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
 			"scope": p.scope, "msgs": describeMessages(history)})
@@ -465,6 +570,7 @@ func (p *acpPlan) parkFailed(conv *acpConv, emitted string) {
 	last := lastAssistantIndex(p.messages)
 	ok := !conv.parked && conv.live() && last >= 0 && last < len(p.messages)-1 && (len(p.staged) == 0 || p.stagedRead)
 	if !ok {
+		rememberClosedConv(conv, "error_reset")
 		closeConvs([]*acpConv{conv})
 		return
 	}
@@ -479,11 +585,13 @@ func (p *acpPlan) parkFailed(conv *acpConv, emitted string) {
 	if strings.TrimSpace(emitted) == "" {
 		conv.note = failedRetryNote
 		key = retryKey(p.scope, p.tools, p.messages)
+		conv.fingerprint = p.fingerprint
 	} else {
 		conv.note = failedContinueNote
 		content, _ := json.Marshal(emitted)
 		history := append(append([]chatMessage(nil), p.messages...), chatMessage{Role: "assistant", Content: content})
 		key = convKey(p.scope, p.tools, history)
+		conv.fingerprint = fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history)
 	}
 	convDebug(p.debug, map[string]any{"event": "park-failed", "key": key[:12], "n": len(p.messages), "text": emitted != ""})
 	log.Printf("cliproxy-antigravity: parked ACP session after rejected tool batch text=%t", strings.TrimSpace(emitted) != "")

@@ -576,7 +576,8 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	out.stopKeepalive()
 	if kErr := out.keepaliveFailure(); kErr != nil {
 		if conv != nil {
-			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+			rememberClosedConv(conv, "error_reset")
+			closeConvs([]*acpConv{conv})
 		}
 		out.closeError(kErr)
 		return

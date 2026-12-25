@@ -17,12 +17,13 @@ import (
 // The index file mirrors the retained sessions so a plugin restart can do the same.
 
 type acpSessionRecord struct {
-	Key       string        `json:"key"`
-	SessionID string        `json:"session_id"`
-	LastUsed  time.Time     `json:"last_used"`
-	TTL       time.Duration `json:"ttl"`
-	Note      string        `json:"note,omitempty"`
-	Parked    bool          `json:"parked,omitempty"`
+	Key         string                 `json:"key"`
+	SessionID   string                 `json:"session_id"`
+	LastUsed    time.Time              `json:"last_used"`
+	TTL         time.Duration          `json:"ttl"`
+	Note        string                 `json:"note,omitempty"`
+	Parked      bool                   `json:"parked,omitempty"`
+	Fingerprint *transcriptFingerprint `json:"fingerprint,omitempty"`
 }
 
 var convIndex = struct {
@@ -71,7 +72,11 @@ func setConvIndex(path string) {
 			continue
 		}
 		c := &acpConv{sessionID: r.SessionID, lastUsed: r.LastUsed, idleTTL: r.TTL, note: r.Note, parked: r.Parked}
+		if r.Fingerprint != nil {
+			c.fingerprint = *r.Fingerprint
+		}
 		if c.expired(now) {
+			rememberClosedConv(c, "session_evicted")
 			continue
 		}
 		acpConvs.m[r.Key] = c
@@ -113,9 +118,25 @@ func persistConvs() {
 	convIndex.version++
 	version := convIndex.version
 	convIndex.Unlock()
-	records := make([]acpSessionRecord, 0, len(acpConvs.m))
+	records := make([]acpSessionRecord, 0, len(acpConvs.m)+len(acpConvs.inFlight))
+	seen := make(map[string]bool, len(acpConvs.m))
+	record := func(k string, c *acpConv) acpSessionRecord {
+		rec := acpSessionRecord{Key: k, SessionID: c.sessionID, LastUsed: c.lastUsed, TTL: c.ttl(), Note: c.note, Parked: c.parked}
+		if !c.fingerprint.empty() {
+			fp := c.fingerprint
+			rec.Fingerprint = &fp
+		}
+		return rec
+	}
 	for k, c := range acpConvs.m {
-		records = append(records, acpSessionRecord{Key: k, SessionID: c.sessionID, LastUsed: c.lastUsed, TTL: c.ttl(), Note: c.note, Parked: c.parked})
+		records = append(records, record(k, c))
+		seen[k] = true
+	}
+	for c, k := range acpConvs.inFlight {
+		if seen[k] {
+			continue
+		}
+		records = append(records, record(k, c))
 	}
 	acpConvs.Unlock()
 	raw, err := json.Marshal(records)
