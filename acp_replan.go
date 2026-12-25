@@ -70,7 +70,7 @@ func replanTools(tools []json.RawMessage) []string {
 	var allowed []string
 	for _, name := range toolNamesFromSpecs(tools) {
 		switch name {
-		case "read_file", "find_path", "grep", "list_directory", "diagnostics":
+		case "read_file", "search_files", "web_search", "web_extract", "skills_list", "skill_view", "find_path", "grep", "list_directory", "diagnostics":
 			allowed = append(allowed, name)
 		}
 	}
@@ -78,7 +78,7 @@ func replanTools(tools []json.RawMessage) []string {
 }
 
 func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv, prefix string, allowed []string) (agyResult, *acpConv, error) {
-	const instruction = `No tool was executed from the discarded batch. This is a formatting failure, not a permission denial. Continue the original assignment under all its restrictions. Choose one next action independently from the original task and prior results. Inspect only authorized workspace state, never repeat a completed or denied action. Do not use local tools or ask for approval. Return only one complete <function_calls> block with one <invoke> and explicit <parameter name="key">value</parameter> elements. No prose, examples, or simulated results. If no safe inspection remains, reply STOP. Allowed client tools: `
+	const instruction = `No tool was executed from the discarded batch. This is a formatting failure, not a permission denial. Continue the original assignment under all its restrictions. Choose one next action independently from the original task and prior results. Use only the allowed read-only tools to inspect authorized workspace, reference, or web state; never write, execute commands, delegate, or repeat a completed or denied action. Do not use local tools or ask for approval. Return only one complete <function_calls> block with one <invoke> and explicit <parameter name="key">value</parameter> elements. No prose, examples, or simulated results. If no safe read-only action remains, reply STOP. Allowed client tools: `
 	ctx = opts.recovery.begin(ctx)
 	base := instruction + strings.Join(allowed, ", ")
 	note := base

@@ -10,6 +10,7 @@ import (
 )
 
 func TestMixedReplan(t *testing.T) {
+	const webSearchTool = `{"type":"function","function":{"name":"web_search","parameters":{"properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}`
 	const read = `<invoke name="read_file"><parameter name="path">sample.go</parameter></invoke>`
 	const bad = `<invoke name="read_file"><parameter>bad.go</parameter></invoke>`
 	const write = `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter></invoke>`
@@ -18,6 +19,8 @@ func TestMixedReplan(t *testing.T) {
 	const broken = open + read + bad + closeTag
 	const outside = open + read + closeTag + bad
 	const single = open + read + closeTag
+	const search = open + `<invoke name="web_search"><limit>5</limit><parameter name="query">latest</parameter></invoke>` + closeTag
+	const searchReply = open + `<invoke name="web_search"><parameter name="query">latest</parameter><parameter name="limit">5</parameter></invoke>` + closeTag
 	const malformed = open + `<invoke_name>edit</invoke_name><parameter name="change">bad.go</parameter><invoke_calls><invoke></invoke></invoke_calls>` + closeTag
 	const missing = open + `<invoke name="read_file"></invoke>` + closeTag
 	const callOne = open + `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter><content>bad</content></invoke>` + closeTag
@@ -76,6 +79,7 @@ func TestMixedReplan(t *testing.T) {
 		{"repeated call one", callOne, single, 4, true},
 		{"repeated call one after wrapper", callOneUnclosed, single, 4, true},
 		{"late native activity", broken, single, 2, true},
+		{"late native web search", search, searchReply, 2, true},
 		{"late native permission", broken, single, 1, false},
 		{"second parameter", broken, single, 2, true},
 		{"damaged inner tags", malformed, single, 2, true},
@@ -164,7 +168,7 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "permission" || tc.name == "late native permission" {
 				t.Setenv("ACP_EMPTY_EVENT", "session/request_permission")
 			}
-			if tc.name == "late native activity" {
+			if tc.name == "late native activity" || tc.name == "late native web search" {
 				t.Setenv("ACP_EMPTY_EVENT", "tool_call")
 				script := strings.Replace(fakeACPAgy, `      if [ -n "$ACP_EMPTY_EVENT" ]; then`, `      if [ -n "$ACP_EMPTY_EVENT" ] && [ -z "$first_reply_sent" ]; then`, 1)
 				if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
@@ -220,7 +224,7 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "already sent variant" {
 				history = strings.Replace(history, `"assistant"`, `" Assistant "`, 1)
 			}
-			req := rpcExecutorRequest{StreamID: "replan", Payload: []byte(`{"messages":[` + history + `],"stream_options":{"include_usage":true},"tools":[` + readFileTool + `,` + typedEditTool + `]}`)}
+			req := rpcExecutorRequest{StreamID: "replan", Payload: []byte(`{"messages":[` + history + `],"stream_options":{"include_usage":true},"tools":[` + readFileTool + `,` + typedEditTool + `,` + webSearchTool + `]}`)}
 			emit, done := chatStreamEmitChunk, chatStreamClose
 			defer func() { chatStreamEmitChunk, chatStreamClose = emit, done }()
 			var output strings.Builder
@@ -244,6 +248,9 @@ func TestMixedReplan(t *testing.T) {
 					t.Fatal("lost session or no replan")
 				}
 			}
+			if tc.name == "late native web search" && !strings.Contains(notes[1], "web_search") {
+				t.Fatal("replan prompt missing Hermes read-only tool")
+			}
 			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
 				t.Fatal("schema-specific correction missing")
 			}
@@ -254,7 +261,11 @@ func TestMixedReplan(t *testing.T) {
 				if !strings.Contains(s, `"prompt_tokens":10,`) {
 					t.Error("missing recovery usage")
 				}
-				if terminal != nil || strings.Count(s, `"name":"read_file"`) != 1 || !strings.Contains(s, `"finish_reason":"tool_calls"`) {
+				wantTool := `"name":"read_file"`
+				if tc.name == "late native web search" {
+					wantTool = `"name":"web_search"`
+				}
+				if terminal != nil || strings.Count(s, wantTool) != 1 || !strings.Contains(s, `"finish_reason":"tool_calls"`) {
 					t.Fatalf("no continuation: %v", terminal)
 				}
 			} else if strings.Contains(s, `"tool_calls"`) || tc.name != "cancel" && terminal == nil {

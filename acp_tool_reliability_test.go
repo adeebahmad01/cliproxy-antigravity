@@ -136,6 +136,24 @@ func TestSchemaRejectionReportsCallPosition(t *testing.T) {
 	}
 }
 
+func TestReplanToolsIncludesHermesReadOnly(t *testing.T) {
+	var tools []json.RawMessage
+	for _, name := range []string{"read_file", "search_files", "web_search", "web_extract", "skills_list", "skill_view", "find_path", "grep", "list_directory", "diagnostics", "write_file", "patch", "terminal", "skill_manage"} {
+		raw, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{"name": name, "parameters": map[string]any{"properties": map[string]any{}}}})
+		tools = append(tools, raw)
+	}
+	got := replanTools(tools)
+	want := map[string]bool{"read_file": true, "search_files": true, "web_search": true, "web_extract": true, "skills_list": true, "skill_view": true, "find_path": true, "grep": true, "list_directory": true, "diagnostics": true}
+	if len(got) != len(want) {
+		t.Fatalf("replanTools = %v, want %v", got, want)
+	}
+	for _, name := range got {
+		if !want[name] {
+			t.Fatalf("unexpected safe replan tool %q in %v", name, got)
+		}
+	}
+}
+
 func FuzzRepairParameterTags(f *testing.F) {
 	f.Add(`<parameter name="steps">`, `["one"]`, `</parameter>`)
 	f.Add(`<parameter name=steps>`, `["one"]`, `</steps>`)
