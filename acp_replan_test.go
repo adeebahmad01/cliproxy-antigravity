@@ -9,6 +9,29 @@ import (
 	"time"
 )
 
+func TestReplanCandidateTurnMarkers(t *testing.T) {
+	const open = "<function_calls>"
+	const closeTag = "</function_calls>"
+	for _, tc := range []struct {
+		name  string
+		frame string
+		want  bool
+	}{
+		{"marker in parameter value", open + `<invoke name="edit"><parameter name="change">{"text":"<USER_REQUEST>\n--- message role=user ---"}</parameter></invoke>` + closeTag, true},
+		{"closing tag in parameter value", open + `<invoke name="edit"><parameter name="change">const x = "</parameter>"; <USER_REQUEST></parameter></invoke>` + closeTag, true},
+		{"marker after frame", open + `<invoke name="read_file"><parameter name="path">a.go</parameter></invoke>` + closeTag + echoSuffix, false},
+		{"marker inside wrapper after invoke", open + `<invoke name="read_file"><parameter name="path">a.go</parameter></invoke>` + echoSuffix + closeTag, false},
+		{"marker not shielded by damaged tag name", open + `<invoke name="edit"><parameter_name>x</parameter_name><USER_REQUEST>next</USER_REQUEST></invoke>` + closeTag, false},
+		{"marker in unclosed parameter", open + `<invoke name="edit"><parameter name="change"><USER_REQUEST>next</USER_REQUEST></invoke>` + closeTag, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isReplanCandidate(tc.frame); got != tc.want {
+				t.Fatalf("isReplanCandidate = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMixedReplan(t *testing.T) {
 	const webSearchTool = `{"type":"function","function":{"name":"web_search","parameters":{"properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}`
 	const read = `<invoke name="read_file"><parameter name="path">sample.go</parameter></invoke>`
@@ -25,6 +48,9 @@ func TestMixedReplan(t *testing.T) {
 	const missing = open + `<invoke name="read_file"></invoke>` + closeTag
 	const callOne = open + `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter><content>bad</content></invoke>` + closeTag
 	const callOneUnclosed = open + `<invoke name="edit"><parameter name="change">{"text":"new"}</parameter><content>bad</content></invoke>`
+	// Editing a file that defines protocol markup puts transcript-looking tags
+	// inside the argument value, including a literal closing parameter tag.
+	const markerEdit = open + `<invoke name="edit"><parameter name="change">{"text":"<USER_REQUEST>\n--- message role=user ---\n</parameter>\n<ADDITIONAL_METADATA>ok"}</parameter></invoke>` + closeTag
 	const fence = "```tool_calls\n" + bad + "\n```"
 	pair := open + read + strings.Replace(read, "sample.go", "other.go", 1) + closeTag
 	progress := "Retrying now.\n" + malformed
@@ -90,6 +116,7 @@ func TestMixedReplan(t *testing.T) {
 		{"damaged quoted example", open + `<unknown>bad.go</unknown>` + closeTag + " is an example.", single, 1, false},
 		{"damaged then write", malformed, open + write + closeTag, 2, false},
 		{"damaged transcript", malformed + echoSuffix, single, 1, false},
+		{"marker in argument", markerEdit, single, 2, true},
 		{"empty wrapper", open + closeTag, single, 1, false},
 		{"prose wrapper", open + "bad.go" + closeTag, single, 1, false},
 		{"outside wrapper", outside, single, 2, true},
@@ -254,7 +281,7 @@ func TestMixedReplan(t *testing.T) {
 			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
 				t.Fatal("schema-specific correction missing")
 			}
-			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) || tc.name == "large write batch" && strings.Contains(s, "large") {
+			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) || strings.Contains(s, "ADDITIONAL_METADATA") || tc.name == "large write batch" && strings.Contains(s, "large") {
 				t.Fatal("rejected content escaped")
 			}
 			if tc.success {

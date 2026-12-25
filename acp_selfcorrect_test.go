@@ -60,4 +60,10 @@ func TestProtocolTagShape(t *testing.T) {
 	if strings.Contains(got, "secret") {
 		t.Fatal("shape leaked a value")
 	}
+	// A literal closing tag inside a value is data; the value continues to its
+	// structural close and its elements stay out of the shape.
+	got = protocolTagShape("<function_calls><invoke name=\"edit\"><parameter name=\"change\">\"</parameter> <USER_REQUEST>\"</parameter></invoke></function_calls>")
+	if got != "function_calls,invoke,parameter" {
+		t.Fatalf("shape with closing tag in value = %q", got)
+	}
 }

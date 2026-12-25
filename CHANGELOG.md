@@ -19,6 +19,7 @@ All notable changes to this project will be documented here.
 - A text-only recovery answer that names a protocol word in prose (for example the `parallel_tool_calls` setting) is no longer rejected as tool markup.
 - Continue the kept session when a client records the failed turn as its own assistant notice (for example "Your request was not processed") before the next user message, instead of replaying the whole history (`failure_notice_reuse` in cache metrics).
 - Rejected tool batches log their element names (never parameter values) so malformed shapes can be diagnosed.
+- A rejected batch whose argument value contains transcript-looking markup (for example editing a file that defines `<USER_REQUEST>`, `--- message` or literal `</parameter>` text) is treated as argument data and can still be replanned; simulated turns outside parameter values are still rejected without dispatch.
 
 ## [0.17.0] - 2026-12-19
 

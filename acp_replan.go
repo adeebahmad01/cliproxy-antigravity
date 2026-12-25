@@ -8,11 +8,72 @@ import (
 	"strings"
 )
 
+// Tool argument values are arbitrary data, such as source files that define
+// this protocol themselves. Transcript markers inside them are content, not a
+// simulated turn.
+func simulatedTurnMarker(text string) bool {
+	return strings.Contains(text, "--- message") || strings.Contains(text, "<USER_REQUEST>")
+}
+
+func parameterOpenIndex(frame string) int {
+	for start := 0; ; {
+		i := strings.Index(frame[start:], "<parameter")
+		if i < 0 {
+			return -1
+		}
+		at := start + i
+		after := at + len("<parameter")
+		if after == len(frame) || strings.ContainsRune(" \t\r\n>", rune(frame[after])) {
+			return at
+		}
+		start = after
+	}
+}
+
+// parameterValueEnd finds the end of a parameter value whose opening tag has
+// already been consumed. A literal closing tag inside the value is data unless
+// the next token is structural. Without a structural close the remainder stays
+// inspectable so markers cannot hide behind a missing closing tag.
+func parameterValueEnd(body string) int {
+	for search := 0; ; {
+		i := strings.Index(body[search:], "</parameter>")
+		if i < 0 {
+			return -1
+		}
+		at := search + i
+		rest := strings.TrimLeft(body[at+len("</parameter>"):], " \t\r\n")
+		if rest == "" || strings.HasPrefix(rest, "</invoke") || strings.HasPrefix(rest, "<invoke") ||
+			strings.HasPrefix(rest, "<parameter") || strings.HasPrefix(rest, "<function_calls") ||
+			strings.HasPrefix(rest, "</function_calls") {
+			return at + len("</parameter>")
+		}
+		search = at + len("</parameter>")
+	}
+}
+
+func hasSimulatedTurnMarker(frame string) bool {
+	for {
+		open := parameterOpenIndex(frame)
+		if open < 0 {
+			return simulatedTurnMarker(frame)
+		}
+		if simulatedTurnMarker(frame[:open]) {
+			return true
+		}
+		body := frame[open+len("<parameter"):]
+		end := parameterValueEnd(body)
+		if end < 0 {
+			return simulatedTurnMarker(frame[open:])
+		}
+		frame = body[end:]
+	}
+}
+
 // Recognition is deliberately weaker than validation: an unknown inner tag
 // can trigger a new inspection, but the discarded frame is never dispatched.
 func isReplanCandidate(frame string) bool {
 	body, ok := strings.CutPrefix(strings.TrimSpace(frame), "<function_calls>")
-	if !ok || strings.Contains(body, "--- message") || strings.Contains(body, "<USER_REQUEST>") {
+	if !ok || hasSimulatedTurnMarker(body) {
 		return false
 	}
 	// A closed example followed by explanatory prose is not a new task.
@@ -31,7 +92,7 @@ func isReplanCandidate(frame string) bool {
 // Recognize a failed correction without accepting its contents. In particular,
 // stripping progress or a fence here must never make a call executable.
 func retryableInspectionFrame(frame string) bool {
-	if strings.Contains(frame, "--- message") || strings.Contains(frame, "<USER_REQUEST>") {
+	if hasSimulatedTurnMarker(frame) {
 		return false
 	}
 	i := acpToolBoundary(frame)

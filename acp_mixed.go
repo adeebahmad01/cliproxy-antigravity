@@ -395,7 +395,7 @@ func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall 
 		return nil
 	}
 	head := block[:start]
-	if strings.Contains(head, "--- message") || strings.Contains(head, "<USER_REQUEST>") || strings.LastIndex(head, "<parameter") > strings.LastIndex(head, "</parameter>") {
+	if hasSimulatedTurnMarker(head) || strings.LastIndex(head, "<parameter") > strings.LastIndex(head, "</parameter>") {
 		return nil
 	}
 	for rest := head; ; {
@@ -439,7 +439,9 @@ func protocolTagShape(text string) string {
 			names = append(names, name)
 		}
 		if name == "parameter" && opening {
-			if _, rest, ok := strings.Cut(text, "</parameter>"); ok {
+			if end := parameterValueEnd(text); end >= 0 {
+				text = text[end:]
+			} else if _, rest, ok := strings.Cut(text, "</parameter>"); ok {
 				text = rest
 			}
 		}
