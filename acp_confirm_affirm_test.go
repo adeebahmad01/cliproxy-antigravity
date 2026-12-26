@@ -9,6 +9,154 @@ import (
 	"time"
 )
 
+const visionAnalyzeTool = `{"type":"function","function":{"name":"vision_analyze","parameters":{"properties":{"image_url":{"type":"string"},"question":{"type":"string"}},"required":["image_url","question"]}}}`
+
+func writeConfirmFake(t *testing.T, cfg pluginConfig, first, confirmation, affirmation string) {
+	t.Helper()
+	script := strings.Replace(fakeACPAgy, `      if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then
+        ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON
+      fi`, `      if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then
+        case "$line" in
+          *"reply with only YES"*) ACP_TEST_REPLY_JSON=$ACP_AFFIRM_JSON ;;
+          *) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;;
+        esac
+      fi`, 1)
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	raw := func(v string) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	t.Setenv("ACP_TEST_REPLY_JSON", raw(first))
+	t.Setenv("ACP_REPAIR_JSON", raw(confirmation))
+	t.Setenv("ACP_AFFIRM_JSON", raw(affirmation))
+}
+
+// Sanitized shape of the 2026-12-26 11:35 failure: the model restarts a
+// malformed draft with four vision_analyze invokes using element-style
+// argument tags. The trailing batch must be normalized and confirmed, not
+// replanned into an already-requested read_file that stops with HTTP 422.
+func TestACPSelfCorrectedElementTagBatch(t *testing.T) {
+	const draftQuestion = "DRAFT QUESTION MUST NEVER BE DISPATCHED"
+	questions := []string{"Describe image one carefully.", "What is wrong with image two?", "Compare image three dimensions.", "Suggest the fix for image four."}
+	urls := []string{"https://example.test/image-1.png", "https://example.test/image-2.png", "https://example.test/image-3.png", "https://example.test/image-4.png"}
+
+	tailElement := `<function_calls>`
+	tailClean := `<function_calls>`
+	for i := range questions {
+		tailElement += `<invoke name="vision_analyze"><image_url>` + urls[i] + `</image_url><question>` + questions[i] + `</question></invoke>`
+		tailClean += `<invoke name="vision_analyze"><parameter name="image_url">` + urls[i] + `</parameter><parameter name="question">` + questions[i] + `</parameter></invoke>`
+	}
+	tailElement += `</function_calls>`
+	tailClean += `</function_calls>`
+	head := `<function_calls>
+<invoke name="vision_analyze">
+<image_url>https://example.test/image-1.png</image_url>
+<question>` + draftQuestion + `</question>
+</invoke>
+<invoke_analyze>
+</invoke_analyze>
+WHOA stop, I almost slipped a tag again — let's write strictly the 4 ` + "`vision_analyze`" + ` invokes cleanly with zero prose!
+`
+	altered := strings.Replace(tailClean, questions[1], "ALTERED QUESTION", 1)
+	strictDraft := `<function_calls><invoke name="vision_analyze"><parameter name="image_url">` + urls[0] + `</parameter><parameter name="question">` + draftQuestion + `</parameter></invoke></function_calls>Oops.`
+
+	for _, tc := range []struct {
+		name, first, confirmation, affirmation string
+		repairTags                             bool
+		prompts, status                        int
+	}{
+		{"clean confirmation", head + tailElement, tailClean, "YES", true, 2, 200},
+		{"element echo confirmation", head + tailElement, tailElement, "YES", true, 2, 200},
+		{"altered confirmation", head + tailElement, altered, altered, true, 3, 422},
+		{"local repair disabled", head + tailElement, tailClean, "YES", false, 2, 422},
+		{"simulated transcript draft", strings.Replace(head, "WHOA stop", "--- message role=user ---\nWHOA stop", 1) + tailElement, tailClean, "YES", true, 1, 422},
+		{"strict earlier batch", strictDraft + tailElement, tailClean, "YES", true, 2, 422},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, _, _, path := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "vision@example.com")
+			cfg.ACPDeferStreamStart = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			cfg.ACPRepairParameterTags = tc.repairTags
+			writeConfirmFake(t, cfg, tc.first, tc.confirmation, tc.affirmation)
+
+			emit, closeFn := chatStreamEmitChunk, chatStreamClose
+			defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+			var out strings.Builder
+			var terminal error
+			chatStreamEmitChunk = func(_ string, b []byte) error {
+				out.Write(b)
+				return nil
+			}
+			chatStreamClose = func(_ string, e error) { terminal = e }
+			req := rpcExecutorRequest{StreamID: "vision", Payload: []byte(`{"messages":[{"role":"user","content":"inspect images"}],"tools":[` + visionAnalyzeTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+
+			ids, notes := promptSessions(t, path)
+			if len(ids) != tc.prompts {
+				t.Fatalf("prompts=%d, want %d", len(ids), tc.prompts)
+			}
+			for i := 1; i < len(ids); i++ {
+				if ids[i] != ids[0] {
+					t.Fatal("confirmation left the session")
+				}
+			}
+			s := out.String()
+			if strings.Contains(s, draftQuestion) || strings.Contains(s, "WHOA stop") || strings.Contains(s, "invoke_analyze") || strings.Contains(s, "function_calls") {
+				t.Fatal("draft or markup leaked to the client")
+			}
+			var calls []openAIToolCall
+			for _, line := range strings.Split(s, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame struct {
+					Choices []struct {
+						Delta struct {
+							Calls []openAIToolCall `json:"tool_calls"`
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(line[6:]), &frame); err != nil {
+					t.Fatal(err)
+				}
+				for _, ch := range frame.Choices {
+					calls = append(calls, ch.Delta.Calls...)
+				}
+			}
+			if tc.status == 422 {
+				pe := asPluginError(terminal)
+				if terminal == nil || pe == nil || pe.HTTPStatus != 422 || pe.Code != errorCodeRequestScoped || len(calls) != 0 {
+					t.Fatalf("want request-scoped 422 without calls, got %v calls=%d", terminal, len(calls))
+				}
+				return
+			}
+			if terminal != nil {
+				t.Fatal(terminal)
+			}
+			if len(calls) != len(questions) {
+				t.Fatalf("calls=%d, want %d", len(calls), len(questions))
+			}
+			for i, c := range calls {
+				var args struct {
+					ImageURL string `json:"image_url"`
+					Question string `json:"question"`
+				}
+				if c.Function.Name != "vision_analyze" || json.Unmarshal([]byte(c.Function.Arguments), &args) != nil || args.ImageURL != urls[i] || args.Question != questions[i] {
+					t.Fatalf("call %d changed or reordered", i)
+				}
+			}
+			if len(notes) >= 2 && !strings.Contains(notes[1], "Was the trailing block") {
+				t.Fatal("missing confirmation prompt")
+			}
+		})
+	}
+}
+
 // Sanitized shape of the 2026-12-26 10:05 failure: a model self-corrects a
 // malformed draft into a clean trailing terminal batch, then drops three lines
 // from the long command when asked to confirm. The altered command must never

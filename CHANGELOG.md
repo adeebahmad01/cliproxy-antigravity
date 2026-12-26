@@ -13,6 +13,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
+- A self-corrected trailing tool batch that uses explicit element-style arguments (for example `<image_url>`/`<question>` for `vision_analyze`) is normalized locally when `acp_repair_parameter_tags` and stream recovery are enabled, then still requires exact same-session confirmation. The draft and apology are dropped, values are copied byte-for-byte, and simulated drafts or earlier parseable batches stay rejected. This prevents a multi-wrapper mixed reply from exhausting recovery into a 422.
 - A mixed-batch confirmation that parses but changes a parameter value is never executed: with recovery enabled, one same-session follow-up asks the model to reply only YES (confirm the exact original reference batch unchanged) or TEXT (decline). YES dispatches the original reference batch, not the altered reply, so long commands that drift when re-emitted no longer exhaust recovery with a 422.
 - Accept a mixed-batch confirmation that repeats the reference's shorthand parameter tags when it reproduces every action, name and value exactly; models echo the damaged tag on every retry, which previously exhausted recovery.
 - Wait up to 5 seconds before stopping a worker that just finished a turn (shutdown, config reload, eviction): agy persists turns asynchronously, and an early kill made resumed sessions lose most of their cache.

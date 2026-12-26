@@ -215,6 +215,11 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		if corrected := selfCorrectedBatch(block, plan.tools); len(corrected) > 0 {
 			log.Printf("cliproxy-antigravity: requesting confirmation of self-corrected batch calls=%d reason=%s tags=%s", len(corrected), reason, protocolTagShape(block))
 			calls, reason = corrected, ""
+		} else if cfg.ACPRepairParameterTags {
+			if corrected := normalizedSelfCorrectedBatch(block, plan.tools); len(corrected) > 0 {
+				log.Printf("cliproxy-antigravity: requesting confirmation of normalized self-corrected batch calls=%d reason=%s tags=%s", len(corrected), reason, protocolTagShape(block))
+				calls, reason = corrected, ""
+			}
 		}
 	}
 	if reason == "" && duplicateRepairCalls(calls) {
@@ -390,6 +395,18 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 // outside any parameter value, and no earlier batch may parse on its own.
 // The malformed draft and the apology never reach the client.
 func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall {
+	return selfCorrectedBatchMode(block, tools, false)
+}
+
+// With declared element-style arguments and the local tag repair enabled, the
+// strict trailing batch can first be rewritten into canonical parameter tags.
+// Values are copied byte for byte and the repaired batch still needs exact
+// same-session confirmation.
+func normalizedSelfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall {
+	return selfCorrectedBatchMode(block, tools, true)
+}
+
+func selfCorrectedBatchMode(block string, tools []json.RawMessage, repairTags bool) []openAIToolCall {
 	if !strings.HasSuffix(block, "</function_calls>") {
 		return nil
 	}
@@ -416,7 +433,15 @@ func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall 
 		}
 		rest = rest[len("<function_calls>"):]
 	}
-	calls := checkedInvokeBatch(block[start:], tools, false)
+	tail := block[start:]
+	if repairTags {
+		fixed, fixes := repairParameterTags(tail, tools)
+		if fixes == 0 {
+			return nil
+		}
+		tail = fixed
+	}
+	calls := checkedInvokeBatch(tail, tools, false)
 	if len(calls) == 0 || duplicateRepairCalls(calls) || acpSchemaRejection(calls, tools) != "" {
 		return nil
 	}
