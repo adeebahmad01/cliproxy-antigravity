@@ -230,6 +230,14 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	if reason != "" {
 		log.Printf("cliproxy-antigravity: rejected mixed tool candidate reason=%s tags=%s", reason, protocolTagShape(block))
+		// A malformed single leading tool frame with no prose or simulated
+		// markers is a failed call attempt, not a quoted mixed reply. Repair its
+		// markup through the normal leading path instead of read-only replanning.
+		if !lateInspection && !stagedOnly && result.completion.canContinue() && strings.TrimSpace(prefix) == "" &&
+			strings.HasPrefix(block, "<function_calls>") && strings.Count(block, "<function_calls>") == 1 &&
+			!hasSimulatedTurnMarker(block) && opts.recovery != nil && !opts.WebSearch {
+			return repairACPToolCall(ctx, cfg, opts, plan, result, conv)
+		}
 		if lateInspection {
 			if inspections := replanTools(plan.tools); len(inspections) > 0 && isReplanCandidate(block) {
 				return replanMixedACP(ctx, cfg, opts, plan, result, conv, prefix, inspections)

@@ -935,7 +935,7 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 			}
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
-				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest || strings.HasPrefix(rest, "_name")) {
 				if rejection != nil {
 					*rejection = reason
 				}

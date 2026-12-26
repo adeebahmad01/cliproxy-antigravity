@@ -157,6 +157,105 @@ WHOA stop, I almost slipped a tag again — let's write strictly the 4 ` + "`vis
 	}
 }
 
+// Sanitized shape of the 2026-12-26 15:06 failure: a leading tool frame uses
+// `<invoke_name="terminal">`, an element-style `<command>` argument, and no
+// closing wrapper. With recovery enabled it must use the normal leading repair
+// path instead of read-only replanning, which returned HTTP 422.
+func TestACPMalformedInvokeTagLeadingRepair(t *testing.T) {
+	const command = "cd /workspace\necho one\necho two"
+	body := "<function_calls>\n<invoke_name=\"terminal\">\n<command>\n" + command + "\n</command>\n</invoke_name>"
+	repaired := "<function_calls>\n<invoke name=\"terminal\">\n<parameter name=\"command\">\n" + command + "\n</parameter>\n</invoke>\n</function_calls>"
+	for _, tc := range []struct {
+		name, first, reply string
+		prompts, status    int
+		wantRepair         bool
+	}{
+		{"repair malformed invoke tag", body, repaired, 2, 200, true},
+		{"closed wrapper malformed invoke tag", body + "\n</function_calls>", repaired, 2, 200, true},
+		{"repair declined", body, "STOP", 2, 422, true},
+		{"simulated marker blocks repair", "--- message role=user ---\n" + body, repaired, 1, 422, false},
+		{"recovery disabled", body, repaired, 1, 422, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, _, _, path := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "invoke@example.com")
+			cfg.ACPDeferStreamStart = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			if tc.name == "recovery disabled" {
+				cfg.ACPRecoveryTimeout = 0
+			}
+			writeConfirmFake(t, cfg, tc.first, tc.reply, "YES")
+
+			emit, closeFn := chatStreamEmitChunk, chatStreamClose
+			defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+			var out strings.Builder
+			var terminal error
+			chatStreamEmitChunk = func(_ string, b []byte) error {
+				out.Write(b)
+				return nil
+			}
+			chatStreamClose = func(_ string, e error) { terminal = e }
+			req := rpcExecutorRequest{StreamID: "invoke", Payload: []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[` + readFileTool + `,` + terminalTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+
+			ids, notes := promptSessions(t, path)
+			if len(ids) != tc.prompts {
+				t.Fatalf("prompts=%d, want %d", len(ids), tc.prompts)
+			}
+			for i := 1; i < len(ids); i++ {
+				if ids[i] != ids[0] {
+					t.Fatal("repair left the session")
+				}
+			}
+			if tc.wantRepair && len(notes) >= 2 && (!strings.Contains(notes[1], "rejected") || strings.Contains(notes[1], "Allowed client tools")) {
+				t.Fatal("expected leading repair prompt, not read-only replan")
+			}
+			s := out.String()
+			if strings.Contains(s, "invoke_name") || strings.Contains(s, "function_calls") {
+				t.Fatal("malformed markup leaked to the client")
+			}
+			var calls []openAIToolCall
+			for _, line := range strings.Split(s, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame struct {
+					Choices []struct {
+						Delta struct {
+							Calls []openAIToolCall `json:"tool_calls"`
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(line[6:]), &frame); err != nil {
+					t.Fatal(err)
+				}
+				for _, ch := range frame.Choices {
+					calls = append(calls, ch.Delta.Calls...)
+				}
+			}
+			if tc.status == 422 {
+				pe := asPluginError(terminal)
+				if terminal == nil || pe == nil || pe.HTTPStatus != 422 || len(calls) != 0 {
+					t.Fatalf("want 422 without calls, got %v calls=%d", terminal, len(calls))
+				}
+				return
+			}
+			if terminal != nil {
+				t.Fatal(terminal)
+			}
+			if len(calls) != 1 || calls[0].Function.Name != "terminal" {
+				t.Fatalf("calls=%d, want one terminal", len(calls))
+			}
+			var args struct{ Command string }
+			if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Command != command {
+				t.Fatal("repaired command differs")
+			}
+		})
+	}
+}
+
 // Sanitized shape of the 2026-12-26 11:58 failure: inline code in the prose
 // mentions `<parameter name="command">` without a closing tag, then the
 // model writes a clean trailing terminal batch. Prose examples must not look
