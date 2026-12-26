@@ -53,20 +53,20 @@ func TestProtocolReplay(t *testing.T) {
 		{"boundary with whitespace", "Checking.\n", strings.Replace(xmlBad, `</parameter><invoke`, "</parameter>\r\n  <invoke", 1), jsonBad, 2, 200, "repair"},
 		{"trailing newline", "Checking.\n", strings.Replace(xmlBad, "</function_calls>", "\n</function_calls>", 1), jsonBad, 2, 200, "repair"},
 		{"malformed parameter opening", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter name=change>`, 1), jsonBad, 2, 200, "repair"},
-		{"malformed parameter altered", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter name=change>`, 1), jsonBad, 2, 422, "repair"},
+		{"malformed parameter altered", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter name=change>`, 1), jsonBad, 3, 422, "repair"},
 		{"short third tag", "Checking.\n", thirdTag(`<change>`), jsonBad, 2, 200, "repair"},
 		{"missing tag name", "Checking.\n", thirdTag(`<name="change">`), jsonBad, 2, 200, "repair"},
-		{"short changed", "Checking.\n", thirdTag(`<change>`), jsonBad, 2, 422, "repair"},
+		{"short changed", "Checking.\n", thirdTag(`<change>`), jsonBad, 3, 422, "repair"},
 		{"short unknown", "Checking.\n", thirdTag(`<other>`), jsonBad, 2, 422, "repair"},
 		{"multiple short", "Checking.\n", strings.ReplaceAll(xmlGood, `<parameter name="change">`, `<change>`), jsonBad, 2, 200, "repair"},
 		{"retry malformed confirmation", "Checking.\n", thirdTag(`<change>`), jsonBad, 3, 200, "repair"},
 		// Observed in production: the confirmation repeats the reference's
 		// damaged parameter tags verbatim on every retry.
 		{"echoed short confirmation", "Checking.\n", thirdTag(`<change">`), jsonBad, 2, 200, "repair"},
-		{"echoed short altered", "Checking.\n", thirdTag(`<change">`), jsonBad, 2, 422, "repair"},
+		{"echoed short altered", "Checking.\n", thirdTag(`<change">`), jsonBad, 3, 422, "repair"},
 		{"echoed short repeated wrappers", "", shortWrappers, jsonBad, 2, 200, "repair"},
 		{"malformed confirmation", "Checking.\n", xmlBad, jsonBad, 2, 422, "repair"},
-		{"changed correction", "Checking.\n", xmlBad, jsonBad, 2, 422, "repair"},
+		{"changed correction", "Checking.\n", xmlBad, jsonBad, 3, 422, "repair"},
 		{"disabled recovery", "Checking.\n", xmlBad, jsonBad, 1, 422, "repair"},
 		{"two missing closes", "Checking.\n", strings.Replace(xmlBad, "</invoke>", "", 1), jsonBad, 2, 422, "repair"},
 		{"continuation answer", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 200, "repair"},
@@ -79,7 +79,7 @@ func TestProtocolReplay(t *testing.T) {
 		{"example", "Example:\n", xmlBad, jsonBad, 1, 200, "literal"},
 		{"self-corrected batch", "", selfCorrected, jsonBad, 2, 200, "repair"},
 		{"self-corrected after progress", "Checking.\n", selfCorrected, jsonBad, 2, 200, "repair"},
-		{"self-corrected altered", "Checking.\n", selfCorrected, jsonBad, 2, 422, "repair"},
+		{"self-corrected altered", "Checking.\n", selfCorrected, jsonBad, 3, 422, "repair"},
 		{"continuation names a setting", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 200, "repair"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

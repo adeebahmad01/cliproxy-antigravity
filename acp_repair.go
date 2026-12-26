@@ -264,6 +264,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		immediate = 1
 	}
 	attempts := 0
+	confirmMismatch := false
 	stalled := false
 	lastFailure := ""
 	markFailure := func(reason string, position int, schema bool) {
@@ -346,7 +347,11 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 		if expected != nil {
-			note = `No tool was executed. Was the trailing block in your original response a request to the client to perform actions now? For examples, quotations, transcripts, or any uncertainty, reply only TEXT. Only if requesting execution now, return one <function_calls> wrapper containing every original invoke exactly once, followed by one </function_calls>. No repeated wrappers or prose. Use complete parameter tags and preserve every name, value and the original order.`
+			if confirmMismatch {
+				note = `No tool was executed. Your previous reply changed an argument value compared with the trailing block in your original response. Reply only TEXT if that trailing block was an example, quotation, or transcript, if you are unsure, or if you now want different actions. Only if you still request the exact original trailing block to execute now, unchanged, reply with only YES. Do not return tool markup in this reply.`
+			} else {
+				note = `No tool was executed. Was the trailing block in your original response a request to the client to perform actions now? For examples, quotations, transcripts, or any uncertainty, reply only TEXT. Only if requesting execution now, return one <function_calls> wrapper containing every original invoke exactly once, followed by one </function_calls>. No repeated wrappers or prose. Use complete parameter tags and preserve every name, value and the original order.`
+			}
 		}
 		if opts.recovery != nil {
 			note += ` This is a format check, not a permission denial. Do not ask the user to reply or approve a retry. Respect all actual restrictions and leave authorization to the client.`
@@ -368,6 +373,25 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		next.Usage.addTurn(usage)
 		usage = next.Usage
 		previous = next
+		if confirmMismatch {
+			if !next.completion.canContinue() {
+				break
+			}
+			if strings.EqualFold(strings.TrimSpace(next.Response), "YES") {
+				if duplicateRepairCalls(expected) || acpSchemaRejection(expected, tools) != "" {
+					break
+				}
+				next.confirmedReference = true
+				log.Printf("cliproxy-antigravity: ACP confirmation accepted original batch after value mismatch calls=%d", len(expected))
+				return next, conv, nil
+			}
+			if len(confirmedInvokeBatch(strings.TrimSpace(next.Response), tools, expected)) > 0 {
+				log.Printf("cliproxy-antigravity: ACP confirmation reproduced original batch after value mismatch calls=%d", len(expected))
+				return next, conv, nil
+			}
+			log.Print("cliproxy-antigravity: ACP confirmation value mismatch not affirmed")
+			break
+		}
 		if expected != nil && strings.TrimSpace(next.Response) == "TEXT" && next.completion.canContinue() {
 			// A declined confirmation never authorizes releasing the held XML.
 			break
@@ -407,8 +431,19 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 		if valid {
-			if expected != nil && (!next.completion.canContinue() || !sameMixedBatch(expected, calls)) {
-				break
+			if expected != nil {
+				if !next.completion.canContinue() {
+					break
+				}
+				if !sameMixedBatch(expected, calls) {
+					if opts.recovery == nil || opts.recovery.timeout <= 0 || opts.WebSearch {
+						break
+					}
+					confirmMismatch = true
+					retryable = true
+					reason = "confirmation"
+					continue
+				}
 			}
 			if opts.recovery != nil && (!next.completion.canContinue() || duplicateRepairCalls(calls)) {
 				log.Print("cliproxy-antigravity: rejected ambiguous extended tool correction")

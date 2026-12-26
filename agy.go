@@ -57,6 +57,9 @@ type agyResult struct {
 	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
 	completion        acpCompletion
+	// confirmedReference marks an explicit YES that confirms the exact original
+	// reference batch after a drifted confirmation reply.
+	confirmedReference bool
 }
 
 type agyDeniedAction struct {

@@ -144,8 +144,14 @@ func TestACPMixedTagRecovery(t *testing.T) {
 			t.Setenv("ACP_REPAIR_JSON", string(reply))
 			out, err := runParkStream(t, cfg, parkHistory)
 			ids, notes := promptSessions(t, path)
-			if len(ids) != 2 || ids[0] != ids[1] {
-				t.Fatalf("expected one same-session turn, got %d prompts", len(ids))
+			wantPrompts := 2
+			if tc.name == "changed" {
+				wantPrompts = 3
+			}
+			for i := range ids {
+				if len(ids) != wantPrompts || ids[i] != ids[0] {
+					t.Fatalf("expected %d same-session prompt(s), got %d", wantPrompts, len(ids))
+				}
 			}
 			if strings.Contains(notes[1], "ask for the smallest missing input") || !strings.Contains(notes[1], "not a permission denial") {
 				t.Error("recovery instructions invite a permission round trip")

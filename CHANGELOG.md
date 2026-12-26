@@ -13,6 +13,7 @@ All notable changes to this project will be documented here.
 
 ### Fixed
 
+- A mixed-batch confirmation that parses but changes a parameter value is never executed: with recovery enabled, one same-session follow-up asks the model to reply only YES (confirm the exact original reference batch unchanged) or TEXT (decline). YES dispatches the original reference batch, not the altered reply, so long commands that drift when re-emitted no longer exhaust recovery with a 422.
 - Accept a mixed-batch confirmation that repeats the reference's shorthand parameter tags when it reproduces every action, name and value exactly; models echo the damaged tag on every retry, which previously exhausted recovery.
 - Wait up to 5 seconds before stopping a worker that just finished a turn (shutdown, config reload, eviction): agy persists turns asynchronously, and an early kill made resumed sessions lose most of their cache.
 - Recover a self-corrected tool batch: when a model writes a malformed batch (for example a nested `<invoke_calls>` wrapper), apologizes and writes a clean batch at the end of the same reply, the clean batch becomes the reference for the usual same-session confirmation instead of failing the turn with a 422. The draft and the apology are not sent to the client.
@@ -213,7 +214,7 @@ All notable changes to this project will be documented here.
 ### Fixed
 
 - Client-side tool-calling contract (`[SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING]`) is now placed before conversation messages in `buildChatPrompt` so long prompts truncated from the tail do not lose tool definitions (PR #26, contributed by @mengnanquq).
-- Tool-call extraction now scans balanced JSON values instead of stopping at the first ```` ``` ```` fence inside string arguments, unquotes double-encoded JSON string arguments, recovers bare JSON payloads with trailing prose only when `tools[]` are declared, prioritizes leading ```` ```json ```` fences before searching for ```` ```tool_calls ```` markers, and falls back cleanly past empty or unnamed bare JSON arrays (PR #27, contributed by @mengnanquq).
+- Tool-call extraction now scans balanced JSON values instead of stopping at the first ` ``` ` fence inside string arguments, unquotes double-encoded JSON string arguments, recovers bare JSON payloads with trailing prose only when `tools[]` are declared, prioritizes leading ` ```json ` fences before searching for ` ```tool_calls ` markers, and falls back cleanly past empty or unnamed bare JSON arrays (PR #27, contributed by @mengnanquq).
 - Model-emitted tool names now snap strictly onto advertised tools (exact, case-insensitive, explicit alias table, and delimiter-safe namespace matching on `:`, `/`, `.`) while pinning exact tool names in the prompt instruction (PR #30, contributed by @mengnanquq).
 - Model discovery now retains the previous in-memory catalog and an atomic `0600` disk cache under the user cache directory when `agy models` fails, writing the cache only on clean exit (`cmd.Wait() == nil`) (PR #28, contributed by @mengnanquq).
 - Streaming execution now raises the NDJSON `bufio.Scanner` line limit from 8 MiB to 32 MiB and propagates `emit()` and `[DONE]` emission errors through `closePluginStream` instead of reporting false success (PR #29, PR #31, contributed by @mengnanquq).

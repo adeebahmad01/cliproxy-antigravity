@@ -251,6 +251,9 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 
 	result.Usage = next.Usage
 	confirmed := confirmedInvokeBatch(strings.TrimSpace(next.Response), plan.tools, calls)
+	if next.confirmedReference {
+		confirmed = calls
+	}
 	if len(confirmed) == 0 {
 		return reject(session)
 	}
