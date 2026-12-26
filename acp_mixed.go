@@ -436,8 +436,9 @@ func maskCodeSpans(text string) string {
 // A model that notices its own malformed batch often apologizes and writes a
 // clean one in the same reply. That final batch is only a reference for the
 // usual confirmation: it must be the strict, complete tail of the frame, start
-// outside any parameter value, and no earlier batch may parse on its own.
-// The malformed draft and the apology never reach the client.
+// outside any parameter value, and no standalone earlier batch (outside code
+// spans) may parse on its own. The malformed draft and the apology never reach
+// the client.
 func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall {
 	return selfCorrectedBatchMode(block, tools, false)
 }
@@ -463,20 +464,21 @@ func selfCorrectedBatchMode(block string, tools []json.RawMessage, repairTags bo
 	if hasSimulatedTurnMarker(head) || strings.LastIndex(structure, "<parameter") > strings.LastIndex(structure, "</parameter>") {
 		return nil
 	}
-	for rest := head; ; {
-		open := strings.Index(rest, "<function_calls>")
+	for pos := 0; pos < len(structure); {
+		open := strings.Index(structure[pos:], "<function_calls>")
 		if open < 0 {
 			break
 		}
-		rest = rest[open:]
-		end := strings.Index(rest, "</function_calls>")
+		open += pos
+		end := strings.Index(structure[open:], "</function_calls>")
 		if end < 0 {
 			break
 		}
-		if len(checkedInvokeBatch(rest[:end+len("</function_calls>")], tools, false)) > 0 {
+		end += open
+		if len(checkedInvokeBatch(head[open:end+len("</function_calls>")], tools, false)) > 0 {
 			return nil
 		}
-		rest = rest[len("<function_calls>"):]
+		pos = end + len("</function_calls>")
 	}
 	tail := block[start:]
 	if repairTags {

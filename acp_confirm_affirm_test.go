@@ -157,6 +157,83 @@ WHOA stop, I almost slipped a tag again — let's write strictly the 4 ` + "`vis
 	}
 }
 
+const typedWriteFileTool = `{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}`
+
+// Sanitized shape of the 2026-12-26 20:49 failure: an unclosed outer wrapper
+// with a dummy <invoke_calls></invoke_calls> draft, followed by a clean
+// restarted <function_calls> batch. The clean trailing batch is the reference.
+func TestACPRestartedWrapperWithDummyInvokeCalls(t *testing.T) {
+	const path = "/root/.hermes/cache/scratch/model_build.py"
+	const draft = "#!/usr/bin/env python3\nprint('draft')"
+	const script = "#!/usr/bin/env python3\nprint('model')"
+	draftCall := "<function_calls>\n<invoke name=\"write_file\">\n<parameter name=\"path\">" + path + "</parameter>\n<parameter name=\"content\">" + draft + "</parameter>\n</invoke>\n</function_calls>"
+	first := "<function_calls>\n<invoke_calls>\n</invoke_calls>\n" + draftCall + "\n</function_calls>\nWait — I accidentally wrote `<invoke_calls>` instead of `<function_calls>`. Let me write the whole thing again from scratch! Here is the corrected call:\n```\n" + draftCall + "\n```\nNow let me write the complete final call: `<invoke_calls>`.<function_calls>\n<invoke name=\"write_file\">\n<parameter name=\"path\">" + path + "</parameter>\n<parameter name=\"content\">" + script + "</parameter>\n</invoke>\n</function_calls>"
+	confirm := "<function_calls>\n<invoke name=\"write_file\">\n<parameter name=\"path\">" + path + "</parameter>\n<parameter name=\"content\">" + script + "</parameter>\n</invoke>\n</function_calls>"
+	useTempModelCache(t)
+	cfg, _, _, promptLog := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "restarted@example.com")
+	cfg.ACPDeferStreamStart = true
+	cfg.ACPRecoveryTimeout = 5 * time.Second
+	writeConfirmFake(t, cfg, first, confirm, "YES")
+
+	emit, closeFn := chatStreamEmitChunk, chatStreamClose
+	defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+	var out strings.Builder
+	var terminal error
+	chatStreamEmitChunk = func(_ string, b []byte) error {
+		out.Write(b)
+		return nil
+	}
+	chatStreamClose = func(_ string, e error) { terminal = e }
+	req := rpcExecutorRequest{StreamID: "restarted", Payload: []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[` + typedWriteFileTool + `]}`)}
+	executeStreamACP(req, cfg, agyOptions{HasTools: true})
+
+	ids, notes := promptSessions(t, promptLog)
+	if len(ids) != 2 {
+		t.Fatalf("prompts=%d, want 2", len(ids))
+	}
+	if !strings.Contains(notes[1], "Was the trailing block") {
+		t.Fatal("expected confirmation prompt for restarted trailing batch")
+	}
+	if terminal != nil {
+		t.Fatal(terminal)
+	}
+	s := out.String()
+	var calls []openAIToolCall
+	var content strings.Builder
+	for _, line := range strings.Split(s, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var frame struct {
+			Choices []struct {
+				Delta struct {
+					Content string           `json:"content"`
+					Calls   []openAIToolCall `json:"tool_calls"`
+				}
+			}
+		}
+		if err := json.Unmarshal([]byte(line[6:]), &frame); err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range frame.Choices {
+			content.WriteString(ch.Delta.Content)
+			calls = append(calls, ch.Delta.Calls...)
+		}
+	}
+	if len(calls) != 1 || calls[0].Function.Name != "write_file" {
+		t.Fatalf("calls=%d, want one write_file", len(calls))
+	}
+	var args struct{ Path, Content string }
+	if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Path != path || args.Content != script {
+		t.Fatal("write_file arguments differ from the trailing clean batch")
+	}
+	if content.Len() != 0 || strings.Contains(s, "invoke_calls") || strings.Contains(s, "function_calls") {
+		t.Fatal("draft or raw markup leaked")
+	}
+}
+
 // A bare leading <invoke> block without the function_calls wrapper is a
 // malformed leading tool attempt: with recovery it goes through the normal
 // repair path instead of being rejected as a mixed reply or leaked as text.
@@ -387,6 +464,7 @@ func TestACPMalformedInvokeTagLeadingRepair(t *testing.T) {
 	}{
 		{"repair malformed invoke tag", body, repaired, 2, 200, true},
 		{"closed wrapper malformed invoke tag", body + "\n</function_calls>", repaired, 2, 200, true},
+		{"invoke_calls placeholder repaired", "<function_calls>\n<invoke_calls_ignore/>\n<invoke name=\"terminal\">\n<command>\n" + command + "\n</command>\n</invoke>\n</function_calls>", repaired, 2, 200, true},
 		{"repair declined", body, "STOP", 2, 422, true},
 		{"simulated marker blocks repair", "--- message role=user ---\n" + body, repaired, 1, 422, false},
 		{"recovery disabled", body, repaired, 1, 422, false},

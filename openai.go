@@ -937,7 +937,7 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 				}
 			}
 			body = strings.TrimSpace(body)
-			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke && malformedInvokeRest(rest) {
+			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke && (malformedInvokeRest(rest) || !strings.Contains(body, "<function_calls>")) {
 				if rejection != nil {
 					*rejection = reason
 				}
