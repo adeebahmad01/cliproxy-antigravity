@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func resumeFakeACP(t *testing.T) (pluginConfig, string, string, string) {
+	t.Helper()
+	cfg, _, _, promptLog := setupFakeACP(t)
+	dir := filepath.Dir(promptLog)
+	resumeLog := filepath.Join(dir, "resume.log")
+	t.Setenv("ACP_RESUME_LOG", resumeLog)
+	script := strings.Replace(fakeACPAgy, "    session/close)\n", `    session/resume)
+      rsid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$rsid" >> "$ACP_RESUME_LOG"
+      if [ "$ACP_RESUME_FAIL" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$rsid"
+      fi
+      ;;
+    session/close)
+`, 1)
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(dir, "state", "sessions.json")
+	cfg.ACPSessionIndexFile = index
+	setConfig(cfg)
+	t.Cleanup(func() { setConvIndex(""); dropAllConvs() })
+	return cfg, promptLog, resumeLog, index
+}
+
+func runResumeTurn(t *testing.T, cfg pluginConfig, messages string) string {
+	t.Helper()
+	res, _, err := executeNonStreamACP(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"messages":[` + messages + `]}`)}, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Response
+}
+
+// simulateRestart forgets every in-memory session and worker, as a new plugin
+// process would, then loads the index the old process left.
+func simulateRestart(t *testing.T, index string) {
+	t.Helper()
+	closeAllACP()
+	setConvIndex("")
+	dropAllConvs()
+	setConvIndex(index)
+}
+
+func lastPrompt(t *testing.T, path string) (string, string) {
+	t.Helper()
+	ids, texts := promptSessions(t, path)
+	return ids[len(ids)-1], texts[len(texts)-1]
+}
+
+const resumeFirst = `{"role":"user","content":"remember the word kiwi"}`
+
+func TestACPSessionResumesAfterRestart(t *testing.T) {
+	cfg, promptLog, resumeLog, index := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	info, err := os.Stat(index)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("index not private: %v %v", err, info)
+	}
+	raw, _ := os.ReadFile(index)
+	if strings.Contains(string(raw), "kiwi") {
+		t.Fatal("index leaked request content")
+	}
+	simulateRestart(t, index)
+	follow, _ := json.Marshal(reply)
+	runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+	id, text := lastPrompt(t, promptLog)
+	resumed, _ := os.ReadFile(resumeLog)
+	if strings.TrimSpace(string(resumed)) != firstID || id != firstID {
+		t.Fatalf("resumed=%q prompt session=%q; want %q", resumed, id, firstID)
+	}
+	if strings.Contains(text, "kiwi") || !strings.Contains(text, "which word?") {
+		t.Fatalf("resumed session got a replay: %q", text)
+	}
+}
+
+func TestACPSessionIndexKeepsInFlightSession(t *testing.T) {
+	cfg, promptLog, resumeLog, index := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	follow, _ := json.Marshal(reply)
+	messages := resumeFirst + `,{"role":"assistant","content":` + string(follow) + `},{"role":"user","content":"which word?"}`
+	next := func() *acpPlan {
+		t.Helper()
+		p, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"messages":[` + messages + `]}`)}, agyOptions{NativeModel: "gemini-4-hydrogen"}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.release)
+		return p
+	}
+	// Planning the next turn removes the session from memory while it is in flight.
+	p := next()
+	if p.reuse == nil {
+		t.Fatal("expected reuse before restart")
+	}
+	raw, _ := os.ReadFile(index)
+	var records []acpSessionRecord
+	if err := json.Unmarshal(raw, &records); err != nil || len(records) == 0 {
+		t.Fatalf("in-flight turn removed the retained session from the index: %s", raw)
+	}
+	// A plugin restart during the turn must still resume that session.
+	simulateRestart(t, index)
+	text := runResumeTurn(t, cfg, messages)
+	if strings.Contains(text, "kiwi") {
+		t.Fatal("restarted turn replayed the full transcript")
+	}
+	id, prompt := lastPrompt(t, promptLog)
+	if resumedIDs, _ := os.ReadFile(resumeLog); strings.TrimSpace(string(resumedIDs)) != firstID || id != firstID || strings.Contains(prompt, "kiwi") {
+		t.Fatalf("resumed=%q prompt session=%q text=%q; want session %q", resumedIDs, id, prompt, firstID)
+	}
+}
+
+func TestACPSessionResumesAfterWorkerLoss(t *testing.T) {
+	cfg, promptLog, resumeLog, _ := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	closeAllACP() // a config reload or eviction replaces the worker
+	follow, _ := json.Marshal(reply)
+	runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+	id, text := lastPrompt(t, promptLog)
+	if resumed, _ := os.ReadFile(resumeLog); strings.TrimSpace(string(resumed)) != firstID || id != firstID || strings.Contains(text, "kiwi") {
+		t.Fatalf("resumed=%q prompt session=%q text=%q", resumed, id, text)
+	}
+}
+
+func TestACPSessionResumeFailureReplays(t *testing.T) {
+	cfg, promptLog, _, index := resumeFakeACP(t)
+	t.Setenv("ACP_RESUME_FAIL", "1")
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	simulateRestart(t, index)
+	follow, _ := json.Marshal(reply)
+	runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+	// A new fake process numbers sessions from 1 again, so check the content.
+	if _, text := lastPrompt(t, promptLog); !strings.Contains(text, "remember the word kiwi") || !strings.Contains(text, "which word?") {
+		t.Fatalf("want a full replay after a failed resume; got %q", text)
+	}
+	_ = firstID
+}
+
+func TestACPSessionIndexDisabledDropsDeadSessions(t *testing.T) {
+	cfg, promptLog, resumeLog, _ := resumeFakeACP(t)
+	cfg.ACPSessionIndexFile = ""
+	setConfig(cfg)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	firstID, _ := lastPrompt(t, promptLog)
+	closeAllACP()
+	follow, _ := json.Marshal(reply)
+	runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+	resumed, _ := os.ReadFile(resumeLog)
+	if _, text := lastPrompt(t, promptLog); len(resumed) > 0 || !strings.Contains(text, "kiwi") {
+		t.Fatalf("disabled index resumed: %q", resumed)
+	}
+	_ = firstID
+}
+
+func TestACPShutdownWaitsForRecentTurn(t *testing.T) {
+	prev := acpSettleWindow
+	acpSettleWindow = 300 * time.Millisecond
+	t.Cleanup(func() { acpSettleWindow = prev })
+	c := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	c.lastDone.Store(time.Now().UnixNano())
+	start := time.Now()
+	c.shutdownSettled(errors.New("test"))
+	if waited := time.Since(start); waited < 250*time.Millisecond || c.alive() {
+		t.Fatalf("waited %v alive=%t; want the settle window before shutdown", waited, c.alive())
+	}
+	idle := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	idle.lastDone.Store(time.Now().Add(-time.Second).UnixNano())
+	start = time.Now()
+	idle.shutdownSettled(errors.New("test"))
+	if waited := time.Since(start); waited > 100*time.Millisecond || idle.alive() {
+		t.Fatalf("idle worker waited %v", waited)
+	}
+}

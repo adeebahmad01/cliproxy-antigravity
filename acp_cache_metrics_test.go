@@ -28,8 +28,8 @@ func intPointer(v int) *int { return &v }
 
 func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)}, nil)
-	appendACPCacheMetric(path, "retry_full_replay", nil, nil)
+	appendACPCacheMetric(path, "lookup_reuse", &acpCacheMetricsUsage{InputTokens: intPointer(7), CachedReadTokens: intPointer(5)}, nil, replayDiagnostic{})
+	appendACPCacheMetric(path, "retry_full_replay", nil, nil, replayDiagnostic{})
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestAppendACPCacheMetricRecordsSafeTurnUsage(t *testing.T) {
 
 func TestAppendACPCacheMetricTreatsEmptyUsageAsUnavailable(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{}, nil)
+	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{}, nil, replayDiagnostic{})
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestAppendACPCacheMetricTreatsEmptyUsageAsUnavailable(t *testing.T) {
 
 func TestAppendACPCacheMetricTreatsNullTokenCountsAsUnavailable(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0)}, nil)
+	appendACPCacheMetric(path, "fresh", &acpCacheMetricsUsage{InputTokens: intPointer(0)}, nil, replayDiagnostic{})
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +96,7 @@ func TestAppendACPCacheMetricTreatsNullTokenCountsAsUnavailable(t *testing.T) {
 
 func TestAppendACPCacheMetricPreservesReportedZeroUsage(t *testing.T) {
 	path := t.TempDir() + "/metrics.jsonl"
-	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)}, nil)
+	appendACPCacheMetric(path, "full_replay", &acpCacheMetricsUsage{InputTokens: intPointer(0), CachedReadTokens: intPointer(0)}, nil, replayDiagnostic{})
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +200,9 @@ func TestACPRetryFullReplayIsRecorded(t *testing.T) {
 	if metric["cache"] != "retry_full_replay" {
 		t.Fatalf("retry metric = %#v", metric)
 	}
+	if metric["replay_reason"] != "session_evicted" {
+		t.Fatalf("retry replay reason = %#v", metric["replay_reason"])
+	}
 }
 
 func TestMetricsRejectPublicFileAndSymlink(t *testing.T) {
@@ -213,14 +216,14 @@ func TestMetricsRejectPublicFileAndSymlink(t *testing.T) {
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	appendACPCacheMetric(path, "fresh", nil, nil)
+	appendACPCacheMetric(path, "fresh", nil, nil, replayDiagnostic{})
 	if err := os.Chmod(path, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(path, path+".link"); err != nil {
 		t.Fatal(err)
 	}
-	appendACPCacheMetric(path+".link", "fresh", nil, nil)
+	appendACPCacheMetric(path+".link", "fresh", nil, nil, replayDiagnostic{})
 	if b, err := os.ReadFile(path); err != nil || len(b) != 0 {
 		t.Fatalf("unsafe metrics write: %v", err)
 	}

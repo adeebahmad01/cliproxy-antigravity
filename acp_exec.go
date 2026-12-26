@@ -302,19 +302,31 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	}
 	defer plan.release()
 
-	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
-	if err != nil {
-		return agyResult{ConversationID: result.ConversationID}, 0, err
-	}
-	toolCalls, isToolCall, err := decodeToolReply(result.Response, declaredTools(req.Payload))
-	if err != nil {
-		if conv != nil {
-			closeConvs([]*acpConv{conv})
+	var parked *acpConv
+	opts.parkConv = func(c *acpConv) bool {
+		if parked != nil {
+			return false
 		}
-		return result, 0, err
+		parked = c
+		return true
 	}
-	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
-	return result, plan.stagedBytes, nil
+	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
+	if err == nil {
+		toolCalls, isToolCall, toolErr := decodeToolReply(result.Response, declaredTools(req.Payload))
+		if toolErr == nil {
+			if parked != nil {
+				closeConvs([]*acpConv{parked})
+			}
+			plan.retainConv(conv, result.Response, toolCalls, isToolCall)
+			return result, plan.stagedBytes, nil
+		}
+		releaseRejected(opts, conv)
+		err = toolErr
+	} else {
+		result = agyResult{ConversationID: result.ConversationID}
+	}
+	plan.parkFailed(parked, "")
+	return result, 0, err
 }
 
 // Hold only unresolved prefixes of known banners; ordinary warning-led
@@ -434,7 +446,14 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
+	var reasoningGuard acpReasoningGuard
 	onUpdate := func(u acpUpdate) error {
+		if opts.HasTools && u.Kind == "agent_thought_chunk" {
+			u.Text = reasoningGuard.visible(u.Text)
+			if u.Text == "" {
+				return nil
+			}
+		}
 		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.hasSent() {
 			if strings.TrimSpace(u.Text) == "" {
 				if u.Kind == "agent_message_chunk" {
@@ -474,7 +493,14 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		if isToolCallStream || toolDecisionPending {
 			return nil
 		}
-		pending := streamed.String()[emittedLen:]
+		end := streamed.Len()
+		if opts.HasTools {
+			end = mixedTextEnd(streamed.String(), emittedLen)
+			if end == emittedLen {
+				return nil
+			}
+		}
+		pending := streamed.String()[emittedLen:end]
 		if streamHeldForLeadingBanner(streamed.String(), emittedLen) {
 			// Hold leading whitespace and a leading ⚠ banner: upstream failures
 			// are surfaced as an assistant message by agy and must not be
@@ -487,11 +513,52 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			}
 			startKeepalive()
 		}
-		emittedLen = streamed.Len()
+		emittedLen = end
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
+	if cfg.ACPRecoveryTimeout > 0 {
+		opts.recovery = &acpRecovery{timeout: cfg.ACPRecoveryTimeout}
+		defer opts.recovery.close()
+		opts.recovery.probe = func() error {
+			out.mu.Lock()
+			defer out.mu.Unlock()
+			return out.emitChunk(streamID, nil)
+		}
+		opts.recovery.reset = func() bool {
+			if out.hasSent() || emittedLen != 0 || !deferred {
+				return false
+			}
+			streamed.Reset()
+			thoughts.Reset()
+			reasoningGuard = acpReasoningGuard{}
+			graceElapsed = false
+			isToolCallStream = false
+			toolDecisionPending = opts.HasTools
+			return true
+		}
+	}
 	plan.canRepair = func() bool { return emittedLen == 0 }
+	// A rejected batch's idle session waits here until the outcome is known.
+	var parked *acpConv
+	opts.parkConv = func(c *acpConv) bool {
+		if parked != nil {
+			return false
+		}
+		parked = c
+		return true
+	}
+	defer func() {
+		if parked != nil {
+			closeConvs([]*acpConv{parked})
+		}
+	}()
+	parkFailed := func() {
+		if parked != nil {
+			plan.parkFailed(parked, streamed.String()[:emittedLen])
+			parked = nil
+		}
+	}
 	result, conv, err := runACP(
 		acpCtx,
 		cfg,
@@ -509,7 +576,8 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	out.stopKeepalive()
 	if kErr := out.keepaliveFailure(); kErr != nil {
 		if conv != nil {
-			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+			rememberClosedConv(conv, "error_reset")
+			closeConvs([]*acpConv{conv})
 		}
 		out.closeError(kErr)
 		return
@@ -517,22 +585,34 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	if err == errACPClientGone {
 		return
 	}
+	closeFailure := func(failure error) {
+		if opts.recovery != nil && asPluginError(failure).Code == "invalid_tool_call" {
+			// Preserve a real terminal failure without exposing parser details
+			// or marking a healthy credential as unavailable.
+			failure = pError(errorCodeRequestScoped, "Could not safely complete this step. No actions from the rejected batch were sent.", http.StatusUnprocessableEntity)
+		}
+		out.closeError(failure)
+	}
 	if err != nil {
-		out.closeError(err)
+		parkFailed()
+		closeFailure(err)
 		return
 	}
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
-	var toolCalls []openAIToolCall
-	var isToolCall bool
-	if opts.HasTools && emittedLen == 0 {
+	toolCalls := plan.mixedCalls
+	continued := opts.recovery != nil && opts.recovery.continued
+	if len(toolCalls) > 0 || continued {
+		fullResponse = result.Response
+	}
+	isToolCall := len(toolCalls) > 0
+	if opts.HasTools && emittedLen == 0 && !isToolCall {
 		var toolErr error
 		toolCalls, isToolCall, toolErr = decodeToolReply(fullResponse, declaredTools(req.Payload))
 		if toolErr != nil {
-			if conv != nil {
-				closeConvs([]*acpConv{conv})
-			}
-			out.closeError(toolErr)
+			releaseRejected(opts, conv)
+			parkFailed()
+			closeFailure(toolErr)
 			return
 		}
 	}
@@ -552,6 +632,12 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		}
 	}
 	if isToolCall {
+		if len(plan.mixedCalls) > 0 && len(result.Response) > emittedLen {
+			if err := out.emit(map[string]any{"content": result.Response[emittedLen:]}, nil, nil); err != nil {
+				out.closeError(err)
+				return
+			}
+		}
 		if err := out.emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
 			out.closeError(err)
 			return
@@ -571,9 +657,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	// An empty turn can be replaced by a buffered same-session continuation.
+	// Never flush a rejected suffix after a buffered replacement.
 	answer := streamed.String()
-	if emittedLen == 0 && strings.TrimSpace(answer) == "" {
+	if continued || (emittedLen == 0 && strings.TrimSpace(answer) == "") {
 		answer = result.Response
 	}
 	if len(answer) > emittedLen {

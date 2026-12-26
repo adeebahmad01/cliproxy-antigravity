@@ -22,6 +22,9 @@ import (
 )
 
 type agyUsage struct {
+	// Retain cumulative counters internally, but never present repeated
+	// context from hidden ACP turns as a single prompt to the client.
+	latest          *agyUsage
 	InputTokens     int `json:"input_tokens"`
 	OutputTokens    int `json:"output_tokens"`
 	ThinkingTokens  int `json:"thinking_tokens"`
@@ -54,6 +57,9 @@ type agyResult struct {
 	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
 	completion        acpCompletion
+	// confirmedReference marks an explicit YES that confirms the exact original
+	// reference batch after a drifted confirmation reply.
+	confirmedReference bool
 }
 
 type agyDeniedAction struct {
@@ -82,8 +88,10 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	recovery        *acpRecovery
 	onStreamGrace   func() error
-	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
+	holdForRepair   func(*acpClient)    // Called before releasing the successful initial ACP turn.
+	parkConv        func(*acpConv) bool // Takes an idle session whose turn ended in a rejected tool batch.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string
