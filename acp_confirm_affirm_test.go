@@ -157,6 +157,95 @@ WHOA stop, I almost slipped a tag again — let's write strictly the 4 ` + "`vis
 	}
 }
 
+// Sanitized shape of the 2026-12-26 11:58 failure: inline code in the prose
+// mentions `<parameter name="command">` without a closing tag, then the
+// model writes a clean trailing terminal batch. Prose examples must not look
+// like an open parameter and block the self-corrected reference.
+func TestACPSelfCorrectedInlineCodeHead(t *testing.T) {
+	const command = "cat > /tmp/marbot-check.txt <<'EOF'\necho one\necho two\nEOF\ncat /tmp/marbot-check.txt"
+	trailing := "<function_calls>\n<invoke name=\"terminal\">\n<parameter name=\"command\">" + command + "</parameter>\n</invoke>\n</function_calls>"
+	prose := "<function_calls>\n<invoke_calls_noop>\n</invoke_calls_noop>\n</function_calls>\nWait no, don't do that! Let's write a clean `<function_calls>` with `<invoke name=\"terminal\">` and `<parameter name=\"command\">`."
+	altered := strings.Replace(trailing, "\necho two", "", 1)
+	if altered == trailing {
+		t.Fatal("fixture failed to alter the command")
+	}
+	for _, tc := range []struct {
+		name, confirmation, affirmation string
+		prompts, status                 int
+	}{
+		{"clean confirmation", trailing, "YES", 2, 200},
+		{"drifted confirmation affirmed", altered, "YES", 3, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, _, _, path := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "inline@example.com")
+			cfg.ACPDeferStreamStart = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			writeConfirmFake(t, cfg, prose+trailing, tc.confirmation, tc.affirmation)
+
+			emit, closeFn := chatStreamEmitChunk, chatStreamClose
+			defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+			var out strings.Builder
+			var terminal error
+			chatStreamEmitChunk = func(_ string, b []byte) error {
+				out.Write(b)
+				return nil
+			}
+			chatStreamClose = func(_ string, e error) { terminal = e }
+			req := rpcExecutorRequest{StreamID: "inline", Payload: []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[` + terminalTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+
+			ids, notes := promptSessions(t, path)
+			if len(ids) != tc.prompts {
+				t.Fatalf("prompts=%d, want %d", len(ids), tc.prompts)
+			}
+			for i := 1; i < len(ids); i++ {
+				if ids[i] != ids[0] {
+					t.Fatal("confirmation left the session")
+				}
+			}
+			if tc.prompts == 3 && !strings.Contains(notes[2], "reply with only YES") {
+				t.Fatal("missing affirmation prompt")
+			}
+			s := out.String()
+			if terminal != nil {
+				t.Fatal(terminal)
+			}
+			if strings.Contains(s, "invoke_calls_noop") || strings.Contains(s, "Wait no") || strings.Contains(s, "function_calls") {
+				t.Fatal("draft or markup leaked to the client")
+			}
+			var calls []openAIToolCall
+			for _, line := range strings.Split(s, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame struct {
+					Choices []struct {
+						Delta struct {
+							Calls []openAIToolCall `json:"tool_calls"`
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(line[6:]), &frame); err != nil {
+					t.Fatal(err)
+				}
+				for _, ch := range frame.Choices {
+					calls = append(calls, ch.Delta.Calls...)
+				}
+			}
+			if len(calls) != 1 || calls[0].Function.Name != "terminal" {
+				t.Fatalf("calls=%d, want one terminal", len(calls))
+			}
+			var args struct{ Command string }
+			if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Command != command {
+				t.Fatal("original command was not dispatched exactly")
+			}
+		})
+	}
+}
+
 // Sanitized shape of the 2026-12-26 10:05 failure: a model self-corrects a
 // malformed draft into a clean trailing terminal batch, then drops three lines
 // from the long command when asked to confirm. The altered command must never

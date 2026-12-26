@@ -389,6 +389,34 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 	return calls
 }
 
+// maskCodeSpans blanks Markdown inline and fenced code spans while preserving
+// offsets, so protocol markup shown as an example cannot look structural.
+func maskCodeSpans(text string) string {
+	b := []byte(text)
+	for pos := 0; pos < len(text); {
+		if text[pos] != '`' && !strings.HasPrefix(text[pos:], "~~~") {
+			pos++
+			continue
+		}
+		end := pos + 1
+		for end < len(text) && text[end] == text[pos] {
+			end++
+		}
+		closeAt := strings.Index(text[end:], text[pos:end])
+		if closeAt < 0 {
+			break
+		}
+		stop := end + closeAt + (end - pos)
+		for i := pos; i < stop; i++ {
+			if b[i] != '\n' && b[i] != '\r' {
+				b[i] = ' '
+			}
+		}
+		pos = stop
+	}
+	return string(b)
+}
+
 // A model that notices its own malformed batch often apologizes and writes a
 // clean one in the same reply. That final batch is only a reference for the
 // usual confirmation: it must be the strict, complete tail of the frame, start
@@ -415,7 +443,8 @@ func selfCorrectedBatchMode(block string, tools []json.RawMessage, repairTags bo
 		return nil
 	}
 	head := block[:start]
-	if hasSimulatedTurnMarker(head) || strings.LastIndex(head, "<parameter") > strings.LastIndex(head, "</parameter>") {
+	structure := maskCodeSpans(head)
+	if hasSimulatedTurnMarker(head) || strings.LastIndex(structure, "<parameter") > strings.LastIndex(structure, "</parameter>") {
 		return nil
 	}
 	for rest := head; ; {
