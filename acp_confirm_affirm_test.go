@@ -157,6 +157,113 @@ WHOA stop, I almost slipped a tag again — let's write strictly the 4 ` + "`vis
 	}
 }
 
+// Sanitized shape of the 2026-12-26 19:30 failure: a valid closed batch is
+// followed by a bare <invoke> block outside any wrapper. Raw markup must not
+// stream as text; it enters the repair path (or fails safely). Closed wrapper
+// followed by ordinary prose or inline code examples stays text.
+func TestACPStrayInvokeAfterWrapper(t *testing.T) {
+	const command = "cd /workspace && echo one"
+	batch := "<function_calls>\n<invoke name=\"terminal\">\n<parameter name=\"command\">" + command + "</parameter>\n</invoke>\n</function_calls>"
+	stray := `<invoke name="vision_analyze">
+<image_url>/root/.hermes/cache/scratch/ref.jpg</image_url>
+<question>WAIT - don't call in parallel if it doesn't exist yet!</question>
+</invoke>`
+	for _, tc := range []struct {
+		name, first, reply string
+		prompts, status    int
+		wantText           string
+	}{
+		{"stray invoke repaired", batch + "\n" + stray, batch, 2, 200, ""},
+		{"repair declined", batch + "\n" + stray, "STOP", 2, 422, ""},
+		{"plain prose stays text", batch + "\nThis is only a sample.", batch, 1, 200, "This is only a sample."},
+		{"inline code mention stays text", batch + "\nUse `<invoke>` only inside a wrapper.", batch, 1, 200, "Use `<invoke>` only inside a wrapper."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			cfg, _, _, path := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "stray@example.com")
+			cfg.ACPDeferStreamStart = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			writeConfirmFake(t, cfg, tc.first, tc.reply, "YES")
+
+			emit, closeFn := chatStreamEmitChunk, chatStreamClose
+			defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+			var out strings.Builder
+			var terminal error
+			chatStreamEmitChunk = func(_ string, b []byte) error {
+				out.Write(b)
+				return nil
+			}
+			chatStreamClose = func(_ string, e error) { terminal = e }
+			req := rpcExecutorRequest{StreamID: "stray", Payload: []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[` + readFileTool + `,` + terminalTool + `,` + visionAnalyzeTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+
+			ids, notes := promptSessions(t, path)
+			if len(ids) != tc.prompts {
+				t.Fatalf("prompts=%d, want %d", len(ids), tc.prompts)
+			}
+			for i := 1; i < len(ids); i++ {
+				if ids[i] != ids[0] {
+					t.Fatal("repair left the session")
+				}
+			}
+			if tc.prompts == 2 && tc.status == 200 && !strings.Contains(notes[1], "rejected") {
+				t.Fatal("expected repair prompt")
+			}
+			s := out.String()
+			var calls []openAIToolCall
+			var content strings.Builder
+			for _, line := range strings.Split(s, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame struct {
+					Choices []struct {
+						Delta struct {
+							Content string           `json:"content"`
+							Calls   []openAIToolCall `json:"tool_calls"`
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(line[6:]), &frame); err != nil {
+					t.Fatal(err)
+				}
+				for _, ch := range frame.Choices {
+					content.WriteString(ch.Delta.Content)
+					calls = append(calls, ch.Delta.Calls...)
+				}
+			}
+			if tc.status == 422 {
+				pe := asPluginError(terminal)
+				if terminal == nil || pe == nil || pe.HTTPStatus != 422 || len(calls) != 0 || strings.Contains(s, "vision_analyze") || strings.Contains(s, "DROPPED") {
+					t.Fatalf("want 422 without leaked markup, got %v calls=%d", terminal, len(calls))
+				}
+				return
+			}
+			if terminal != nil {
+				t.Fatal(terminal)
+			}
+			if tc.wantText != "" {
+				if len(calls) != 0 || !strings.Contains(content.String(), tc.wantText) {
+					t.Fatalf("expected text example, got calls=%d content=%q", len(calls), content.String())
+				}
+				return
+			}
+			if len(calls) != 1 || calls[0].Function.Name != "terminal" {
+				t.Fatalf("calls=%d, want one terminal", len(calls))
+			}
+			var args struct{ Command string }
+			if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Command != command {
+				t.Fatal("repaired command differs")
+			}
+			if strings.Contains(content.String(), "invoke") || strings.Contains(content.String(), "function_calls") || strings.Contains(s, "vision_analyze") {
+				t.Fatal("raw markup leaked as text")
+			}
+		})
+	}
+}
+
 // Sanitized shape of the 2026-12-26 15:06 failure: a leading tool frame uses
 // `<invoke_name="terminal">`, an element-style `<command>` argument, and no
 // closing wrapper. With recovery enabled it must use the normal leading repair

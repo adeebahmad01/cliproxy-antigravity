@@ -924,13 +924,16 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
-			// A closed example followed by prose still belongs in the text channel.
+			// A closed example followed by prose still belongs in the text channel,
+			// but trailing protocol markup is a malformed call, never literal text.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+					suffix := body[end+len(wrapper.close):]
+					if simulatedToolTurn(suffix) {
+						reason = "simulated_tool_turn"
+					} else if acpToolBoundary(suffix) < 0 {
 						return nil, false, nil
 					}
-					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
