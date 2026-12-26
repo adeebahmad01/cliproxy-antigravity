@@ -937,8 +937,7 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 				}
 			}
 			body = strings.TrimSpace(body)
-			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
-				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest || strings.HasPrefix(rest, "_name")) {
+			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke && malformedInvokeRest(rest) {
 				if rejection != nil {
 					*rejection = reason
 				}
@@ -948,7 +947,19 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 			break
 		}
 	}
+	if rest, invoke := strings.CutPrefix(text, "<invoke"); invoke && malformedInvokeRest(rest) {
+		reason := "unclosed_wrapper"
+		if rejection != nil {
+			*rejection = reason
+		}
+		log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tags=%s)", reason, protocolTagShape(text))
+		return nil, false, invalidToolCallError()
+	}
 	return nil, false, nil
+}
+
+func malformedInvokeRest(rest string) bool {
+	return rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest || strings.HasPrefix(rest, "_name")
 }
 
 // nextToolDelimiter caches one absolute match (or EOF) per delimiter. Value

@@ -23,7 +23,7 @@ func mixedTextEnd(text string, sent int) int {
 			if strings.HasPrefix(marker, suffix) {
 				return pos
 			}
-			if strings.HasPrefix(suffix, marker) && strings.ContainsRune(" \t\n\r>/'\"", rune(suffix[len(marker)])) {
+			if strings.HasPrefix(suffix, marker) && strings.ContainsRune(" \t\n\r>/'\"_", rune(suffix[len(marker)])) {
 				return pos
 			}
 		}
@@ -160,6 +160,11 @@ func (g *acpReasoningGuard) visible(chunk string) string {
 	return text[:end]
 }
 
+func canRepairLeadingFrame(prefix, block string, result agyResult, opts agyOptions, lateInspection, stagedOnly bool) bool {
+	return !lateInspection && !stagedOnly && result.completion.canContinue() &&
+		strings.TrimSpace(prefix) == "" && !hasSimulatedTurnMarker(block) && opts.recovery != nil && !opts.WebSearch
+}
+
 // Only complete invocations bounded by protocol elements can be compared
 // with a fresh, strictly parsed confirmation. Never edit parameter values.
 func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
@@ -194,6 +199,10 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		}
 		body = strings.TrimSuffix(block[strings.IndexByte(block, '\n')+1:], "```")
 	default:
+		trimmed := strings.TrimSpace(result.Response)
+		if strings.HasPrefix(trimmed, "<invoke") && canRepairLeadingFrame("", trimmed, result, opts, lateInspection, stagedOnly) {
+			return repairACPToolCall(ctx, cfg, opts, plan, result, conv)
+		}
 		return reject(conv)
 	}
 	calls, reason := parseInvokeBatch(body, plan.tools, toolNamesFromSpecs(plan.tools), nil, true, nil)
@@ -233,9 +242,8 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		// A malformed single leading tool frame with no prose or simulated
 		// markers is a failed call attempt, not a quoted mixed reply. Repair its
 		// markup through the normal leading path instead of read-only replanning.
-		if !lateInspection && !stagedOnly && result.completion.canContinue() && strings.TrimSpace(prefix) == "" &&
-			strings.HasPrefix(block, "<function_calls>") && strings.Count(block, "<function_calls>") == 1 &&
-			!hasSimulatedTurnMarker(block) && opts.recovery != nil && !opts.WebSearch {
+		if canRepairLeadingFrame(prefix, block, result, opts, lateInspection, stagedOnly) &&
+			strings.HasPrefix(block, "<function_calls>") && strings.Count(block, "<function_calls>") == 1 {
 			return repairACPToolCall(ctx, cfg, opts, plan, result, conv)
 		}
 		if lateInspection {
