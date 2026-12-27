@@ -10,9 +10,9 @@ import os
 import sys
 import uuid
 from pathlib import Path
-from urllib import error, request
+from urllib import error, parse, request
 
-DEFAULT_BASE_URL = "https://cpa.vandev.qzz.io/v1"
+ALLOWED_SCHEMES = ("http", "https")
 DEFAULT_MODEL = "nano-banana"
 DEFAULT_TIMEOUT = 300.0
 USER_AGENT = "Mozilla/5.0 (compatible; cpa-image-gen/1.0)"
@@ -98,7 +98,19 @@ def error_message(raw: bytes) -> str:
     return text[:500] if text else "empty response"
 
 
+class SameOriginRedirectHandler(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = parse.urlsplit(req.full_url)
+        new = parse.urlsplit(newurl)
+        if new.scheme not in ALLOWED_SCHEMES or (new.scheme, new.netloc) != (old.scheme, old.netloc):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def post(url: str, body: bytes, content_type: str, api_key: str, timeout: float) -> tuple[int, bytes]:
+    parsed = parse.urlsplit(url)
+    if parsed.scheme not in ALLOWED_SCHEMES or not parsed.netloc:
+        raise RuntimeError(f"unsupported CPA base URL: {url!r}")
     req = request.Request(
         url,
         data=body,
@@ -110,8 +122,9 @@ def post(url: str, body: bytes, content_type: str, api_key: str, timeout: float)
             "User-Agent": USER_AGENT,
         },
     )
+    opener = request.build_opener(SameOriginRedirectHandler())
     try:
-        with request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except error.HTTPError as exc:
         return exc.code, exc.read()
@@ -135,8 +148,8 @@ def main() -> int:
     parser.add_argument("--size", default=os.environ.get("CPA_IMAGE_SIZE", ""), help="Optional size hint, e.g. 1024x1024")
     parser.add_argument(
         "--base-url",
-        default=os.environ.get("CPA_API_BASE_URL", DEFAULT_BASE_URL),
-        help=f"CPA API base URL (default: {DEFAULT_BASE_URL})",
+        default=os.environ.get("CPA_API_BASE_URL", ""),
+        help="Trusted CPA API base URL (or set CPA_API_BASE_URL; required)",
     )
     parser.add_argument("--api-key", default=os.environ.get("CPA_API_KEY", ""), help="CPA API key (or set CPA_API_KEY)")
     parser.add_argument(
@@ -174,7 +187,9 @@ def main() -> int:
 
         base_url = normalize_base_url(args.base_url)
         if not base_url:
-            raise RuntimeError("base URL is required")
+            raise RuntimeError("CPA_API_BASE_URL is required (set the environment variable or pass --base-url)")
+        if parse.urlsplit(base_url).scheme not in ALLOWED_SCHEMES:
+            raise RuntimeError("CPA_API_BASE_URL must use http:// or https://")
 
         if inputs or mask:
             fields: list[tuple[str, str]] = [

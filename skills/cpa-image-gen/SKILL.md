@@ -9,16 +9,17 @@ Generate or edit raster images through a CLIProxyAPI server's built-in `nano-ban
 
 ## Quick Start
 
-Set `CPA_API_KEY` once in your shell, then run the bundled stdlib-only Python script:
+Set `CPA_API_BASE_URL` and `CPA_API_KEY` once in your shell, then run the bundled stdlib-only Python script:
 
 ```bash
+export CPA_API_BASE_URL="https://your-cpa.example/v1"
 export CPA_API_KEY="..."
 python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
   -o public/hero.png \
   -p "Clean editorial illustration of a developer workspace in morning light, minimal vector-inspired style, no text"
 ```
 
-Default server base URL: `https://cpa.vandev.qzz.io/v1`. Override with `--base-url` or `CPA_API_BASE_URL`. The script prints only the verified absolute output path on stdout and exits non-zero on failure.
+There is no baked-in CPA URL: pass `--base-url` or set `CPA_API_BASE_URL` explicitly to the trusted server, and use an API key issued for that server. The script prints only the verified absolute output path on stdout and exits non-zero on failure.
 
 ## Editing an Existing Image
 
@@ -33,25 +34,26 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
 
 ## Options & Environment Variables
 
-| Flag | Env Var | Default | Purpose |
-|------|---------|---------|---------|
-| `-o, --output` | — | required | Destination path (`.png`, `.jpg`, `.jpeg`) |
-| `-p, --prompt` | — | required | Generation or edit prompt |
-| `-i, --input` | — | none | Reference image path (repeatable, max 4) |
-| `--mask` | — | none | Optional mask image for edits (use with at least one `-i`) |
-| `-m, --model` | `CPA_IMAGE_MODEL` | `nano-banana` | CPA image model; must be exactly `nano-banana` (no `agy/` prefix) |
-| `--size` | `CPA_IMAGE_SIZE` | none | Optional size hint, e.g. `1024x1024` |
-| `--base-url` | `CPA_API_BASE_URL` | `https://cpa.vandev.qzz.io/v1` | CPA API base URL |
-| `--api-key` | `CPA_API_KEY` | required | CPA API key (Bearer token) |
-| `-t, --timeout` | `CPA_IMAGE_TIMEOUT` | `300` | Request timeout in seconds |
+| Flag            | Env Var             | Default       | Purpose                                                           |
+| --------------- | ------------------- | ------------- | ----------------------------------------------------------------- |
+| `-o, --output`  | —                   | required      | Destination path (`.png`, `.jpg`, `.jpeg`)                        |
+| `-p, --prompt`  | —                   | required      | Generation or edit prompt                                         |
+| `-i, --input`   | —                   | none          | Reference image path (repeatable, max 4)                          |
+| `--mask`        | —                   | none          | Optional mask image for edits (use with at least one `-i`)        |
+| `-m, --model`   | `CPA_IMAGE_MODEL`   | `nano-banana` | CPA image model; must be exactly `nano-banana` (no `agy/` prefix) |
+| `--size`        | `CPA_IMAGE_SIZE`    | none          | Optional size hint, e.g. `1024x1024`                              |
+| `--base-url`    | `CPA_API_BASE_URL`  | required      | Trusted CPA API base URL (no default)                             |
+| `--api-key`     | `CPA_API_KEY`       | required      | CPA API key (Bearer token)                                        |
+| `-t, --timeout` | `CPA_IMAGE_TIMEOUT` | `300`         | Request timeout in seconds                                        |
 
 ## Requirements & Format Behavior
 
 - **Required:** reachable CPA server with the `cliproxy-antigravity` plugin configured for `mode: acp` and `image_generation_enabled: true`; a valid CPA API key; Python 3.8+ (stdlib only, no pip packages).
 - **Output formats:** `.png` maps to `output_format: "png"`; `.jpg` and `.jpeg` map to `output_format: "jpeg"`. `.webp` output is not supported by the plugin — use `.png` or `.jpg`.
 - **Input formats:** PNG, JPEG, WebP, and GIF reference images (up to 4).
-- **Response:** the plugin returns `b64_json` (`response_format: "url"` and streaming are not supported). The script decodes it and verifies the result is a valid image matching the requested format.
+- **Response:** the plugin returns `b64_json` (`response_format: "url"` and streaming are not supported). The script decodes it and checks that its magic-byte signature matches the requested format (not a full image decode).
 - **Cloudflare:** the script sends a non-default `User-Agent` so requests through the public CPA domain are not blocked with Cloudflare `1010`.
+- **Redirects:** the script refuses redirects to another origin or scheme downgrade before the bearer token can be forwarded.
 - **Runtime:** typically 20–45 seconds per image (up to `--timeout`).
 - **Edits:** sent as `multipart/form-data` to `/v1/images/edits`; generation is sent as JSON to `/v1/images/generations`. A mask is passed as a best-effort hint to `image-generator`, not pixel-level inpainting.
 
@@ -59,10 +61,11 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
 
 - Use a workspace-relative path for project assets (e.g. `public/avatar.png`, `src/assets/banner.jpg`) or a temp path for throwaway previews.
 - Report the exact absolute output path printed by the script.
-- The script verifies the decoded image's magic bytes and writes atomically; a rejected or malformed image exits non-zero without leaving a partial file.
+- The script checks the decoded image's magic-byte signature and writes atomically; an empty result, wrong signature/format, or other validation failure exits non-zero without leaving a partial file. This is a signature check, not a full image decode.
 
 ## Troubleshooting
 
+- `CPA_API_BASE_URL is required` / `must use http:// or https://`: set the trusted CPA base URL or pass `--base-url`.
 - `CPA_API_KEY is required` / HTTP 401 or 403: export the key or pass `--api-key`.
 - `only nano-banana is supported`: send `model: "nano-banana"` without an `agy/` or `antigravity/` prefix.
 - HTTP 404 with `image generation is disabled`: enable `image_generation_enabled: true` and `mode: acp` in the plugin config on the server.
