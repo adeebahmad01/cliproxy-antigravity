@@ -210,6 +210,27 @@ func TestACPSessionIndexActiveCheckpointIgnoresIdleTTLOnRestart(t *testing.T) {
 	if active.expired(time.Now().Add(2 * time.Second)) {
 		t.Fatal("active checkpoint kept its pre-turn last_used instead of restarting idle TTL")
 	}
+	persisted, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatalf("read persisted index: %v", err)
+	}
+	var restored []map[string]any
+	if err := json.Unmarshal(persisted, &restored); err != nil {
+		t.Fatalf("parse persisted index: %v", err)
+	}
+	found := false
+	for _, r := range restored {
+		if r["key"] != "active-key" {
+			continue
+		}
+		found = true
+		if active, _ := r["active"].(bool); active {
+			t.Fatalf("restored checkpoint stayed active after load: %s", persisted)
+		}
+	}
+	if !found {
+		t.Fatalf("restored checkpoint missing from persisted index: %s", persisted)
+	}
 }
 
 func TestACPSessionIndexMarksInFlightCheckpointActive(t *testing.T) {
