@@ -91,6 +91,10 @@ while IFS= read -r line; do
       if [ -n "$IMG_PROMPT_LOG" ]; then
         printf '%s\n' "$line" >> "$IMG_PROMPT_LOG"
       fi
+      if [ -n "$IMG_RPC_ERROR_MESSAGE" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"%s"}}\n' "$id" "$IMG_RPC_ERROR_MESSAGE"
+        exit 1
+      fi
       if [ "$IMG_TOS_FAIL_EXIT" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Terms of Service violation","data":{"reason":"TOS_VIOLATION","status":"PERMISSION_DENIED"}}}\n' "$id"
         exit 1
@@ -1929,6 +1933,72 @@ func TestImageGenerationQuotaExhaustedReturnsRateLimitWithoutRetryAndDoesNotCool
 	lines = strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("expected the later request to run one prompt (total 2), got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
+func TestImageQuotaRPCErrorNormalizesRetryAfterAndPreservesUnrelated(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	t.Setenv("IMG_RPC_ERROR_MESSAGE", "image generation quota exceeded. Your quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)")
+
+	_, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected image quota RPC error")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 0 {
+		t.Fatalf("image quota RPC retry after = %d, want 0", pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt, got %d: %q", len(lines), string(promptsRaw))
+	}
+
+	unrelated := &pluginError{
+		Code:              "agy_rate_limit",
+		Message:           "Antigravity weekly limit for Gemini Models is exhausted; resets in 4h43m57s.",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 17037,
+	}
+	if got := asPluginError(normalizeImageQuotaError(unrelated)); got.RetryAfterSeconds != 17037 {
+		t.Fatalf("unrelated quota retry after = %d, want 17037", got.RetryAfterSeconds)
+	}
+}
+
+func TestIsImageQuotaFailureResponse(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"observed_image_generator_quota", "generate_image → ERROR: image generation quota exceeded, try again later:\ntransport error (ResourceExhausted, HTTP 429):\nYou have exhausted your capacity on this model.\nYour quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)", true},
+		{"resource_exhausted_code_429", "RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.", true},
+		{"quota_mention_not_exhaustion", "I cannot determine the image generation quota because image-generator is unavailable.", false},
+		{"negated_exhaustion", "Image generation quota was not exceeded and remains available.", false},
+		{"unrelated_image_generation_text", "The image generation quota setting is documented in the README.", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isImageQuotaFailureResponse(tc.text); got != tc.want {
+				t.Fatalf("isImageQuotaFailureResponse(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
 	}
 }
 

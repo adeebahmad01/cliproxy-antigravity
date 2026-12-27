@@ -171,6 +171,118 @@ func TestACPSessionIndexDisabledDropsDeadSessions(t *testing.T) {
 	_ = firstID
 }
 
+func TestACPSessionIndexActiveCheckpointIgnoresIdleTTLOnRestart(t *testing.T) {
+	setConvIndex("")
+	dropAllConvs()
+	t.Cleanup(func() {
+		setConvIndex("")
+		dropAllConvs()
+	})
+	index := filepath.Join(t.TempDir(), "sessions.json")
+	now := time.Now()
+	records := []map[string]any{
+		{"key": "active-key", "session_id": "active-sess", "last_used": now.Add(-11 * time.Second), "ttl": 10 * time.Second, "active": true},
+		{"key": "idle-key", "session_id": "idle-sess", "last_used": now.Add(-11 * time.Second), "ttl": 10 * time.Second},
+		{"key": "stale-key", "session_id": "stale-sess", "last_used": now.Add(-maxACPSessionTTL - time.Minute), "ttl": 10 * time.Second, "active": true},
+	}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(index, raw); err != nil {
+		t.Fatal(err)
+	}
+	setConvIndex(index)
+	acpConvs.Lock()
+	active := acpConvs.m["active-key"]
+	_, idleLoaded := acpConvs.m["idle-key"]
+	_, staleLoaded := acpConvs.m["stale-key"]
+	acpConvs.Unlock()
+	if active == nil {
+		t.Fatal("active checkpoint was dropped by idle TTL on restart")
+	}
+	if idleLoaded {
+		t.Fatal("expired idle record was loaded")
+	}
+	if staleLoaded {
+		t.Fatal("stale active checkpoint exceeded the bounded restart policy")
+	}
+	if active.expired(time.Now().Add(2 * time.Second)) {
+		t.Fatal("active checkpoint kept its pre-turn last_used instead of restarting idle TTL")
+	}
+}
+
+func TestACPSessionIndexMarksInFlightCheckpointActive(t *testing.T) {
+	_, _, _, index := resumeFakeACP(t)
+	setConvIndex("")
+	dropAllConvs()
+	setConvIndex(index)
+	conv := &acpConv{sessionID: "inflight-sess", idleTTL: time.Hour, lastUsed: time.Now()}
+	acpConvs.Lock()
+	acpConvs.m["key"] = conv
+	acpConvs.Unlock()
+	if got := takeConv("key"); got != conv {
+		t.Fatalf("takeConv = %v, want %v", got, conv)
+	}
+	raw, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatalf("read index: %v", err)
+	}
+	var records []map[string]any
+	if err := json.Unmarshal(raw, &records); err != nil {
+		t.Fatalf("parse index: %v", err)
+	}
+	found := false
+	for _, r := range records {
+		if r["key"] != "key" {
+			continue
+		}
+		found = true
+		active, _ := r["active"].(bool)
+		if !active {
+			t.Fatalf("in-flight record not marked active: %s", raw)
+		}
+	}
+	if !found {
+		t.Fatalf("in-flight record missing: %s", raw)
+	}
+}
+
+func TestACPSessionIndexTrimRecordsEvictionReason(t *testing.T) {
+	setConvIndex("")
+	dropAllConvs()
+	closedConvs.Lock()
+	closedConvs.m = map[string]closedConv{}
+	closedConvs.Unlock()
+	t.Cleanup(func() {
+		setConvIndex("")
+		dropAllConvs()
+		setConvCacheSize(defaultACPSessionCacheSize)
+		closedConvs.Lock()
+		closedConvs.m = map[string]closedConv{}
+		closedConvs.Unlock()
+	})
+	setConvCacheSize(1)
+	index := filepath.Join(t.TempDir(), "sessions.json")
+	fpOld := transcriptFingerprint{ScopeHash: "old", ToolsHash: "tools", SystemHash: "system", Messages: []string{"m1"}}
+	fpNew := transcriptFingerprint{ScopeHash: "new", ToolsHash: "tools", SystemHash: "system", Messages: []string{"m2"}}
+	records := []acpSessionRecord{
+		{Key: "old-key", SessionID: "old-sess", LastUsed: time.Now().Add(-2 * time.Minute), TTL: time.Hour, Fingerprint: &fpOld},
+		{Key: "new-key", SessionID: "new-sess", LastUsed: time.Now(), TTL: time.Hour, Fingerprint: &fpNew},
+	}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(index, raw); err != nil {
+		t.Fatal(err)
+	}
+	setConvIndex(index)
+	if reason, ok := closedReasonForFingerprint(fpOld); !ok || reason != "session_evicted" {
+		t.Fatalf("trimmed record reason = %q ok=%v, want session_evicted", reason, ok)
+	}
+}
+
 func TestACPSessionIndexSkipsInFlightRecords(t *testing.T) {
 	resumeFakeACP(t)
 	setConvIndex("")

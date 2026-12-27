@@ -1767,6 +1767,22 @@ func TestParseToolCallsKeepsLiteralParameterOpeningInStringValue(t *testing.T) {
 	}
 }
 
+func TestParseToolCallsAllowsLiteralInvokedTagInStringParameter(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"content":{"type":"string"}}}}}`)}
+	response := "<function_calls><invoke name=\"write\"><parameter name=\"content\">Literal: </invoke><invoked></parameter></invoke></function_calls>"
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args map[string]string
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["content"] != "Literal: </invoke><invoked>" {
+		t.Fatalf("content = %q", args["content"])
+	}
+}
+
 func TestParseToolCallsRejectsStringParameterAbsorbingInvocation(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(readFileTool)}
 	response := `<function_calls><invoke name="read_file"><parameter name="path">a</invoke><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`

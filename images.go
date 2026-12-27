@@ -1157,7 +1157,7 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		return nil
 	}, turnCfg, nil)
 	if err != nil {
-		err = handleTOSFailover(cfg.AccountHome, err)
+		err = normalizeImageQuotaError(handleTOSFailover(cfg.AccountHome, err))
 		return nil, "", agyUsage{}, "", err, retryable && !sawUpdate && !isImageQuotaError(err)
 	}
 
@@ -1188,16 +1188,44 @@ func isImageMissingError(err error) bool {
 }
 
 func isImageQuotaFailureResponse(text string) bool {
-	lower := strings.ToLower(text)
+	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
 		return false
 	}
-	if strings.Contains(lower, "image generation quota") {
-		return true
+	for _, negated := range []string{
+		"cannot determine", "can't determine", "unable to determine",
+		"not exhausted", "not exceeded", "not reached",
+		"did not exhaust", "did not exceed", "has not been exhausted", "has not been exceeded",
+		"hasn't been exhausted", "hasn't been exceeded", "no quota",
+		"quota not ", "quota is not", "quota was not",
+	} {
+		if strings.Contains(lower, negated) {
+			return false
+		}
+	}
+	for _, positive := range []string{
+		"image generation quota exceeded", "image generation quota exhausted", "image generation quota reached",
+		"image generation quota has been exhausted", "image generation quota is exhausted",
+		"quota exceeded", "quota exhausted", "quota reached",
+		"quota has been exhausted", "quota has been exceeded", "quota is exhausted", "quota is exceeded",
+	} {
+		if strings.Contains(lower, positive) {
+			return true
+		}
 	}
 	quota := strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted")
 	exhausted := strings.Contains(lower, "exhausted") || strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "429")
 	return quota && exhausted
+}
+
+func normalizeImageQuotaError(err error) error {
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.Code != "agy_rate_limit" || pe.RetryAfterSeconds == 0 || !isImageQuotaFailureResponse(pe.Message) {
+		return err
+	}
+	normalized := *pe
+	normalized.RetryAfterSeconds = 0
+	return &normalized
 }
 
 func imageQuotaErrorFromResponse(text string) error {

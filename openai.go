@@ -991,7 +991,7 @@ func hasInvocationTransition(value string) bool {
 			return false
 		}
 		rest := strings.TrimSpace(value[i+len("</invoke>"):])
-		if strings.HasPrefix(rest, "<invoke") {
+		if invokePattern.MatchString(rest) {
 			return true
 		}
 		value = value[i+len("</invoke>"):]
