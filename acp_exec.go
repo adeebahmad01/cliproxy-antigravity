@@ -26,9 +26,9 @@ const (
 
 // useACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversations.go handles native resumes and handoffs.
-// Video also uses print mode. ACP can receive audio and documents as resource links.
+// Video stays on print unless the operator opts into ACP resource links.
 func useACP(cfg pluginConfig, opts agyOptions) bool {
-	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == "" && !opts.HasVideo
+	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == "" && (!opts.HasVideo || cfg.ACPVideoEnabled)
 }
 
 // remoteFetchClientOverride lets tests inject an HTTP client without bypassing SSRF tests.

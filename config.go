@@ -39,6 +39,7 @@ type pluginConfig struct {
 	ACPReferenceRepeatedResults bool
 	ACPRepairJSXSpaces          bool
 	ACPHybridStaging            bool
+	ACPVideoEnabled             bool
 	StreamKeepaliveInterval     string
 	ACPDeferStreamStart         bool
 	Mode                        string
@@ -560,6 +561,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: acp_reference_repeated_results must be true or false", lineNo+1)
 			}
 			cfg.ACPReferenceRepeatedResults = parsed
+		case "acp_video_enabled":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: acp_video_enabled must be true or false", lineNo+1)
+			}
+			cfg.ACPVideoEnabled = parsed
 		case "acp_hybrid_staging":
 			parsed, err := strconv.ParseBool(value)
 			if err != nil {

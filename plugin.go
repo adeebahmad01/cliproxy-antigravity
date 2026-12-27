@@ -647,6 +647,7 @@ func pluginRegistration() registration {
 				{Name: "acp_small_prompt_timeout", Type: "string", Default: "0s", Description: "Optional shorter initial silence limit for fresh inline ACP text prompts up to 120000 bytes."},
 				{Name: "acp_first_response_timeout", Type: "string", Default: "0s", Description: "Maximum time without initial ACP text, reasoning or tool progress (0 disables)."},
 				{Name: "acp_inactivity_timeout", Type: "string", Default: "0s", Description: "Maximum gap after ACP text, reasoning or tool progress (0 disables)."},
+				{Name: "acp_video_enabled", Type: "boolean", Default: defaults.ACPVideoEnabled, Description: "In ACP mode, stage current videos as resource links instead of switching to print. Audio support depends on agy and the selected model."},
 				{Name: "acp_hybrid_staging", Type: "boolean", Default: defaults.ACPHybridStaging, Description: "Stage only the remaining messages of oversized text-only ACP replays when a complete prefix fits."},
 				{Name: "acp_cache_metrics_file", Type: "string", Default: defaults.ACPCacheMetricsFile, Description: "Optional privacy-preserving JSONL metrics for ACP cache reuse/full replay and prompt/cached token usage; no request content or identifiers."},
 				{Name: "acp_session_idle_ttl", Type: "string", Default: "30m", Description: "mode: acp: how long an idle session of a request that declared tools stays open for reuse, as a duration (default: 30m, 10s to 168h)."},

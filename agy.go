@@ -1122,7 +1122,7 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 	}, requestedModel
 }
 
-// requestHasVideo reports whether the current turn needs print mode for video.
+// requestHasVideo reports whether the current turn contains a video attachment.
 func requestHasVideo(req chatCompletionRequest) bool {
 	for _, msg := range req.Messages[currentTurnStart(req.Messages):] {
 		var blocks []map[string]any

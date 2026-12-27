@@ -703,6 +703,9 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 			}
 			*attachments = append(*attachments, link)
 			parts = append(parts, fmt.Sprintf("[Attached %s]", label))
+			if currentTurn && (kind == "video_url" || kind == "input_video") {
+				parts = append(parts, "When reading this video, request both frames and audio via VideoOptions.ContentLayers where supported.")
+			}
 		default:
 			if text, ok := block["text"].(string); ok && text != "" {
 				parts = append(parts, text)
