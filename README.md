@@ -225,6 +225,23 @@ curl http://127.0.0.1:8317/v1/images/generations \
 
 For edits, send `image` / `image[]` (up to 4 reference images) and an optional `mask` via `multipart/form-data`, or pass base64 `data:` / `https://` URLs in JSON (`image`: a string or array of strings; `images`: an array of strings or objects; `mask`: a string or object; object entries accept `image_url` (string or `{url}`) or `url`; `file_id` is not supported). `mask` is passed as a best-effort hint to `image-generator` rather than a strict pixel-level inpainting mask. `output_format` supports `png`, `jpeg`, and `jpg` (omit to return the generated image in its native format; `webp` encoding is not supported). Responses return `b64_json` (`response_format: "url"` and streaming are not supported), and `n > 1` generates images sequentially within the request timeout (capped at 20 MiB per image and 32 MiB total raw output per request). Prompts exceeding `max_prompt_bytes` are rejected with HTTP 400. Use `image_max_concurrency` (default `2`, valid range `1`–`16`) to bound concurrent image requests, and set `image_coordinator_model` to pin the `agy` model that invokes the built-in `image-generator` subagent (when empty, auto-selection prefers a lightweight model and falls back to the first available session model if none is present; pin `image_coordinator_model` to avoid falling back to a heavier model).
 
+#### Agent skill: `cpa-image-gen`
+
+The [`skills/cpa-image-gen`](skills/cpa-image-gen/SKILL.md) skill lets coding agents generate and edit images through a CPA server's `nano-banana` endpoint instead of shelling out to a local `agy` CLI. Copy or symlink the `skills/cpa-image-gen` directory into `~/.agents/skills/` and set `CPA_API_KEY` (plus optionally `CPA_API_BASE_URL`, default `https://cpa.vandev.qzz.io/v1`):
+
+```bash
+export CPA_API_KEY="YOUR_CLIPROXY_API_KEY"
+python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
+  -o public/hero.png \
+  -p "Clean editorial illustration of a developer workspace in morning light, minimal style, no text"
+
+python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
+  -i source.png -o edited.jpg \
+  -p "Keep the subject identical. Change the background to a soft studio blue gradient."
+```
+
+The script is stdlib-only (Python 3.8+), uses JSON for `/v1/images/generations` and multipart for `/v1/images/edits` (up to 4 references plus optional `--mask`), requests `model: "nano-banana"` without an `agy/` prefix, sets a browser-like `User-Agent` for Cloudflare, verifies the returned image bytes against the requested `.png`/`.jpg`/`.jpeg` format, and prints only the verified absolute output path.
+
 ### Audio, Video, and File Attachments
 
 Requests with a `video_url` or `input_video` block in the current turn use `print` mode; a video from an earlier turn does not. In ACP mode, `input_audio`, `file`, and `input_file` blocks use resource links. In print mode, the plugin references staged attachments with `@path` mentions. Both modes stage the files under `<workdir>/.cliproxy_media/` (or `.cliproxy_media/` in the system temp directory when `workdir` is empty) and let `agy` read them without an external decoder. Print mode stages audio, video, and files only from the current turn, including when it resumes after a tool call. When ACP replays a full conversation (for example after a session miss), it also stages earlier inline (base64 or data URL) audio, video, and files as resource links; earlier remote URLs leave a placeholder and are not fetched again. Print mode accepts inline image data URLs and remote HTTPS images, not client-supplied local paths. Earlier inline images can be replayed from the request; earlier image URLs leave a placeholder and are not fetched again. In print mode, if a current attachment cannot be staged, the text and any usable attachments still reach `agy`. Token counting does not fetch or stage attachments.
