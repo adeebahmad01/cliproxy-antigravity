@@ -116,35 +116,44 @@ func readEvent(raw json.RawMessage) *acpReadEvent {
 
 type stagedByteRange struct{ start, end int64 }
 
-// acpStagedLayout stores rendered line sizes for the staged prompt file so
+// acpStagedLayout stores rendered line ends for the staged prompt file so
 // completed read ranges can be checked against full coverage.
 type acpStagedLayout struct {
-	prefix []int64
+	ends []int64
 }
 
 func newACPStagedLayout(text string) *acpStagedLayout {
 	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
-	prefix := make([]int64, len(lines)+1)
+	ends := make([]int64, len(lines))
+	var total int64
 	for i, line := range lines {
 		n := i + 1
 		rendered := int64(len(strconv.Itoa(n)) + 2 + len(line) + 1)
-		prefix[i+1] = prefix[i] + rendered
+		total += rendered
+		ends[i] = total
 	}
-	return &acpStagedLayout{prefix: prefix}
+	return &acpStagedLayout{ends: ends}
 }
 
 func (l *acpStagedLayout) lines() int64 {
-	if l == nil || len(l.prefix) == 0 {
+	if l == nil {
 		return 0
 	}
-	return int64(len(l.prefix) - 1)
+	return int64(len(l.ends))
 }
 
 func (l *acpStagedLayout) total() int64 {
-	if l == nil || len(l.prefix) == 0 {
+	if l == nil || len(l.ends) == 0 {
 		return 0
 	}
-	return l.prefix[len(l.prefix)-1]
+	return l.ends[len(l.ends)-1]
+}
+
+func (l *acpStagedLayout) lineStart(line int64) int64 {
+	if l == nil || line <= 1 {
+		return 0
+	}
+	return l.ends[line-2]
 }
 
 type acpStagedReads struct {
@@ -233,8 +242,8 @@ func (r *acpStagedReads) recordCompleted(e acpReadEvent) {
 	if start > totalLines || end < start {
 		return
 	}
-	from := r.layout.prefix[start-1]
-	to := r.layout.prefix[end]
+	from := r.layout.lineStart(start)
+	to := r.layout.ends[end-1]
 	if e.hasByte {
 		if e.byteOffset >= to-from {
 			return
