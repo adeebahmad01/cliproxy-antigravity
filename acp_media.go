@@ -21,9 +21,7 @@ import (
 
 var errMissingMediaData = errors.New("attachment has no data")
 
-// agy acp ignores audio blocks and embedded resource blobs, but attaches a file given as a
-// resource_link, so audio, video and documents are written to the workdir and linked.
-
+// Stage audio, video and documents in the workdir for ACP resource links.
 const (
 	acpMediaMaxBytes       = 100 << 20
 	acpMediaDir            = ".cliproxy_media"

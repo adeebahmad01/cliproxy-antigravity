@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to staged video resource links on resident ACP sessions with `acp_video_enabled: true`. Current-turn video still uses print mode by default.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added
