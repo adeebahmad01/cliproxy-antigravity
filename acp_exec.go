@@ -619,6 +619,10 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 	if flushErr := flushReasoningGuard(); flushErr != nil {
+		if conv != nil {
+			rememberClosedConv(conv, "error_reset")
+			closeConvs([]*acpConv{conv})
+		}
 		out.closeError(flushErr)
 		return
 	}

@@ -124,15 +124,18 @@ func jsonNumberIsInteger(raw string) bool {
 		if expPart == "" || !allDigits(expPart) {
 			return false
 		}
-		magnitude := int64(1 << 60)
-		if len(expPart) <= 18 {
-			n, err := strconv.ParseInt(expPart, 10, 64)
-			if err != nil {
-				return false
+		expPart = strings.TrimLeft(expPart, "0")
+		if expPart != "" {
+			magnitude := int64(1 << 60)
+			if len(expPart) <= 18 {
+				n, err := strconv.ParseInt(expPart, 10, 64)
+				if err != nil {
+					return false
+				}
+				magnitude = n
 			}
-			magnitude = n
+			exp = sign * magnitude
 		}
-		exp = sign * magnitude
 	}
 	intPart, fracPart := mantissa, ""
 	if i := strings.IndexByte(mantissa, '.'); i >= 0 {

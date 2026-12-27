@@ -142,10 +142,18 @@ func renderHandoff(raw string) string {
 // Defense in depth for requests incorrectly put in a findings item. Mask
 // quoted literals without moving byte offsets, then retain preceding facts.
 var handoffLiteral = regexp.MustCompile("`[^`\\n]*`|\"[^\"\\n]*\"|“[^”\\n]*”|‘[^’\\n]*’|«[^»\\n]*»")
-var handoffRequestPattern = regexp.MustCompile(`(?i)[？؟]|\?(?:[[:space:]"'”’»)\]}*_!?;,\x60]|$)|\b(?:please\s+(?:allow|approve|authori[sz]e|confirm|permit|reply|let me|grant|retry|provide|send)|(?:need|require|await|waiting for)\s+(?:your|user)\s+(?:permission|approval|authori[sz]ation|confirmation|reply|input)|(?:once|when|if) you (?:give|approve|confirm|allow|send|provide)|(?:can|could|would|will) you (?:send|provide|approve|confirm|allow|let|grant)|(?:can|may|should) I (?:continue|proceed|retry|run)|(?:mohon|tolong) (?:izin|konfirmasi|kirim|setujui)|boleh saya)\b|请(?:确认|允许|批准)`)
+var handoffURL = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s"'<>]*[A-Za-z0-9/_#=&%+~-]`)
+var handoffOptionalChain = regexp.MustCompile(`\b[A-Za-z_$][A-Za-z0-9_$]*\?\.[A-Za-z0-9_$]+`)
+var handoffRequestPattern = regexp.MustCompile(`(?i)[?？؟]|\b(?:please\s+(?:allow|approve|authori[sz]e|confirm|permit|reply|let me|grant|retry|provide|send)|(?:need|require|await|waiting for)\s+(?:your|user)\s+(?:permission|approval|authori[sz]ation|confirmation|reply|input)|(?:once|when|if) you (?:give|approve|confirm|allow|send|provide)|(?:can|could|would|will) you (?:send|provide|approve|confirm|allow|let|grant)|(?:can|may|should) I (?:continue|proceed|retry|run)|(?:mohon|tolong) (?:izin|konfirmasi|kirim|setujui)|boleh saya)\b|请(?:确认|允许|批准)`)
+
+func maskHandoffSpans(s string, re *regexp.Regexp) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string { return strings.Repeat(" ", len(m)) })
+}
 
 func handoffRequestStart(fact string) int {
 	plain := handoffLiteral.ReplaceAllStringFunc(fact, func(s string) string { return strings.Repeat(" ", len(s)) })
+	plain = maskHandoffSpans(plain, handoffURL)
+	plain = maskHandoffSpans(plain, handoffOptionalChain)
 	loc := handoffRequestPattern.FindStringIndex(plain)
 	if loc == nil {
 		return -1

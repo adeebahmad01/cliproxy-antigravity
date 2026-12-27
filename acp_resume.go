@@ -57,6 +57,22 @@ func inFlightLocked(key, sessionID string) bool {
 	return false
 }
 
+// sessionInUseLocked reports whether key or sessionID is already owned by an
+// idle or in-flight session. The caller holds acpConvs.
+func sessionInUseLocked(key, sessionID string) bool {
+	if acpConvs.m[key] != nil {
+		return true
+	}
+	if sessionID != "" {
+		for _, c := range acpConvs.m {
+			if c.sessionID == sessionID {
+				return true
+			}
+		}
+	}
+	return inFlightLocked(key, sessionID)
+}
+
 // setConvIndex applies acp_session_index_file. Enabling it loads the sessions a
 // previous plugin process left behind; their workers are gone, so they start dormant.
 func setConvIndex(path string) {
@@ -89,7 +105,7 @@ func setConvIndex(path string) {
 	loaded := 0
 	acpConvs.Lock()
 	for _, r := range records {
-		if r.Key == "" || r.SessionID == "" || acpConvs.m[r.Key] != nil || inFlightLocked(r.Key, r.SessionID) {
+		if r.Key == "" || r.SessionID == "" || sessionInUseLocked(r.Key, r.SessionID) {
 			continue
 		}
 		c := &acpConv{sessionID: r.SessionID, lastUsed: r.LastUsed, idleTTL: r.TTL, note: r.Note, parked: r.Parked}
@@ -104,11 +120,11 @@ func setConvIndex(path string) {
 		loaded++
 	}
 	evict := trimConvsLocked(acpConvs.limit)
-	acpConvs.Unlock()
-	closeConvs(evict)
 	convIndex.Lock()
 	convIndex.path = path
 	convIndex.Unlock()
+	acpConvs.Unlock()
+	closeConvs(evict)
 	if loaded > 0 {
 		log.Printf("cliproxy-antigravity: loaded %d dormant ACP sessions for resume", loaded)
 	}

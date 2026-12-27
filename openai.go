@@ -529,11 +529,7 @@ func writeReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []
 	}
 	b.WriteString("Read the request file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response. If a read still reports a partial read, continue it with the ByteOffset it names. " + instruction)
 	for _, c := range chunks {
-		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
-		if c.offset > 0 {
-			fmt.Fprintf(b, " ByteOffset=%d", c.offset)
-		}
-		b.WriteByte('\n')
+		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d ByteOffset=%d\n", path, c.start, c.end, c.offset)
 	}
 }
 
@@ -984,26 +980,61 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 // confirmation only. Never enable it for ordinary tool decoding.
 var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)` + `">`)
 
+// jsonContainerEnd returns the end of the first complete JSON container at
+// valueStart without repeatedly re-validating prefixes.
+// hasInvocationTransition reports a closing invoke tag followed by another
+// invocation before the parameter's own closing tag.
+func hasInvocationTransition(value string) bool {
+	for {
+		i := strings.Index(value, "</invoke>")
+		if i < 0 {
+			return false
+		}
+		rest := strings.TrimSpace(value[i+len("</invoke>"):])
+		if strings.HasPrefix(rest, "<invoke") {
+			return true
+		}
+		value = value[i+len("</invoke>"):]
+	}
+}
+
+func jsonContainerEnd(text string, valueStart, limit int) int {
+	if valueStart < 0 || valueStart >= limit || limit > len(text) {
+		return -1
+	}
+	dec := json.NewDecoder(strings.NewReader(text[valueStart:limit]))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return -1
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return -1
+	}
+	end := valueStart + int(dec.InputOffset())
+	if end < valueStart || end > limit {
+		return -1
+	}
+	return end
+}
+
 // nextStructuralParameterOpen reports a recovered next-parameter boundary.
 // Only pure container-valued parameters use missing-close recovery, and only
-// when the preceding bytes are already a complete JSON value; literal
-// "<parameter" text inside a value stays data.
+// after a complete JSON container; literal "<parameter" text inside a value
+// stays data.
 func nextStructuralParameterOpen(text string, valueStart, limit int, kinds parameterKinds, cursor *int) int {
 	if kinds&parameterContainer == 0 || kinds&^parameterContainer != 0 {
 		return len(text)
 	}
-	paramOpen := nextToolDelimiter(text, "<parameter", valueStart, cursor)
+	valueEnd := jsonContainerEnd(text, valueStart, limit)
+	if valueEnd < 0 {
+		return len(text)
+	}
+	paramOpen := nextToolDelimiter(text, "<parameter", valueEnd, cursor)
 	for paramOpen < len(text) && paramOpen < limit {
 		after := paramOpen + len("<parameter")
 		if after < len(text) && strings.ContainsRune(" \t\r\n", rune(text[after])) {
-			beforeEnd := paramOpen
-			if invokeClose := strings.Index(text[valueStart:paramOpen], "</invoke>"); invokeClose >= 0 {
-				beforeEnd = valueStart + invokeClose
-			}
-			before := strings.TrimSpace(trimParameterLineBreaks(text[valueStart:beforeEnd]))
-			if before != "" && json.Valid([]byte(before)) {
-				return paramOpen
-			}
+			return paramOpen
 		}
 		paramOpen = nextToolDelimiter(text, "<parameter", after, cursor)
 	}
@@ -1124,6 +1155,9 @@ func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixe
 			}
 			body = strings.TrimLeftFunc(text[restStart:], unicode.IsSpace)
 			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
+			if !recovered && kinds&^parameterContainer != 0 && hasInvocationTransition(valueText) {
+				return nil, "invalid_unclosed_parameter_value"
+			}
 			args[key] = valueText
 			value := strings.TrimSpace(valueText)
 			var kind parameterKinds

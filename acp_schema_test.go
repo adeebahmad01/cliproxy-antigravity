@@ -42,6 +42,8 @@ func TestACPSchemaRejection(t *testing.T) {
 		{"integer exponent syntax", `{"path":"a","offset":1.5e1}`, ""},
 		{"negative integer exponent", `{"path":"a","offset":1e-1000000}`, invalid},
 		{"huge integer exponent", `{"path":"a","offset":1e1000000}`, ""},
+		{"padded zero fraction exponent", `{"path":"a","offset":1.5e0000000000000000000}`, invalid},
+		{"padded zero integer exponent", `{"path":"a","offset":1e-0000000000000000000}`, ""},
 		{"trailing zero fraction exponent", `{"path":"a","offset":100e-2}`, ""},
 		{"nonzero fraction exponent", `{"path":"a","offset":1e-2}`, invalid},
 		{"null only", `{"path":"a","offset":1,"empty":"null"}`, invalid},

@@ -1767,6 +1767,35 @@ func TestParseToolCallsKeepsLiteralParameterOpeningInStringValue(t *testing.T) {
 	}
 }
 
+func TestParseToolCallsRejectsStringParameterAbsorbingInvocation(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(readFileTool)}
+	response := `<function_calls><invoke name="read_file"><parameter name="path">a</invoke><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`
+	calls, ok, err := decodeToolReply(response, tools)
+	if err == nil || ok || len(calls) != 0 {
+		t.Fatalf("ambiguous invocation was accepted: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+}
+
+func TestParseToolCallsPreservesManyLiteralParameterOpenings(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	text := strings.Repeat(`<parameter `, 2000)
+	object, _ := json.Marshal(map[string]string{"text": text})
+	response := `<function_calls><invoke name="edit"><parameter name="change">` + string(object) + `</parameter></invoke></function_calls>`
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args struct {
+		Change struct{ Text string }
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.Change.Text != text {
+		t.Fatal("literal parameter text changed")
+	}
+}
+
 func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit"><parameter name="change">`

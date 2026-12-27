@@ -256,7 +256,15 @@ func (r *acpStagedReads) recordCompleted(e acpReadEvent) {
 		r.addCoverage(begin, stop)
 		return
 	}
-	if end-start+1 > agyReadMaxLines || to-from > agyReadMaxBytes {
+	if end-start+1 > agyReadMaxLines {
+		return
+	}
+	if to-from > agyReadMaxBytes {
+		stop := from + agyReadMaxBytes
+		if stop > to {
+			stop = to
+		}
+		r.addCoverage(from, stop)
 		return
 	}
 	r.addCoverage(from, to)

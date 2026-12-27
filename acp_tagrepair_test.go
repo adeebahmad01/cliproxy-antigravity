@@ -101,6 +101,10 @@ func TestHandoffFindings(t *testing.T) {
 			t.Errorf("lost finding %q: %q", fact, got)
 		}
 	}
+	raw, _ := json.Marshal(map[string]any{"status": "complete", "findings": []string{"发现三处差异。是否继续?请回复。"}})
+	if got := renderHandoff(string(raw)); got != "Blocked: 发现三处差异。" {
+		t.Errorf("unspaced multilingual question was not blocked: %q", got)
+	}
 }
 
 func TestACPMixedTagRecovery(t *testing.T) {

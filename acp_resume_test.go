@@ -225,6 +225,39 @@ func TestACPDisabledResumeForgetsInFlightSession(t *testing.T) {
 	}
 }
 
+func TestACPSessionIndexSkipsDuplicateIdleSessionID(t *testing.T) {
+	resumeFakeACP(t)
+	setConvIndex("")
+	dropAllConvs()
+	index := filepath.Join(t.TempDir(), "sessions.json")
+	records := []acpSessionRecord{
+		{Key: "old-key", SessionID: "shared-sess", LastUsed: time.Now(), TTL: time.Hour},
+		{Key: "fresh-key", SessionID: "new-sess", LastUsed: time.Now(), TTL: time.Hour},
+	}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(index, raw); err != nil {
+		t.Fatal(err)
+	}
+	acpConvs.Lock()
+	acpConvs.m["current-key"] = &acpConv{sessionID: "shared-sess", lastUsed: time.Now(), idleTTL: time.Hour}
+	acpConvs.Unlock()
+	setConvIndex(index)
+	acpConvs.Lock()
+	_, gotOld := acpConvs.m["old-key"]
+	_, gotCurrent := acpConvs.m["current-key"]
+	_, gotFresh := acpConvs.m["fresh-key"]
+	acpConvs.Unlock()
+	if gotOld {
+		t.Fatal("imported record with duplicate idle session id")
+	}
+	if !gotCurrent || !gotFresh {
+		t.Fatal("lost existing or unrelated session record")
+	}
+}
+
 func TestACPShutdownWaitsForRecentTurn(t *testing.T) {
 	prev := acpSettleWindow
 	acpSettleWindow = 300 * time.Millisecond

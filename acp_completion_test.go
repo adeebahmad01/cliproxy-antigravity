@@ -74,6 +74,27 @@ func TestStagedReadCoverageRequiresWholeFile(t *testing.T) {
 	}
 }
 
+func TestStagedReadCoverageCountsOffsetFreeLongLine(t *testing.T) {
+	longLayout := newACPStagedLayout(strings.Repeat("x", 2*agyReadMaxBytes) + "\n")
+	r := &acpStagedReads{path: "/prompt", pending: map[string]acpReadEvent{}, layout: longLayout}
+	raw := []byte(`{"update":{"toolCallId":"first","kind":"read","name":"read_file","locations":[{"path":"/prompt"}],"rawInput":{"Path":"/prompt","StartLine":1,"EndLine":1},"status":"completed"}}`)
+	r.observe(acpUpdate{Kind: "tool_call", tool: readEvent(raw)})
+	if r.complete() {
+		t.Fatal("first chunk alone should not complete long-line coverage")
+	}
+	for i, off := range []int{agyReadMaxBytes, 2 * agyReadMaxBytes} {
+		id := fmt.Sprintf("more%d", i)
+		input := fmt.Sprintf(`{"Path":"/prompt","StartLine":1,"EndLine":1,"ByteOffset":%d}`, off)
+		raw := []byte(`{"update":{"toolCallId":"` + id + `","kind":"read","name":"read_file","locations":[{"path":"/prompt"}],"rawInput":` + input + `,"status":"pending"}}`)
+		r.observe(acpUpdate{Kind: "tool_call", tool: readEvent(raw)})
+		done := []byte(`{"update":{"toolCallId":"` + id + `","status":"completed"}}`)
+		r.observe(acpUpdate{Kind: "tool_call_update", tool: readEvent(done)})
+	}
+	if !r.complete() {
+		t.Fatal("offset-free first chunk plus remaining chunks should complete coverage")
+	}
+}
+
 func TestEmptyCompletionEligibility(t *testing.T) {
 	for _, tt := range []struct {
 		reason, kind string

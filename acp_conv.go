@@ -196,10 +196,11 @@ func putConv(key string, c *acpConv) {
 		}
 	}
 	acpConvs.m[key] = c
+	fingerprint := c.fingerprint
 	evict = append(evict, sweepConvsLocked(c, now)...)
 	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
 	acpConvs.Unlock()
-	forgetClosedConv(c.fingerprint)
+	forgetClosedConv(fingerprint)
 	for _, v := range evict {
 		rememberClosedConv(v, evictionReason(v))
 	}
