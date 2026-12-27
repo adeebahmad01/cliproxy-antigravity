@@ -98,6 +98,12 @@ while IFS= read -r line; do
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       bdir="$HOME/.gemini/antigravity-cli/brain/$sid"
       mkdir -p "$bdir"
+      if [ -n "$IMG_QUOTA_RESPONSE" ] && { [ -z "$IMG_QUOTA_ONCE_MARKER" ] || [ ! -f "$IMG_QUOTA_ONCE_MARKER" ]; }; then
+        if [ -n "$IMG_QUOTA_ONCE_MARKER" ]; then : > "$IMG_QUOTA_ONCE_MARKER"; fi
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" "$IMG_QUOTA_RESPONSE"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
+        continue
+      fi
       ext="${IMG_FIXTURE_EXT:-png}"
       out="$bdir/generated-$session_n.$ext"
       cp "$IMG_FIXTURE_PATH" "$out"
@@ -1860,6 +1866,69 @@ func TestExecuteImageConcurrencyLimiterBlocksBeforeParseAndFetch(t *testing.T) {
 	}
 	if finishedAt.Before(relTime) {
 		t.Fatalf("executeImage finished (%v) before concurrency slot was released (%v)", finishedAt, relTime)
+	}
+}
+
+func TestImageGenerationQuotaExhaustedReturnsRateLimitWithoutRetryAndDoesNotCoolAccount(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	t.Setenv("IMG_QUOTA_RESPONSE", `generate_image → ERROR: image generation quota exceeded, try again later:\ntransport error (ResourceExhausted, HTTP 429):\nYou have exhausted your capacity on this model.\nYour quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)`)
+	t.Setenv("IMG_QUOTA_ONCE_MARKER", filepath.Join(t.TempDir(), "quota-once"))
+
+	req := rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	}
+	_, err := executeImage(req)
+	if err == nil {
+		t.Fatal("expected image quota failure")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 0 {
+		t.Fatalf("retry after = %d, want 0 so the host does not globally cool the credential for a model-scoped image quota", pe.RetryAfterSeconds)
+	}
+
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt for image quota failure, got %d: %q", len(lines), string(promptsRaw))
+	}
+
+	cfg, err := withAccount(currentConfig(), map[string]any{"home": home})
+	if err != nil {
+		t.Fatalf("withAccount: %v", err)
+	}
+	if coolingErr := accountCoolingError(cfg); coolingErr != nil {
+		t.Fatalf("image quota must not cool the whole account for text models: %v", coolingErr)
+	}
+
+	// The quota error is model-scoped, not a dead account: a later request on the
+	// same account must still run and can succeed on another image model variant.
+	resp, err := executeImage(req)
+	if err != nil {
+		t.Fatalf("expected later image request on the same account to run, got: %v", err)
+	}
+	if len(resp.Payload) == 0 {
+		t.Fatal("expected a generated image payload on the later request")
+	}
+	promptsRaw, readErr = os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log after later request: %v", readErr)
+	}
+	lines = strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected the later request to run one prompt (total 2), got %d: %q", len(lines), string(promptsRaw))
 	}
 }
 

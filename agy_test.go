@@ -823,6 +823,7 @@ func TestAgyQuotaReset(t *testing.T) {
 		{"Resets in 98h43m51s.", 98*time.Hour + 43*time.Minute + 51*time.Second},
 		{"resets in 30m", 30 * time.Minute},
 		{"Resets in 98h 43m 51s", 98*time.Hour + 43*time.Minute + 51*time.Second},
+		{"Your quota will reset after 4h43m57s.: RESOURCE_EXHAUSTED (code 429)", 4*time.Hour + 43*time.Minute + 57*time.Second},
 		{"No reset information", 0},
 		{"Resets soon", 0},
 	}

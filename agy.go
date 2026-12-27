@@ -1474,6 +1474,20 @@ func agyQuotaReset(msg string) time.Duration {
 			}
 		}
 	}
+	for _, marker := range []string{"quota will reset after ", "will reset after ", "resets after "} {
+		idx := strings.Index(lower, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := msg[idx+len(marker):]
+		if cut := strings.IndexAny(rest, ".\n\r,)"); cut >= 0 {
+			rest = rest[:cut]
+		}
+		rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+		if d, err := time.ParseDuration(rest); err == nil && d > 0 {
+			return d
+		}
+	}
 	const marker = "resets in "
 	idx := strings.Index(lower, marker)
 	if idx < 0 {

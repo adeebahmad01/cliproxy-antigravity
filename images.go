@@ -1157,11 +1157,17 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		return nil
 	}, turnCfg, nil)
 	if err != nil {
-		return nil, "", agyUsage{}, "", handleTOSFailover(cfg.AccountHome, err), retryable && !sawUpdate
+		err = handleTOSFailover(cfg.AccountHome, err)
+		return nil, "", agyUsage{}, "", err, retryable && !sawUpdate && !isImageQuotaError(err)
 	}
 
 	_, imgBytes, imgMIME, decodedImg, err := findAndDecodeGeneratedImage(brainDir, result.Response, inputHashes...)
 	if err != nil {
+		if isImageMissingError(err) && isImageQuotaFailureResponse(result.Response) {
+			quotaErr := imageQuotaErrorFromResponse(result.Response)
+			noteAccountCooldownFromError(cfg.AccountHome, quotaErr)
+			return nil, "", agyUsage{}, "", quotaErr, false
+		}
 		return nil, "", agyUsage{}, "", err, false
 	}
 	imgBytes, imgMIME, err = transcodeDecodedImage(imgBytes, decodedImg, imgMIME, outputFormat)
@@ -1169,6 +1175,37 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 		return nil, "", agyUsage{}, "", err, false
 	}
 	return imgBytes, imgMIME, result.Usage, effectiveModel, nil, false
+}
+
+func isImageQuotaError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == "agy_rate_limit"
+}
+
+func isImageMissingError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == "agy_image_missing"
+}
+
+func isImageQuotaFailureResponse(text string) bool {
+	lower := strings.ToLower(text)
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "image generation quota") {
+		return true
+	}
+	quota := strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted")
+	exhausted := strings.Contains(lower, "exhausted") || strings.Contains(lower, "exceeded") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests") || strings.Contains(lower, "429")
+	return quota && exhausted
+}
+
+func imageQuotaErrorFromResponse(text string) error {
+	// Image quota is model-scoped and can be exhausted on one image model while
+	// another still serves. Do not attach the long reset as retry_after_seconds:
+	// the host would cool the whole credential instead of retrying on another model.
+	msg := strings.TrimSpace(text)
+	return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity image generation quota exceeded"), http.StatusTooManyRequests)
 }
 
 func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
