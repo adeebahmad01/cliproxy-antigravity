@@ -982,7 +982,33 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 
 // A shorthand tag is evidence for matching a separate, strictly parsed
 // confirmation only. Never enable it for ordinary tool decoding.
-var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)">`)
+var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)` + `">`)
+
+// nextStructuralParameterOpen reports a recovered next-parameter boundary.
+// Only pure container-valued parameters use missing-close recovery, and only
+// when the preceding bytes are already a complete JSON value; literal
+// "<parameter" text inside a value stays data.
+func nextStructuralParameterOpen(text string, valueStart, limit int, kinds parameterKinds, cursor *int) int {
+	if kinds&parameterContainer == 0 || kinds&^parameterContainer != 0 {
+		return len(text)
+	}
+	paramOpen := nextToolDelimiter(text, "<parameter", valueStart, cursor)
+	for paramOpen < len(text) && paramOpen < limit {
+		after := paramOpen + len("<parameter")
+		if after < len(text) && strings.ContainsRune(" \t\r\n", rune(text[after])) {
+			beforeEnd := paramOpen
+			if invokeClose := strings.Index(text[valueStart:paramOpen], "</invoke>"); invokeClose >= 0 {
+				beforeEnd = valueStart + invokeClose
+			}
+			before := strings.TrimSpace(trimParameterLineBreaks(text[valueStart:beforeEnd]))
+			if before != "" && json.Valid([]byte(before)) {
+				return paramOpen
+			}
+		}
+		paramOpen = nextToolDelimiter(text, "<parameter", after, cursor)
+	}
+	return len(text)
+}
 
 func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, mixedCandidate bool, position *int) ([]openAIToolCall, string) {
 	propertiesByTool := map[string]map[string]json.RawMessage{}
@@ -1075,16 +1101,10 @@ func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixe
 			if _, duplicate := args[key]; duplicate {
 				return nil, "duplicate_parameter"
 			}
+			kinds := parameterSchemaKinds(schema)
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
-			paramOpen := nextToolDelimiter(text, "<parameter", valueStart, &nextParamOpen)
-			for paramOpen < len(text) {
-				after := paramOpen + len("<parameter")
-				if after < len(text) && strings.ContainsRune(" \t\r\n", rune(text[after])) {
-					break
-				}
-				paramOpen = nextToolDelimiter(text, "<parameter", after, &nextParamOpen)
-			}
+			paramOpen := nextStructuralParameterOpen(text, valueStart, paramClose, kinds, &nextParamOpen)
 			recovered := paramClose == len(text) || paramOpen < paramClose
 			valueEnd, restStart := paramClose, paramClose
 			if recovered && mixedCandidate {
@@ -1106,7 +1126,6 @@ func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixe
 			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
 			args[key] = valueText
 			value := strings.TrimSpace(valueText)
-			kinds := parameterSchemaKinds(schema)
 			var kind parameterKinds
 			if value != "" {
 				kind = parameterJSONKind(value[0])

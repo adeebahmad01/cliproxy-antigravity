@@ -28,9 +28,10 @@ type acpSessionRecord struct {
 
 var convIndex = struct {
 	sync.Mutex
-	path    string
-	version uint64 // bumped under acpConvs; a write never replaces a newer snapshot
-	written uint64
+	activate sync.Mutex // serializes setConvIndex without blocking path readers
+	path     string
+	version  uint64 // bumped under acpConvs; a write never replaces a newer snapshot
+	written  uint64
 }{}
 
 func convIndexPath() string {
@@ -45,30 +46,50 @@ func resumeEnabled() bool { return convIndexPath() != "" }
 // live reports whether the session is open on a running worker.
 func (c *acpConv) live() bool { return c.client != nil && c.client.alive() }
 
+// inFlightLocked reports whether key or sessionID belongs to a turn in progress.
+// The caller holds acpConvs.
+func inFlightLocked(key, sessionID string) bool {
+	for c, k := range acpConvs.inFlight {
+		if k == key || (sessionID != "" && c.sessionID == sessionID) {
+			return true
+		}
+	}
+	return false
+}
+
 // setConvIndex applies acp_session_index_file. Enabling it loads the sessions a
 // previous plugin process left behind; their workers are gone, so they start dormant.
 func setConvIndex(path string) {
+	convIndex.activate.Lock()
+	defer convIndex.activate.Unlock()
+
 	convIndex.Lock()
-	changed := convIndex.path != path
-	convIndex.path = path
+	if convIndex.path == path {
+		convIndex.Unlock()
+		return
+	}
+	if path == "" {
+		convIndex.path = ""
+		convIndex.Unlock()
+		return
+	}
+	// Read and merge the new file before publishing path: active writers keep
+	// targeting the old path, so they cannot replace the new file before load.
 	convIndex.Unlock()
-	if !changed || path == "" {
-		return
-	}
+
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
 	var records []acpSessionRecord
-	if json.Unmarshal(raw, &records) != nil {
-		log.Printf("cliproxy-antigravity: ignoring unreadable ACP session index")
-		return
+	if err == nil {
+		if json.Unmarshal(raw, &records) != nil {
+			log.Printf("cliproxy-antigravity: ignoring unreadable ACP session index")
+			records = nil
+		}
 	}
 	now := time.Now()
 	loaded := 0
 	acpConvs.Lock()
 	for _, r := range records {
-		if r.Key == "" || r.SessionID == "" || acpConvs.m[r.Key] != nil {
+		if r.Key == "" || r.SessionID == "" || acpConvs.m[r.Key] != nil || inFlightLocked(r.Key, r.SessionID) {
 			continue
 		}
 		c := &acpConv{sessionID: r.SessionID, lastUsed: r.LastUsed, idleTTL: r.TTL, note: r.Note, parked: r.Parked}
@@ -85,6 +106,9 @@ func setConvIndex(path string) {
 	evict := trimConvsLocked(acpConvs.limit)
 	acpConvs.Unlock()
 	closeConvs(evict)
+	convIndex.Lock()
+	convIndex.path = path
+	convIndex.Unlock()
 	if loaded > 0 {
 		log.Printf("cliproxy-antigravity: loaded %d dormant ACP sessions for resume", loaded)
 	}

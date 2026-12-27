@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -141,6 +142,45 @@ func TestACPFullReplayReasonsAndDivergence(t *testing.T) {
 		}
 	})
 
+	t.Run("tools changed among retained conversations", func(t *testing.T) {
+		diagReset(t)
+		diagRetain(t, cfgA, opts, tools, []chatMessage{system, user1}, "a1")
+		long := []chatMessage{diagMessage("system", "different agent")}
+		for i := 0; i < 20; i++ {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			long = append(long, diagMessage(role, fmt.Sprintf("unrelated %d", i)))
+		}
+		fp := fingerprintTranscript(convScope(cfgA, opts), cfgA.AccountHome, cfgA.Workdir, opts, tools, long)
+		putConv("long-unrelated", &acpConv{client: diagLiveConv().client, sessionID: "sess-long", fingerprint: fp})
+		edited := []json.RawMessage{json.RawMessage(typedEditTool)}
+		p := diagPlan(t, cfgA, opts, edited, []chatMessage{system, user1, assistant1, user2})
+		if p.reuse != nil || p.replay.Reason != "prefix_mismatch" || p.replay.Divergence != "tools" || p.replay.DivergenceHash == "" {
+			t.Fatalf("replay diagnostics = %+v reuse=%v", p.replay, p.reuse)
+		}
+	})
+
+	t.Run("account switched despite unrelated local session", func(t *testing.T) {
+		diagReset(t)
+		diagRetain(t, cfgA, opts, tools, []chatMessage{system, user1}, "a1")
+		local := []chatMessage{diagMessage("system", "different local agent")}
+		for i := 0; i < 20; i++ {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			local = append(local, diagMessage(role, fmt.Sprintf("local %d", i)))
+		}
+		fp := fingerprintTranscript(convScope(cfgB, opts), cfgB.AccountHome, cfgB.Workdir, opts, tools, local)
+		putConv("local-unrelated", &acpConv{client: diagLiveConv().client, sessionID: "sess-local", fingerprint: fp})
+		p := diagPlan(t, cfgB, opts, tools, []chatMessage{system, user1, assistant1, user2})
+		if p.reuse != nil || p.replay.Reason != "account_switched" || p.replay.Divergence != "" {
+			t.Fatalf("replay diagnostics = %+v reuse=%v", p.replay, p.reuse)
+		}
+	})
+
 	t.Run("session evicted", func(t *testing.T) {
 		diagReset(t)
 		conv := diagRetain(t, cfgA, opts, tools, []chatMessage{system, user1}, "a1")
@@ -185,6 +225,52 @@ func TestACPFullReplayReasonsAndDivergence(t *testing.T) {
 			t.Fatalf("replay diagnostics = %+v reuse=%v", p.replay, p.reuse)
 		}
 	})
+}
+
+func TestACPCacheHitPopulatesPlanFingerprint(t *testing.T) {
+	diagReset(t)
+	cfg := defaultConfig()
+	cfg.AccountHome = t.TempDir()
+	cfg.Workdir = t.TempDir()
+	tools := []json.RawMessage{json.RawMessage(readFileTool)}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high", HasTools: true}
+	system := diagMessage("system", "you are a careful agent")
+	user1 := diagMessage("user", "read sample.go")
+	assistant1 := diagMessage("assistant", "a1")
+	user2 := diagMessage("user", "now summarize")
+	diagRetain(t, cfg, opts, tools, []chatMessage{system, user1}, "a1")
+	p := diagPlan(t, cfg, opts, tools, []chatMessage{system, user1, assistant1, user2})
+	if p.reuse == nil {
+		t.Fatal("expected session reuse")
+	}
+	if p.fingerprint.empty() {
+		t.Fatal("cache hit left plan fingerprint empty")
+	}
+}
+
+func TestACPReplayLookupMissForIdenticalInFlightFingerprint(t *testing.T) {
+	diagReset(t)
+	cfg := defaultConfig()
+	cfg.AccountHome = t.TempDir()
+	cfg.Workdir = t.TempDir()
+	tools := []json.RawMessage{json.RawMessage(readFileTool)}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high", HasTools: true}
+	system := diagMessage("system", "you are a careful agent")
+	user1 := diagMessage("user", "read sample.go")
+	assistant1 := diagMessage("assistant", "a1")
+	user2 := diagMessage("user", "now summarize")
+	msgs := []chatMessage{system, user1, assistant1, user2}
+	last := lastAssistantIndex(msgs)
+	fp := fingerprintTranscript(convScope(cfg, opts), cfg.AccountHome, cfg.Workdir, opts, tools, msgs[:last+1])
+	conv := diagLiveConv()
+	conv.fingerprint = fp
+	acpConvs.Lock()
+	acpConvs.inFlight[conv] = convKey(convScope(cfg, opts), tools, msgs[:last+1])
+	acpConvs.Unlock()
+	diag := classifyReplayMiss(&acpPlan{fingerprint: fp})
+	if diag.Reason != "lookup_miss" || diag.Divergence != "" || diag.DivergenceHash != "" {
+		t.Fatalf("diagnostic = %+v", diag)
+	}
 }
 
 func TestACPFullReplayMetricsCarryReasonWithoutContent(t *testing.T) {

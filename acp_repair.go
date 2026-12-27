@@ -142,7 +142,7 @@ func renderHandoff(raw string) string {
 // Defense in depth for requests incorrectly put in a findings item. Mask
 // quoted literals without moving byte offsets, then retain preceding facts.
 var handoffLiteral = regexp.MustCompile("`[^`\\n]*`|\"[^\"\\n]*\"|“[^”\\n]*”|‘[^’\\n]*’|«[^»\\n]*»")
-var handoffRequestPattern = regexp.MustCompile(`(?i)[?？؟]|\b(?:please\s+(?:allow|approve|authori[sz]e|confirm|permit|reply|let me|grant|retry|provide|send)|(?:need|require|await|waiting for)\s+(?:your|user)\s+(?:permission|approval|authori[sz]ation|confirmation|reply|input)|(?:once|when|if) you (?:give|approve|confirm|allow|send|provide)|(?:can|could|would|will) you (?:send|provide|approve|confirm|allow|let|grant)|(?:can|may|should) I (?:continue|proceed|retry|run)|(?:mohon|tolong) (?:izin|konfirmasi|kirim|setujui)|boleh saya)\b|请(?:确认|允许|批准)`)
+var handoffRequestPattern = regexp.MustCompile(`(?i)[？؟]|\?(?:[[:space:]"'”’»)\]}*_!?;,\x60]|$)|\b(?:please\s+(?:allow|approve|authori[sz]e|confirm|permit|reply|let me|grant|retry|provide|send)|(?:need|require|await|waiting for)\s+(?:your|user)\s+(?:permission|approval|authori[sz]ation|confirmation|reply|input)|(?:once|when|if) you (?:give|approve|confirm|allow|send|provide)|(?:can|could|would|will) you (?:send|provide|approve|confirm|allow|let|grant)|(?:can|may|should) I (?:continue|proceed|retry|run)|(?:mohon|tolong) (?:izin|konfirmasi|kirim|setujui)|boleh saya)\b|请(?:确认|允许|批准)`)
 
 func handoffRequestStart(fact string) int {
 	plain := handoffLiteral.ReplaceAllStringFunc(fact, func(s string) string { return strings.Repeat(" ", len(s)) })
@@ -217,11 +217,6 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	if rejected == nil {
 		return result, conv, nil
 	}
-	if expected == nil && opts.recovery != nil && !opts.WebSearch && malformedBatchNeedsReplan(result.Response) {
-		if allowed := replanTools(tools); len(allowed) > 0 {
-			return replanMixedACP(ctx, cfg, opts, plan, result, conv, "", allowed)
-		}
-	}
 	// Native activity means earlier client actions may already be visible. Never
 	// regenerate or locally repair this batch; only one fresh inspection is safe.
 	if expected == nil && lateInspectionEligible(result, opts.recovery != nil) {
@@ -254,6 +249,11 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 				log.Printf("cliproxy-antigravity: local parameter tag repair fixes=%d reason=%s elapsed_us=%d", count, reason, time.Since(start).Microseconds())
 				return result, conv, nil
 			}
+		}
+	}
+	if expected == nil && opts.recovery != nil && !opts.WebSearch && (localRepair || lateInspectionEligible(result, opts.recovery != nil)) && malformedBatchNeedsReplan(result.Response) {
+		if allowed := replanTools(tools); len(allowed) > 0 {
+			return replanMixedACP(ctx, cfg, opts, plan, result, conv, "", allowed)
 		}
 	}
 	usage := result.Usage

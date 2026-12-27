@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestStagedReadEvidence(t *testing.T) {
 	for _, tc := range []struct {
@@ -14,12 +18,59 @@ func TestStagedReadEvidence(t *testing.T) {
 		{`{"command":"x"}`, true},
 		{`{"path":"/prompt","offset":1,"limit":2}`, false},
 	} {
-		r := acpStagedReads{path: "/prompt", pending: map[string]bool{}}
+		r := acpStagedReads{path: "/prompt", pending: map[string]acpReadEvent{}}
 		event := readEvent([]byte(`{"update":{"toolCallId":"r","kind":"read","locations":[{"path":"/prompt"}],"rawInput":` + tc.input + `,"status":"completed"}}`))
 		r.observe(acpUpdate{Kind: "tool_call", tool: event})
 		if r.unsafe != tc.unsafe {
 			t.Errorf("input %s: unsafe=%v", tc.input, r.unsafe)
 		}
+	}
+}
+
+func TestStagedReadCoverageRequiresWholeFile(t *testing.T) {
+	layout := newACPStagedLayout("one\ntwo\nthree\nfour\nfive\n")
+	r := &acpStagedReads{path: "/prompt", pending: map[string]acpReadEvent{}, layout: layout}
+	read := func(id, input string) {
+		raw := []byte(`{"update":{"toolCallId":"` + id + `","kind":"read","name":"read_file","locations":[{"path":"/prompt"}],"rawInput":` + input + `,"status":"pending"}}`)
+		r.observe(acpUpdate{Kind: "tool_call", tool: readEvent(raw)})
+	}
+	finish := func(id string) {
+		raw := []byte(`{"update":{"toolCallId":"` + id + `","status":"completed"}}`)
+		r.observe(acpUpdate{Kind: "tool_call_update", tool: readEvent(raw)})
+	}
+	read("r1", `{"Path":"/prompt","StartLine":1,"EndLine":2}`)
+	finish("r1")
+	if r.complete() {
+		t.Fatal("partial staged read counted as complete")
+	}
+	read("r2", `{"Path":"/prompt","StartLine":3,"EndLine":5}`)
+	finish("r2")
+	if !r.complete() {
+		t.Fatal("complete staged coverage not recognized")
+	}
+
+	bare := &acpStagedReads{path: "/prompt", pending: map[string]acpReadEvent{}, layout: layout}
+	raw := []byte(`{"update":{"toolCallId":"r3","kind":"read","name":"read_file","locations":[{"path":"/prompt"}],"rawInput":{"Path":"/prompt"},"status":"completed"}}`)
+	bare.observe(acpUpdate{Kind: "tool_call", tool: readEvent(raw)})
+	if !bare.complete() {
+		t.Fatal("bare read of small staged file not complete")
+	}
+
+	longLayout := newACPStagedLayout(strings.Repeat("x", 2*agyReadMaxBytes) + "\n")
+	longReads := &acpStagedReads{path: "/prompt", pending: map[string]acpReadEvent{}, layout: longLayout}
+	for i, off := range []int{0, agyReadMaxBytes, 2 * agyReadMaxBytes} {
+		id := fmt.Sprintf("long%d", i)
+		input := fmt.Sprintf(`{"Path":"/prompt","StartLine":1,"EndLine":1,"ByteOffset":%d}`, off)
+		raw := []byte(`{"update":{"toolCallId":"` + id + `","kind":"read","name":"read_file","locations":[{"path":"/prompt"}],"rawInput":` + input + `,"status":"pending"}}`)
+		longReads.observe(acpUpdate{Kind: "tool_call", tool: readEvent(raw)})
+		done := []byte(`{"update":{"toolCallId":"` + id + `","status":"completed"}}`)
+		longReads.observe(acpUpdate{Kind: "tool_call_update", tool: readEvent(done)})
+		if i < 2 && longReads.complete() {
+			t.Fatal("partial long-line staged read counted as complete")
+		}
+	}
+	if !longReads.complete() {
+		t.Fatal("all byte-offset staged chunks not complete")
 	}
 }
 

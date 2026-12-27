@@ -95,7 +95,7 @@ func TestHandoffFindings(t *testing.T) {
 			t.Errorf("request %q: %q", request, got)
 		}
 	}
-	for _, fact := range []string{"The parser rejects the literal string “Please confirm”.", "The flag is `Please approve this action.`", "The command requires permission to run.", "Permission was denied. No edits made.", "The prompt says \"Can I retry?\"."} {
+	for _, fact := range []string{"The parser rejects the literal string “Please confirm”.", "The flag is `Please approve this action.`", "The command requires permission to run.", "Permission was denied. No edits made.", "The prompt says \"Can I retry?\".", "Verified the endpoint https://example.com/items?id=7 returns 404.", "The code uses user?.name in app.ts.", "Verified the endpoint https://example.com/items returns 404."} {
 		raw, _ := json.Marshal(map[string]any{"status": "complete", "findings": []string{fact}})
 		if got := renderHandoff(string(raw)); got != fact {
 			t.Errorf("lost finding %q: %q", fact, got)
@@ -178,6 +178,36 @@ func TestACPMixedTagRecovery(t *testing.T) {
 				t.Fatalf("wrong recovery outcome: %v, tool=%t", err, strings.Contains(out, `"tool_calls"`))
 			}
 		})
+	}
+}
+
+func TestACPLocalTagRepairBeforeLargeBatchReplan(t *testing.T) {
+	cfg, promptLog := parkFakeACP(t, false)
+	cfg.ACPRepairParameterTags = true
+	cfg.ACPRecoveryTimeout = 5 * time.Second
+	const good = `<invoke name="edit"><parameter name="change">{"text":"v"}</parameter></invoke>`
+	large := "<function_calls>" + strings.Replace(good, `<parameter name="change">`, `<change>`, 1)
+	for i := 1; i < 9; i++ {
+		large += good
+	}
+	large += "</function_calls>"
+	raw, _ := json.Marshal(large)
+	t.Setenv("ACP_TEST_REPLY_JSON", string(raw))
+	emit, closeFn := chatStreamEmitChunk, chatStreamClose
+	defer func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn }()
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, b []byte) error { stream.Write(b); return nil }
+	var terminal error
+	chatStreamClose = func(_ string, err error) { terminal = err }
+	executeStreamACP(rpcExecutorRequest{StreamID: "large", Payload: []byte(`{"messages":[` + parkHistory + `],"tools":[` + typedEditTool + `,` + readFileTool + `]}`)}, cfg, agyOptions{HasTools: true})
+	if terminal != nil {
+		t.Fatalf("large batch local repair failed: %v", terminal)
+	}
+	if !strings.Contains(stream.String(), `"tool_calls"`) || strings.Count(stream.String(), `"name":"edit"`) != 9 {
+		t.Fatalf("missing repaired large batch: %s", stream.String())
+	}
+	if ids, _ := promptSessions(t, promptLog); len(ids) != 1 {
+		t.Fatalf("prompts = %d; want local repair before replan", len(ids))
 	}
 }
 

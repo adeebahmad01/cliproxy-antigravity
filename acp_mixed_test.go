@@ -24,6 +24,54 @@ func TestACPMarkerInArgument(t *testing.T) {
 	}
 }
 
+func TestACPReasoningReleasesPendingTextAtChannelEnd(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	script := strings.Replace(fakeACPAgy, `"text":"**Thinking** it over"`, "\"text\":\"Inspect `module` `\"", 1)
+	if err := os.WriteFile(cfg.BinaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var reasoning strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		for _, line := range strings.Split(string(chunk), "\n") {
+			if !strings.HasPrefix(line, "data: {") {
+				continue
+			}
+			var frame struct {
+				Choices []struct {
+					Delta struct {
+						Reasoning string `json:"reasoning_content"`
+					}
+				}
+			}
+			if json.Unmarshal([]byte(line[6:]), &frame) == nil {
+				for _, choice := range frame.Choices {
+					reasoning.WriteString(choice.Delta.Reasoning)
+				}
+			}
+		}
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	req := rpcExecutorRequest{
+		StreamID: "pending-reasoning",
+		Model:    "agy/gemini-4-hydrogen",
+		Payload:  []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}],"tools":[` + readFileTool + `]}`),
+	}
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen", HasTools: true})
+	if closeErr != nil {
+		t.Fatalf("stream closed with error: %v", closeErr)
+	}
+	if reasoning.String() != "Inspect `module` `" {
+		t.Fatalf("reasoning = %q; want %q", reasoning.String(), "Inspect `module` `")
+	}
+}
+
 func TestACPProtocolEverySplit(t *testing.T) {
 	for _, marker := range []string{"<function_calls>", "<invoke name=", "<parameter name=", "```tool_calls\n"} {
 		for _, prefix := range []string{"", "Working. ", "Working.\r\n  ", "`module`\n"} {
@@ -194,6 +242,18 @@ func TestACPMixedStream(t *testing.T) {
 				t.Fatalf("expected literal text: %s", s)
 			}
 		})
+	}
+}
+
+func TestCheckedBatchAllowsLiteralProtocolTextAndResolvesAliases(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	literal := `<function_calls><invoke name="edit"><parameter name="change">{"text":"Use <invoke> for a call."}</parameter></invoke></function_calls>`
+	if got := checkedInvokeBatch(literal, tools, false); len(got) != 1 {
+		t.Fatalf("literal protocol text rejected: %v", got)
+	}
+	alias := `<function_calls><invoke name="tools:edit"><parameter name="change">{"text":"x"}</parameter></invoke></function_calls>`
+	if got := checkedInvokeBatch(alias, tools, false); len(got) != 1 {
+		t.Fatalf("tool alias rejected: %v", got)
 	}
 }
 

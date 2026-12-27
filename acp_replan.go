@@ -30,11 +30,25 @@ func parameterOpenIndex(frame string) int {
 	}
 }
 
-// parameterValueEnd finds the end of a parameter value whose opening tag has
-// already been consumed. A literal closing tag inside the value is data unless
-// the next token is structural. Without a structural close the remainder stays
-// inspectable so markers cannot hide behind a missing closing tag.
+// parameterValueEnd mirrors parseInvokeBatch: a parameter value ends at the
+// first closing tag or at the next structural parameter opening. Do not mask
+// across an explicit close, so transcript markers after it remain visible.
 func parameterValueEnd(body string) int {
+	closeAt := strings.Index(body, "</parameter>")
+	openAt := parameterOpenIndex(body)
+	switch {
+	case openAt >= 0 && (closeAt < 0 || openAt < closeAt):
+		return openAt
+	case closeAt >= 0:
+		return closeAt + len("</parameter>")
+	default:
+		return -1
+	}
+}
+
+// protocolValueEnd keeps a literal closing tag inside a value masked for the
+// log-only protocol shape helper. It is not used for safety decisions.
+func protocolValueEnd(body string) int {
 	for search := 0; ; {
 		i := strings.Index(body[search:], "</parameter>")
 		if i < 0 {

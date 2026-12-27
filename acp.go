@@ -1305,7 +1305,7 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
 		previousUsage := result.Usage
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		result, conv, err, _ = runACPWithRetention(ctx, cfg, opts, full, wrapped, onPromptStart, nil, plan)
 		if opts.recovery != nil {
 			result.Usage.addTurn(previousUsage)
 		}
@@ -1369,6 +1369,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		c, sessionID = reuse.client, reuse.sessionID
 		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	} else if reuse != nil && !resumeEnabled() {
+		forgetInFlightSession(reuse.sessionID)
 		return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
 	} else if reuse != nil {
 		// The worker that held this session is gone. Its cache follows the
@@ -1380,6 +1381,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 			c, err = acquireACP(cfg)
 		}
 		if err != nil {
+			forgetInFlightSession(reuse.sessionID)
 			return agyResult{}, nil, err, false
 		}
 		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
@@ -1394,6 +1396,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 			log.Printf("cliproxy-antigravity: ACP session resume failed; replaying: %v", err)
 			rememberClosedConv(reuse, "session_evicted")
 			c.closeSession(sessionID)
+			forgetInFlightSession(sessionID)
 			// Retryable before any output: the caller replays the full transcript.
 			return agyResult{}, nil, errors.New("session not found: resume failed"), true
 		}
@@ -1438,7 +1441,7 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	}
 	sink := c.register(sessionID)
 	if opts.recovery != nil && plan != nil && !opts.WebSearch && len(plan.staged) > 0 {
-		sink.stagedReads = &acpStagedReads{path: plan.staged[len(plan.staged)-1], pending: make(map[string]bool)}
+		sink.stagedReads = &acpStagedReads{path: plan.staged[len(plan.staged)-1], pending: make(map[string]acpReadEvent), layout: plan.stagedLayout}
 	}
 	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
@@ -1677,10 +1680,10 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		if err != nil && cfg.ACPRecoveryTimeout > 0 {
 			result.Usage = usage
 		}
-		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && !reads.unsafe && len(reads.pending) == 0 && !completion.unsupportedRequest && completion.permissions == 0 && completion.stop == "end_turn" {
+		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && len(reads.pending) == 0 && !completion.unsupportedRequest && completion.permissions == 0 && completion.stop == "end_turn" && reads.complete() {
 			completion.stagedReadOnly = true
 		}
-		if reads := sink.stagedReads; reads != nil && reads.completed > 0 {
+		if reads := sink.stagedReads; reads != nil && reads.complete() {
 			completion.stagedRead = true
 		}
 		result.completion = completion

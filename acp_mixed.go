@@ -160,6 +160,17 @@ func (g *acpReasoningGuard) visible(chunk string) string {
 	return text[:end]
 }
 
+// drain releases ordinary pending reasoning when the thought channel ends.
+// A held frame start is deliberately suppressed.
+func (g *acpReasoningGuard) drain() string {
+	if g.held {
+		return ""
+	}
+	text := g.pending
+	g.pending = ""
+	return text
+}
+
 func canRepairLeadingFrame(prefix, block string, result agyResult, opts agyOptions, lateInspection, stagedOnly bool) bool {
 	return !lateInspection && !stagedOnly && result.completion.canContinue() &&
 		strings.TrimSpace(prefix) == "" && !hasSimulatedTurnMarker(block) && opts.recovery != nil && !opts.WebSearch
@@ -368,7 +379,7 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 				break
 			}
 			value, rest, closed := strings.Cut(body[len(tag):], "</parameter>")
-			if !closed || strings.Contains(value, "<invoke") || strings.Contains(value, "</invoke") || strings.Contains(value, "<parameter") || strings.Contains(value, "<function_calls") || strings.Contains(value, "</function_calls") {
+			if !closed || strings.Contains(value, "<parameter") {
 				return nil
 			}
 			hasParam = true
@@ -397,8 +408,9 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 	if !valid || len(calls) != len(names) {
 		return nil
 	}
+	declared := toolNamesFromSpecs(tools)
 	for i, c := range calls {
-		if c.Function.Name != names[i] {
+		if c.Function.Name != resolveToolName(names[i], declared) {
 			return nil
 		}
 	}
@@ -514,7 +526,7 @@ func protocolTagShape(text string) string {
 			names = append(names, name)
 		}
 		if name == "parameter" && opening {
-			if end := parameterValueEnd(text); end >= 0 {
+			if end := protocolValueEnd(text); end >= 0 {
 				text = text[end:]
 			} else if _, rest, ok := strings.Cut(text, "</parameter>"); ok {
 				text = rest

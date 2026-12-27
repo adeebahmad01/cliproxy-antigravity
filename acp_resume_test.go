@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -168,6 +169,60 @@ func TestACPSessionIndexDisabledDropsDeadSessions(t *testing.T) {
 		t.Fatalf("disabled index resumed: %q", resumed)
 	}
 	_ = firstID
+}
+
+func TestACPSessionIndexSkipsInFlightRecords(t *testing.T) {
+	resumeFakeACP(t)
+	setConvIndex("")
+	dropAllConvs()
+	index := filepath.Join(t.TempDir(), "sessions.json")
+	records := []acpSessionRecord{
+		{Key: "inflight-key", SessionID: "inflight-sess", LastUsed: time.Now(), TTL: time.Hour},
+		{Key: "other-key", SessionID: "inflight-sess", LastUsed: time.Now(), TTL: time.Hour},
+		{Key: "loaded-key", SessionID: "idle-sess", LastUsed: time.Now(), TTL: time.Hour},
+	}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(index, raw); err != nil {
+		t.Fatal(err)
+	}
+	acpConvs.Lock()
+	acpConvs.inFlight[&acpConv{sessionID: "inflight-sess"}] = "inflight-key"
+	acpConvs.Unlock()
+	setConvIndex(index)
+	acpConvs.Lock()
+	_, gotKey := acpConvs.m["inflight-key"]
+	_, gotSession := acpConvs.m["other-key"]
+	_, gotIdle := acpConvs.m["loaded-key"]
+	acpConvs.Unlock()
+	if gotKey || gotSession {
+		t.Fatal("loaded in-flight session record")
+	}
+	if !gotIdle {
+		t.Fatal("did not load idle session record")
+	}
+}
+
+func TestACPDisabledResumeForgetsInFlightSession(t *testing.T) {
+	setConvIndex("")
+	dropAllConvs()
+	t.Cleanup(dropAllConvs)
+	reuse := &acpConv{sessionID: "stale"}
+	acpConvs.Lock()
+	acpConvs.inFlight[reuse] = "stale-key"
+	acpConvs.Unlock()
+	_, _, _, retryable := runACPWithRetention(context.Background(), defaultConfig(), agyOptions{}, nil, func(acpUpdate) error { return nil }, nil, reuse, nil)
+	if !retryable {
+		t.Fatal("expected retryable error")
+	}
+	acpConvs.Lock()
+	stale := len(acpConvs.inFlight)
+	acpConvs.Unlock()
+	if stale != 0 {
+		t.Fatalf("in-flight entries = %d; want 0", stale)
+	}
 }
 
 func TestACPShutdownWaitsForRecentTurn(t *testing.T) {

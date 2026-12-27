@@ -123,6 +123,28 @@ func forgetInFlightSession(sessionID string) {
 	}
 }
 
+// setConvFingerprint publishes a fingerprint update under the same lock used by
+// persistConvs and classifyReplayMiss. The conversation may already be visible
+// in acpConvs.inFlight after takeConv.
+func setConvFingerprint(c *acpConv, fp transcriptFingerprint) {
+	if c == nil {
+		return
+	}
+	acpConvs.Lock()
+	c.fingerprint = fp
+	acpConvs.Unlock()
+}
+
+func convFingerprintCopy(c *acpConv) transcriptFingerprint {
+	if c == nil {
+		return transcriptFingerprint{}
+	}
+	acpConvs.Lock()
+	fp := c.fingerprint
+	acpConvs.Unlock()
+	return fp
+}
+
 func evictionReason(c *acpConv) string {
 	if c != nil && c.client != nil && !c.live() {
 		return "worker_lost"
@@ -283,9 +305,10 @@ type acpPlan struct {
 	fingerprint   transcriptFingerprint
 	mediaRefs     []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
-	staged      []string
-	stagedBytes int
-	stagedRead  bool // agy completed a read of a staged prompt file in this request.
+	staged       []string
+	stagedBytes  int
+	stagedLayout *acpStagedLayout
+	stagedRead   bool // agy completed reads covering the whole staged prompt file in this request.
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
@@ -341,6 +364,7 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool, pat
 	}
 	p.staged = append(p.staged, path)
 	p.stagedBytes = len(text)
+	p.stagedLayout = newACPStagedLayout(text)
 	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
 	if followUp {
 		return followUpHandoffPrompt(path, text, tools > 0, paths...), nil
@@ -390,7 +414,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	// sent again in case agy never read them (for example a staged file that has since been removed).
 	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
 	if conv := takeConv(rkey); conv != nil {
-		conv.fingerprint = ensureFingerprint()
+		setConvFingerprint(conv, ensureFingerprint())
 		plan.cacheMetric = "retry_reuse"
 		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 		note := emptyRetryNote
@@ -408,8 +432,9 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	conv := takeConv(key)
 	if conv != nil {
 		plan.cacheMetric = "lookup_reuse"
-		if conv.fingerprint.empty() {
-			conv.fingerprint = ensureFingerprint()
+		fp := ensureFingerprint()
+		if convFingerprintCopy(conv).empty() {
+			setConvFingerprint(conv, fp)
 		}
 	} else {
 		plan.cacheMetric = "full_replay"
@@ -434,7 +459,7 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	if last > 0 && !strings.EqualFold(strings.TrimSpace(chatReq.Messages[last-1].Role), "assistant") && lastAssistantIndex(chatReq.Messages[:last]) >= 0 && !hasToolCalls(chatReq.Messages[last].ToolCalls) {
 		nkey := retryKey(plan.scope, plan.tools, chatReq.Messages[:last])
 		if conv := takeConv(nkey); conv != nil {
-			conv.fingerprint = ensureFingerprint()
+			setConvFingerprint(conv, ensureFingerprint())
 			plan.cacheMetric = "failure_notice_reuse"
 			convDebug(plan.debug, map[string]any{"event": "lookup-notice", "key": nkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
 			if err := plan.planFollowUp(conv, last-1, failedNoticeNote); err != nil {
@@ -519,8 +544,12 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 		fullPromptStaged := p.reuse == nil && len(p.staged) > 0
 		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 && !fullPromptStaged {
 			key := retryKey(p.scope, p.tools, p.messages)
-			conv.fingerprint = p.fingerprint
-			forgetClosedConv(conv.fingerprint)
+			fp := p.fingerprint
+			if fp.empty() {
+				fp = convFingerprintCopy(conv)
+			}
+			setConvFingerprint(conv, fp)
+			forgetClosedConv(fp)
 			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": key[:12], "n": len(p.messages)})
 			putConv(key, conv)
 			return
@@ -541,8 +570,9 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
 	key := convKey(p.scope, p.tools, history)
-	conv.fingerprint = fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history)
-	forgetClosedConv(conv.fingerprint)
+	fp := fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history)
+	setConvFingerprint(conv, fp)
+	forgetClosedConv(fp)
 	if p.debug != "" {
 		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
 			"scope": p.scope, "msgs": describeMessages(history)})
@@ -585,13 +615,17 @@ func (p *acpPlan) parkFailed(conv *acpConv, emitted string) {
 	if strings.TrimSpace(emitted) == "" {
 		conv.note = failedRetryNote
 		key = retryKey(p.scope, p.tools, p.messages)
-		conv.fingerprint = p.fingerprint
+		fp := p.fingerprint
+		if fp.empty() {
+			fp = convFingerprintCopy(conv)
+		}
+		setConvFingerprint(conv, fp)
 	} else {
 		conv.note = failedContinueNote
 		content, _ := json.Marshal(emitted)
 		history := append(append([]chatMessage(nil), p.messages...), chatMessage{Role: "assistant", Content: content})
 		key = convKey(p.scope, p.tools, history)
-		conv.fingerprint = fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history)
+		setConvFingerprint(conv, fingerprintTranscript(p.scope, p.cfg.AccountHome, p.cfg.Workdir, p.opts, p.tools, history))
 	}
 	convDebug(p.debug, map[string]any{"event": "park-failed", "key": key[:12], "n": len(p.messages), "text": emitted != ""})
 	log.Printf("cliproxy-antigravity: parked ACP session after rejected tool batch text=%t", strings.TrimSpace(emitted) != "")

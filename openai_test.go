@@ -1736,6 +1736,37 @@ func TestPrintMediaSurvivesToolCallContinuation(t *testing.T) {
 		}
 	})
 }
+func TestParseToolCallsKeepsLiteralParameterOpeningInStringValue(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"content":{"type":"string"}}}}}`)}
+	response := "<function_calls><invoke name=\"write\"><parameter name=\"content\">Literal: <parameter\nname=\"x\"></parameter></invoke></function_calls>"
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args map[string]string
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["content"] != "Literal: <parameter\nname=\"x\">" {
+		t.Fatalf("content = %q", args["content"])
+	}
+	editTools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	object := `<function_calls><invoke name="edit"><parameter name="change">{"text":"Literal: <parameter name=\"x\">"}</parameter></invoke></function_calls>`
+	calls, ok, err = decodeToolReply(object, editTools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("object parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var objectArgs struct {
+		Change struct{ Text string }
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &objectArgs); err != nil {
+		t.Fatal(err)
+	}
+	if objectArgs.Change.Text != `Literal: <parameter name="x">` {
+		t.Fatalf("argument value changed: %s", calls[0].Function.Arguments)
+	}
+}
+
 func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit"><parameter name="change">`

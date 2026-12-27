@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -254,54 +255,84 @@ func classifyReplayMiss(p *acpPlan) replayDiagnostic {
 	stored = append(stored, snapshotClosedFingerprints()...)
 
 	inHistory := historyHashes(in)
-	var bestSame, bestCross *transcriptFingerprint
-	bestSameScore, bestCrossScore := -1, -1
+	var best *transcriptFingerprint
+	var bestRank replayRank
 	for i := range stored {
 		cand := &stored[i]
+		if sameFingerprint(*cand, in) {
+			return replayDiagnostic{Reason: "lookup_miss"}
+		}
 		same := cand.ScopeHash == in.ScopeHash
 		sameSystem := cand.SystemHash == in.SystemHash
 		sameTools := cand.ToolsHash == in.ToolsHash
 		candHistory := historyHashes(*cand)
 		prefix := commonPrefixHashes(candHistory, inHistory)
 		overlap := prefix > 0 || hashOverlap(candHistory, inHistory, prefix)
-		score := prefix*2 + len(candHistory) + len(inHistory)
-		if sameSystem {
-			score += 4
-		}
-		if sameTools {
-			score += 4
-		}
-		if same {
-			score += 1000
-			if score > bestSameScore {
-				bestSameScore, bestSame = score, cand
+		if !same {
+			related := (sameSystem && sameTools && (overlap || len(candHistory) == len(inHistory))) || (cand.EnvHash == in.EnvHash && overlap)
+			if !related {
+				continue
 			}
-			continue
 		}
-		related := (sameSystem && sameTools && (overlap || len(candHistory) == len(inHistory))) || (cand.EnvHash == in.EnvHash && overlap)
-		if related && score > bestCrossScore {
-			bestCrossScore, bestCross = score, cand
+		rank := replayRank{prefix: prefix, overlap: overlap, sameSystem: sameSystem, sameTools: sameTools, sameLength: len(candHistory) == len(inHistory), sameScope: same, length: len(candHistory)}
+		if best == nil || betterReplayRank(rank, bestRank) {
+			best, bestRank = cand, rank
 		}
 	}
-	if bestSame != nil {
-		return divergenceDiagnostic(in, *bestSame)
-	}
-	if bestCross != nil {
-		if bestCross.AccountHash != in.AccountHash && bestCross.EnvHash == in.EnvHash {
+	if best != nil {
+		if best.ScopeHash == in.ScopeHash {
+			return divergenceDiagnostic(in, *best)
+		}
+		if best.AccountHash != in.AccountHash && best.EnvHash == in.EnvHash {
 			return replayDiagnostic{Reason: "account_switched"}
 		}
-		if bestCross.AccountHash == in.AccountHash && bestCross.EnvHash != in.EnvHash {
+		if best.AccountHash == in.AccountHash && best.EnvHash != in.EnvHash {
 			return replayDiagnostic{Reason: "scope_changed", Divergence: "scope", DivergenceIndex: -1, DivergenceHash: in.EnvHash}
 		}
-		if bestCross.AccountHash != in.AccountHash {
+		if best.AccountHash != in.AccountHash {
 			return replayDiagnostic{Reason: "account_switched"}
 		}
-		return divergenceDiagnostic(in, *bestCross)
+		return divergenceDiagnostic(in, *best)
 	}
 	if legacy || sameScope {
 		return replayDiagnostic{Reason: "lookup_miss"}
 	}
 	return replayDiagnostic{Reason: "no_session"}
+}
+
+func sameFingerprint(a, b transcriptFingerprint) bool {
+	return a.ScopeHash == b.ScopeHash && a.AccountHash == b.AccountHash && a.EnvHash == b.EnvHash &&
+		a.SystemHash == b.SystemHash && a.SystemCount == b.SystemCount && a.ToolsHash == b.ToolsHash &&
+		slices.Equal(a.Messages, b.Messages)
+}
+
+type replayRank struct {
+	prefix, length        int
+	overlap, sameSystem   bool
+	sameTools, sameLength bool
+	sameScope             bool
+}
+
+func betterReplayRank(a, b replayRank) bool {
+	if a.prefix != b.prefix {
+		return a.prefix > b.prefix
+	}
+	if a.overlap != b.overlap {
+		return a.overlap
+	}
+	if a.sameSystem != b.sameSystem {
+		return a.sameSystem
+	}
+	if a.sameTools != b.sameTools {
+		return a.sameTools
+	}
+	if a.sameLength != b.sameLength {
+		return a.sameLength
+	}
+	if a.sameScope != b.sameScope {
+		return a.sameScope
+	}
+	return a.length > b.length
 }
 
 func divergenceDiagnostic(in, stored transcriptFingerprint) replayDiagnostic {
@@ -333,8 +364,10 @@ func divergenceHashAt(fp transcriptFingerprint, index int) string {
 }
 
 func reuseFingerprint(reuse *acpConv, plan *acpPlan) transcriptFingerprint {
-	if reuse != nil && !reuse.fingerprint.empty() {
-		return reuse.fingerprint
+	if reuse != nil {
+		if fp := convFingerprintCopy(reuse); !fp.empty() {
+			return fp
+		}
 	}
 	if plan != nil {
 		return plan.fingerprint

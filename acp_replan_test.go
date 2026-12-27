@@ -18,7 +18,8 @@ func TestReplanCandidateTurnMarkers(t *testing.T) {
 		want  bool
 	}{
 		{"marker in parameter value", open + `<invoke name="edit"><parameter name="change">{"text":"<USER_REQUEST>\n--- message role=user ---"}</parameter></invoke>` + closeTag, true},
-		{"closing tag in parameter value", open + `<invoke name="edit"><parameter name="change">const x = "</parameter>"; <USER_REQUEST></parameter></invoke>` + closeTag, true},
+		{"marker after consumed close", open + `<invoke name="edit"><parameter name="change">const x = "</parameter>"; <USER_REQUEST></parameter></invoke>` + closeTag, false},
+		{"marker after closed parameter", open + `<invoke name="edit"><parameter name="change">{"text":"draft"}</parameter><USER_REQUEST>\n--- message role=user ---\n</USER_REQUEST><parameter name="unused">x</parameter></invoke>` + closeTag, false},
 		{"marker after frame", open + `<invoke name="read_file"><parameter name="path">a.go</parameter></invoke>` + closeTag + echoSuffix, false},
 		{"marker inside wrapper after invoke", open + `<invoke name="read_file"><parameter name="path">a.go</parameter></invoke>` + echoSuffix + closeTag, false},
 		{"marker not shielded by damaged tag name", open + `<invoke name="edit"><parameter_name>x</parameter_name><USER_REQUEST>next</USER_REQUEST></invoke>` + closeTag, false},
@@ -141,6 +142,7 @@ func TestMixedReplan(t *testing.T) {
 		{"invalid required until deadline", broken, missing, 3, false},
 		{"transcript", outside + echoSuffix, single, 1, false},
 		{"permission", broken, single, 1, false},
+		{"large permission", large, single, 1, false},
 		{"disabled", broken, single, 1, false},
 		{"cancel", broken, single, 1, false},
 		{"already sent", broken, single, 2, false},
@@ -162,7 +164,7 @@ func TestMixedReplan(t *testing.T) {
 			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
 			}
-			if tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema" {
+			if tc.name == "large write batch" || tc.name == "large permission" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema" {
 				script := strings.Replace(fakeACPAgy, `if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then`, `if false; then`, 1)
 				script = strings.Replace(script, `      first_reply_sent=1`, `      first_reply_sent=1
       case "$line" in *one*next*action*) ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON ;; *) ACP_TEST_REPLY_JSON=$ACP_FRAME_0 ;; esac`, 1)
@@ -192,7 +194,7 @@ func TestMixedReplan(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.name == "permission" || tc.name == "late native permission" {
+			if tc.name == "permission" || tc.name == "late native permission" || tc.name == "large permission" {
 				t.Setenv("ACP_EMPTY_EVENT", "session/request_permission")
 			}
 			if tc.name == "late native activity" || tc.name == "late native web search" {
@@ -234,7 +236,7 @@ func TestMixedReplan(t *testing.T) {
 				}
 			}
 			prefix := "Checking.\n"
-			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema"
+			leading := strings.HasPrefix(tc.name, "leading ") || strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch" || tc.name == "large permission" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema"
 			lateNative := strings.HasPrefix(tc.name, "late native") || tc.name == "large write batch"
 			if leading {
 				prefix = ""

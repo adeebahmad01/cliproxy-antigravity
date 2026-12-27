@@ -447,8 +447,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	var reasoningGuard acpReasoningGuard
-	onUpdate := func(u acpUpdate) error {
-		if opts.HasTools && u.Kind == "agent_thought_chunk" {
+	var processUpdate func(acpUpdate, bool) error
+	processUpdate = func(u acpUpdate, guarded bool) error {
+		if opts.HasTools && guarded && u.Kind == "agent_thought_chunk" {
 			u.Text = reasoningGuard.visible(u.Text)
 			if u.Text == "" {
 				return nil
@@ -515,6 +516,25 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		}
 		emittedLen = end
 		return out.emit(map[string]any{"content": pending}, nil, nil)
+	}
+	onUpdate := func(u acpUpdate) error {
+		if opts.HasTools && u.Kind != "agent_thought_chunk" {
+			if pending := reasoningGuard.drain(); pending != "" {
+				if err := processUpdate(acpUpdate{Kind: "agent_thought_chunk", Text: pending}, false); err != nil {
+					return err
+				}
+			}
+		}
+		return processUpdate(u, true)
+	}
+	flushReasoningGuard := func() error {
+		if !opts.HasTools {
+			return nil
+		}
+		if pending := reasoningGuard.drain(); pending != "" {
+			return processUpdate(acpUpdate{Kind: "agent_thought_chunk", Text: pending}, false)
+		}
+		return nil
 	}
 
 	if cfg.ACPRecoveryTimeout > 0 {
@@ -596,6 +616,10 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	if err != nil {
 		parkFailed()
 		closeFailure(err)
+		return
+	}
+	if flushErr := flushReasoningGuard(); flushErr != nil {
+		out.closeError(flushErr)
 		return
 	}
 
