@@ -1783,6 +1783,25 @@ func TestParseToolCallsAllowsLiteralInvokedTagInStringParameter(t *testing.T) {
 	}
 }
 
+func TestParseToolCallsRejectsMalformedInvocationTransitionInStringParameter(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"}}}}}`),
+	}
+	for _, tc := range []struct{ name, opening string }{
+		{"single_quotes", `<invoke name='read_file'>`},
+		{"newline_before_name", "<invoke\nname=\"read_file\">"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content">a</invoke>` + tc.opening + `<parameter name="path">b</parameter></invoke></function_calls>`
+			calls, ok, err := decodeToolReply(response, tools)
+			if err == nil || ok || len(calls) != 0 {
+				t.Fatalf("malformed invocation was absorbed: ok=%v err=%v calls=%v", ok, err, calls)
+			}
+		})
+	}
+}
+
 func TestParseToolCallsRejectsStringParameterAbsorbingInvocation(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(readFileTool)}
 	response := `<function_calls><invoke name="read_file"><parameter name="path">a</invoke><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`

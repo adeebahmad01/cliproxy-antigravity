@@ -2030,6 +2030,8 @@ func TestIsImageQuotaFailureResponse(t *testing.T) {
 		{"resource_exhausted_code_429", "RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.", true},
 		{"quota_mention_not_exhaustion", "I cannot determine the image generation quota because image-generator is unavailable.", false},
 		{"negated_exhaustion", "Image generation quota was not exceeded and remains available.", false},
+		{"depletion_wording_still_exhausted", "Image generation quota exceeded: no quota remaining. RESOURCE_EXHAUSTED (code 429)", true},
+		{"uncertain_reset_time_still_exhausted", "Image generation quota exceeded. Cannot determine the reset time.", true},
 		{"unrelated_image_generation_text", "The image generation quota setting is documented in the README.", false},
 	}
 	for _, tc := range cases {

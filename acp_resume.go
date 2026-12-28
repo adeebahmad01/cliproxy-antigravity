@@ -247,7 +247,6 @@ func (c *acpClient) resumeSession(ctx context.Context, sessionID, cwd string) (a
 		info.SessionID = sessionID
 	}
 	if info.SessionID != sessionID {
-		c.closeSession(info.SessionID)
 		return info, pError("invalid_upstream_response", "agy acp resumed a different session", 502)
 	}
 	return info, nil

@@ -984,6 +984,18 @@ var mixedParameterPattern = regexp.MustCompile(`^<([a-zA-Z_][a-zA-Z_0-9]*)` + `"
 // valueStart without repeatedly re-validating prefixes.
 // hasInvocationTransition reports a closing invoke tag followed by another
 // invocation before the parameter's own closing tag.
+func isInvocationOpening(s string) bool {
+	const tag = "<invoke"
+	if !strings.HasPrefix(s, tag) || len(s) == len(tag) {
+		return false
+	}
+	switch s[len(tag)] {
+	case ' ', '\t', '\r', '\n', '>', '/':
+		return true
+	}
+	return false
+}
+
 func hasInvocationTransition(value string) bool {
 	for {
 		i := strings.Index(value, "</invoke>")
@@ -991,7 +1003,7 @@ func hasInvocationTransition(value string) bool {
 			return false
 		}
 		rest := strings.TrimSpace(value[i+len("</invoke>"):])
-		if invokePattern.MatchString(rest) {
+		if isInvocationOpening(rest) {
 			return true
 		}
 		value = value[i+len("</invoke>"):]

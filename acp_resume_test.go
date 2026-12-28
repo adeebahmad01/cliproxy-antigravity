@@ -20,7 +20,9 @@ func resumeFakeACP(t *testing.T) (pluginConfig, string, string, string) {
 	script := strings.Replace(fakeACPAgy, "    session/close)\n", `    session/resume)
       rsid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
       printf '%s\n' "$rsid" >> "$ACP_RESUME_LOG"
-      if [ "$ACP_RESUME_FAIL" = "1" ]; then
+      if [ "$ACP_RESUME_WRONG_ID" = "1" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"unrelated-session"}}\n' "$id"
+      elif [ "$ACP_RESUME_FAIL" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$rsid"
@@ -137,6 +139,27 @@ func TestACPSessionResumesAfterWorkerLoss(t *testing.T) {
 	id, text := lastPrompt(t, promptLog)
 	if resumed, _ := os.ReadFile(resumeLog); strings.TrimSpace(string(resumed)) != firstID || id != firstID || strings.Contains(text, "kiwi") {
 		t.Fatalf("resumed=%q prompt session=%q text=%q", resumed, id, text)
+	}
+}
+
+func TestACPSessionResumeMismatchKeepsUnrelatedSessionSink(t *testing.T) {
+	cfg, _, _, index := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	simulateRestart(t, index)
+	t.Setenv("ACP_RESUME_WRONG_ID", "1")
+	c, err := acquireACP(cfg)
+	if err != nil {
+		t.Fatalf("acquireACP: %v", err)
+	}
+	t.Cleanup(func() { c.busy.Add(-1) })
+	sink := c.register("unrelated-session")
+	follow, _ := json.Marshal(reply)
+	runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+	c.mu.Lock()
+	got := c.sessions["unrelated-session"]
+	c.mu.Unlock()
+	if got != sink {
+		t.Fatal("resume-ID mismatch closed or replaced an unrelated session sink")
 	}
 }
 

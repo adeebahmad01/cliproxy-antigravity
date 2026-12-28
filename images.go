@@ -1197,17 +1197,6 @@ func isImageQuotaFailureResponse(text string) bool {
 	if lower == "" {
 		return false
 	}
-	for _, negated := range []string{
-		"cannot determine", "can't determine", "unable to determine",
-		"not exhausted", "not exceeded", "not reached",
-		"did not exhaust", "did not exceed", "has not been exhausted", "has not been exceeded",
-		"hasn't been exhausted", "hasn't been exceeded", "no quota",
-		"quota not ", "quota is not", "quota was not",
-	} {
-		if strings.Contains(lower, negated) {
-			return false
-		}
-	}
 	for _, positive := range []string{
 		"image generation quota exceeded", "image generation quota exhausted", "image generation quota reached",
 		"image generation quota has been exhausted", "image generation quota is exhausted",
@@ -1216,6 +1205,16 @@ func isImageQuotaFailureResponse(text string) bool {
 	} {
 		if strings.Contains(lower, positive) {
 			return true
+		}
+	}
+	for _, negated := range []string{
+		"not exhausted", "not exceeded", "not reached",
+		"did not exhaust", "did not exceed", "has not been exhausted", "has not been exceeded",
+		"hasn't been exhausted", "hasn't been exceeded",
+		"quota not ", "quota is not", "quota was not",
+	} {
+		if strings.Contains(lower, negated) {
+			return false
 		}
 	}
 	quota := strings.Contains(lower, "quota") || strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted")
