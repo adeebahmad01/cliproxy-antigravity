@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,9 @@ func resumeFakeACP(t *testing.T) (pluginConfig, string, string, string) {
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":123}}\n' "$id"
       elif [ "$ACP_RESUME_FAIL" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
+      elif [ -n "$ACP_RESUME_DELAY" ]; then
+        sleep "$ACP_RESUME_DELAY"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$rsid"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$rsid"
       fi
@@ -180,6 +184,35 @@ func TestACPSessionResumeMalformedResponseReplays(t *testing.T) {
 				t.Fatalf("malformed resume response did not fall back to replay: %q", text)
 			}
 		})
+	}
+}
+
+func TestACPSessionResumeDeadlinePreservesTimeout(t *testing.T) {
+	cfg, _, _, index := resumeFakeACP(t)
+	reply := runResumeTurn(t, cfg, resumeFirst)
+	simulateRestart(t, index)
+	t.Setenv("ACP_RESUME_DELAY", "0.5")
+	follow, _ := json.Marshal(reply)
+	messages := resumeFirst + `,{"role":"assistant","content":` + string(follow) + `},{"role":"user","content":"which word?"}`
+	req := rpcExecutorRequest{Model: "agy/gemini-4-hydrogen", Payload: []byte(`{"messages":[` + messages + `]}`)}
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if plan.reuse == nil {
+		t.Fatal("expected reuse plan")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, _, err = runACP(ctx, cfg, opts, plan, nil, nil, nil)
+	if err == nil {
+		t.Fatal("expected resume timeout")
+	}
+	pe := asPluginError(err)
+	if pe == nil || pe.Code != "agy_timeout" || pe.HTTPStatus != http.StatusGatewayTimeout || !pe.Retryable {
+		t.Fatalf("resume timeout classified as %+v, want retryable agy_timeout/504", pe)
 	}
 }
 

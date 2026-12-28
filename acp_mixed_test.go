@@ -355,6 +355,14 @@ func TestCheckedBatchAllowsLiteralProtocolTextAndResolvesAliases(t *testing.T) {
 	if got := checkedInvokeBatch(literal, tools, false); len(got) != 1 {
 		t.Fatalf("literal protocol text rejected: %v", got)
 	}
+	literalParameter := `<function_calls><invoke name="edit"><parameter name="change">{"text":"Use <parameter name=\"x\"> here."}</parameter></invoke></function_calls>`
+	if got := checkedInvokeBatch(literalParameter, tools, false); len(got) != 1 {
+		t.Fatalf("literal parameter text rejected: %v", got)
+	}
+	missingClose := `<function_calls><invoke name="edit"><parameter name="change">{"text":"a"}<parameter name="change">{"text":"b"}</parameter></invoke></function_calls>`
+	if got := checkedInvokeBatch(missingClose, tools, false); len(got) != 0 {
+		t.Fatalf("missing parameter close accepted: %v", got)
+	}
 	alias := `<function_calls><invoke name="tools:edit"><parameter name="change">{"text":"x"}</parameter></invoke></function_calls>`
 	if got := checkedInvokeBatch(alias, tools, false); len(got) != 1 {
 		t.Fatalf("tool alias rejected: %v", got)

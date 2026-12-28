@@ -383,6 +383,18 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 	if !ok {
 		return nil
 	}
+	propertiesByTool := map[string]map[string]json.RawMessage{}
+	for _, raw := range tools {
+		var def struct {
+			Function struct {
+				Name       string
+				Parameters struct{ Properties map[string]json.RawMessage }
+			}
+		}
+		_ = json.Unmarshal(raw, &def)
+		propertiesByTool[def.Function.Name] = def.Function.Parameters.Properties
+	}
+	declaredNames := toolNamesFromSpecs(tools)
 	// Preserve every byte outside a recognized delimiter. Never combine a
 	// missing call boundary with a parameter repair in the same reference.
 	var normalized strings.Builder
@@ -395,14 +407,22 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 		if invoke == nil {
 			return nil
 		}
+		toolName := resolveToolName(invoke[1], declaredNames)
 		names = append(names, invoke[1])
 		body = strings.TrimLeftFunc(body[len(invoke[0]):], unicode.IsSpace)
 		hasParam := false
 		for {
-			tag := parameterPattern.FindString(body)
+			var tag, key string
+			if m := parameterPattern.FindStringSubmatch(body); m != nil {
+				tag = m[0]
+				key = m[1]
+				if key == "" {
+					key = m[2]
+				}
+			}
 			if tag == "" && reference && !missingClose {
 				if m := referenceParameter.FindStringSubmatch(body); m != nil {
-					key := m[1] + m[2] + m[3]
+					key = m[1] + m[2] + m[3]
 					if key == "parameter" || key == "invoke" || key == "function_calls" {
 						return nil
 					}
@@ -417,8 +437,16 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 				break
 			}
 			value, rest, closed := strings.Cut(body[len(tag):], "</parameter>")
-			if !closed || strings.Contains(value, "<parameter") {
+			if !closed {
 				return nil
+			}
+			if strings.Contains(value, "<parameter") {
+				kinds := parameterSchemaKinds(propertiesByTool[toolName][key])
+				if kinds&parameterContainer != 0 && kinds&^parameterContainer == 0 {
+					if valueEnd := jsonContainerEnd(value, 0, len(value)); valueEnd >= 0 && hasStructuralParameterOpening(value[valueEnd:]) {
+						return nil
+					}
+				}
 			}
 			hasParam = true
 			body = strings.TrimLeftFunc(rest, unicode.IsSpace)
@@ -547,6 +575,13 @@ func selfCorrectedBatchMode(block string, tools []json.RawMessage, repairTags bo
 
 var protocolTag = regexp.MustCompile(`</?([A-Za-z_][A-Za-z0-9_.-]{0,39})`)
 
+var protocolShapeTagNames = map[string]bool{
+	"function_calls": true,
+	"invoke":         true,
+	"parameter":      true,
+	"invoke_calls":   true,
+}
+
 // protocolTagShape names the distinct elements of a rejected frame in order,
 // skipping parameter values, so logs show its structure without its content.
 func protocolTagShape(text string) string {
@@ -557,13 +592,17 @@ func protocolTagShape(text string) string {
 		if loc == nil {
 			break
 		}
-		name, opening := text[loc[2]:loc[3]], text[loc[0]+1] != '/'
+		rawName, opening := text[loc[2]:loc[3]], text[loc[0]+1] != '/'
+		name := rawName
+		if !protocolShapeTagNames[name] {
+			name = "other"
+		}
 		text = text[loc[1]:]
 		if !seen[name] {
 			seen[name] = true
 			names = append(names, name)
 		}
-		if name == "parameter" && opening {
+		if rawName == "parameter" && opening {
 			if end := protocolValueEnd(text); end >= 0 {
 				text = text[end:]
 			} else if _, rest, ok := strings.Cut(text, "</parameter>"); ok {

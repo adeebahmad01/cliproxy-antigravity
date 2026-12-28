@@ -55,6 +55,27 @@ func diagRetain(t *testing.T, cfg pluginConfig, opts agyOptions, tools []json.Ra
 	return conv
 }
 
+func TestErrorReplayReasonWorkerExit(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"worker sentinel", errACPWorkerExited, "worker_lost"},
+		{"wrapped worker sentinel", fmt.Errorf("wrapped: %w", errACPWorkerExited), "worker_lost"},
+		{"reused resident exited", fmt.Errorf("resident agy of the reused session exited"), "worker_lost"},
+		{"session gone", fmt.Errorf("session not found"), "session_evicted"},
+		{"other error", fmt.Errorf("boom"), "error_reset"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := errorReplayReason(tc.err); got != tc.want {
+				t.Fatalf("errorReplayReason(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestACPFullReplayReasonsAndDivergence(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(readFileTool)}
 	cfgA := defaultConfig()

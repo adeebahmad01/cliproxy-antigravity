@@ -1042,6 +1042,21 @@ func jsonContainerEnd(text string, valueStart, limit int) int {
 	return end
 }
 
+func hasStructuralParameterOpening(s string) bool {
+	for pos := 0; ; {
+		i := strings.Index(s[pos:], "<parameter")
+		if i < 0 {
+			return false
+		}
+		i += pos
+		after := i + len("<parameter")
+		if after < len(s) && strings.ContainsRune(" \t\r\n", rune(s[after])) {
+			return true
+		}
+		pos = after
+	}
+}
+
 // nextStructuralParameterOpen reports a recovered next-parameter boundary.
 // Only pure container-valued parameters use missing-close recovery, and only
 // after a complete JSON container; literal "<parameter" text inside a value

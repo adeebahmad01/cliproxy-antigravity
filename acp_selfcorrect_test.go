@@ -70,4 +70,8 @@ func TestProtocolTagShape(t *testing.T) {
 	if got != "function_calls,invoke,parameter" || strings.Contains(got, "PRIVATE") {
 		t.Fatalf("shape with unclosed parameter value = %q", got)
 	}
+	got = protocolTagShape(`<function_calls><invoke name="edit"><content><PRIVATE_PROJECT>secret</PRIVATE_PROJECT></parameter></invoke></function_calls>`)
+	if strings.Contains(got, "PRIVATE") || strings.Contains(got, "content") || got != "function_calls,invoke,other,parameter" {
+		t.Fatalf("shape with malformed argument elements = %q", got)
+	}
 }

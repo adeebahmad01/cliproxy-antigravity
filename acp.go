@@ -120,6 +120,8 @@ func (m acpModelSet) has(id string) bool {
 	return false
 }
 
+var errACPWorkerExited = errors.New("agy acp exited")
+
 type acpClient struct {
 	key      string
 	home     string
@@ -759,7 +761,7 @@ func (c *acpClient) shutdown(reason error) {
 func (c *acpClient) markDead(reason error) {
 	c.deadOnce.Do(func() {
 		if reason == nil {
-			reason = errors.New("agy acp exited")
+			reason = errACPWorkerExited
 		}
 		c.deadErr = reason
 		close(c.dead)
@@ -797,7 +799,7 @@ func (c *acpClient) readLoop(out io.Reader) {
 		if r := recover(); r != nil {
 			log.Printf("cliproxy-antigravity: acp reader panic: %v", r)
 		}
-		c.markDead(errors.New("agy acp exited"))
+		c.markDead(errACPWorkerExited)
 		// agy spawns a language-server child in its process group; reap the whole group.
 		killProcessTree(c.cmd)
 		_ = c.cmd.Wait()
@@ -1410,10 +1412,16 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 			}
 		}
 		if err != nil {
-			log.Printf("cliproxy-antigravity: ACP session resume failed; replaying: %v", err)
-			rememberClosedConv(reuse, "session_evicted")
+			log.Printf("cliproxy-antigravity: ACP session resume failed: %v", err)
 			c.closeSession(sessionID)
 			forgetInFlightSession(sessionID)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.Canceled) {
+					return agyResult{}, nil, errACPClientGone, false
+				}
+				return agyResult{}, nil, classifyAgyError(ctxErr, ""), false
+			}
+			rememberClosedConv(reuse, "session_evicted")
 			// Retryable before any output: the caller replays the full transcript.
 			return agyResult{}, nil, errors.New("session not found: resume failed"), true
 		}

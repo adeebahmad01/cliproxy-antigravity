@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"strings"
@@ -384,7 +385,10 @@ func errorReplayReason(err error) string {
 	if sessionGone(err) {
 		return "session_evicted"
 	}
-	if lower := strings.ToLower(err.Error()); strings.Contains(lower, "resident agy") || strings.Contains(lower, "worker") && strings.Contains(lower, "exited") {
+	if errors.Is(err, errACPWorkerExited) {
+		return "worker_lost"
+	}
+	if lower := strings.ToLower(err.Error()); strings.Contains(lower, "resident agy") || strings.Contains(lower, "worker") && strings.Contains(lower, "exited") || strings.Contains(lower, "agy acp exited") {
 		return "worker_lost"
 	}
 	return "error_reset"
