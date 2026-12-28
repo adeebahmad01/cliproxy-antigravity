@@ -64,6 +64,47 @@ func TestRepeatedToolReplay(t *testing.T) {
 	}
 }
 
+func TestACPFollowUpDuplicateResultsAreReferencedAndMeasured(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ACPReferenceRepeatedResults = true
+	cfg.MaxPromptAction = promptActionStage
+	cfg.MaxPromptBytes = 1 << 20
+	cfg.Workdir = t.TempDir()
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen", ReasoningEffort: "high", HasTools: true}
+	tools := []json.RawMessage{json.RawMessage(readFileTool)}
+	body, _ := json.Marshal(strings.Repeat("const line = 'ok';\n", 400))
+	calls, _ := json.Marshal([]openAIToolCall{
+		{ID: "a", Type: "function", Function: openAIFunctionCallDesc{Name: "read_file", Arguments: `{"path":"a"}`}},
+		{ID: "b", Type: "function", Function: openAIFunctionCallDesc{Name: "read_file", Arguments: `{"path":"b"}`}},
+	})
+	msgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"compare both"`)},
+		{Role: "assistant", ToolCalls: calls},
+		{Role: "tool", ToolCallID: "a", Content: body},
+		{Role: "tool", ToolCallID: "b", Content: body},
+	}
+	raw, err := json.Marshal(chatCompletionRequest{Model: "agy/gemini-4-hydrogen", Messages: msgs, Tools: tools})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatReq, err := decodeChatRequest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &acpPlan{scope: convScope(cfg, opts), tools: chatReq.Tools, messages: chatReq.Messages, chatReq: chatReq, opts: opts, cfg: cfg}
+	defer p.release()
+	if err := p.planFollowUp(&acpConv{}, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if p.followupSaved <= 0 {
+		t.Fatalf("duplicate follow-up results were not referenced: saved=%d", p.followupSaved)
+	}
+	text, _ := p.follow[0]["text"].(string)
+	if strings.Count(text, "const line = 'ok';") != 400 || !strings.Contains(text, "identical to tool result 1 in this batch") {
+		t.Fatalf("unexpected follow-up prompt: %q", text[:min(len(text), 200)])
+	}
+}
+
 func TestRepeatedToolReplayStillStaged(t *testing.T) {
 	useTempStagingDir(t)
 	cfg := defaultConfig()

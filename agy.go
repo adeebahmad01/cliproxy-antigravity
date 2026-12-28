@@ -22,6 +22,9 @@ import (
 )
 
 type agyUsage struct {
+	// Retain cumulative counters internally, but never present repeated
+	// context from hidden ACP turns as a single prompt to the client.
+	latest          *agyUsage
 	InputTokens     int `json:"input_tokens"`
 	OutputTokens    int `json:"output_tokens"`
 	ThinkingTokens  int `json:"thinking_tokens"`
@@ -54,6 +57,9 @@ type agyResult struct {
 	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
 	completion        acpCompletion
+	// confirmedReference marks an explicit YES that confirms the exact original
+	// reference batch after a drifted confirmation reply.
+	confirmedReference bool
 }
 
 type agyDeniedAction struct {
@@ -82,8 +88,10 @@ type agyStreamEvent struct {
 }
 
 type agyOptions struct {
+	recovery        *acpRecovery
 	onStreamGrace   func() error
-	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
+	holdForRepair   func(*acpClient)    // Called before releasing the successful initial ACP turn.
+	parkConv        func(*acpConv) bool // Takes an idle session whose turn ended in a rejected tool batch.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string
@@ -1442,9 +1450,8 @@ func agyCapacityBanner(body string) bool {
 // the relative form ("Resets in 98h43m51s.") and the absolute form agy uses
 // for the weekly model limit ("resets at 2026-12-08T14:15:22Z (in 93h25m0s)").
 func agyQuotaReset(msg string) time.Duration {
-	lower := strings.ToLower(msg)
 	const atMarker = "resets at "
-	if idx := strings.Index(lower, atMarker); idx >= 0 {
+	if idx := agyIndexFoldASCII(msg, atMarker); idx >= 0 {
 		rest := strings.TrimSpace(msg[idx+len(atMarker):])
 		if cut := strings.IndexAny(rest, " \t\n\r("); cut >= 0 {
 			rest = rest[:cut]
@@ -1455,7 +1462,7 @@ func agyQuotaReset(msg string) time.Duration {
 			}
 		}
 		// Fall back to the parenthesized duration, e.g. "(in 93h25m0s)".
-		if in := strings.Index(lower[idx:], "(in "); in >= 0 {
+		if in := agyIndexFoldASCII(msg[idx:], "(in "); in >= 0 {
 			rest := msg[idx+in+len("(in "):]
 			if cut := strings.Index(rest, ")"); cut >= 0 {
 				rest = rest[:cut]
@@ -1466,8 +1473,22 @@ func agyQuotaReset(msg string) time.Duration {
 			}
 		}
 	}
+	for _, marker := range []string{"quota will reset after ", "will reset after ", "resets after "} {
+		idx := agyIndexFoldASCII(msg, marker)
+		if idx < 0 {
+			continue
+		}
+		rest := msg[idx+len(marker):]
+		if cut := strings.IndexAny(rest, ".\n\r,)"); cut >= 0 {
+			rest = rest[:cut]
+		}
+		rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+		if d, err := time.ParseDuration(rest); err == nil && d > 0 {
+			return d
+		}
+	}
 	const marker = "resets in "
-	idx := strings.Index(lower, marker)
+	idx := agyIndexFoldASCII(msg, marker)
 	if idx < 0 {
 		return 0
 	}
@@ -1481,6 +1502,35 @@ func agyQuotaReset(msg string) time.Duration {
 		return 0
 	}
 	return d
+}
+
+// agyIndexFoldASCII finds sub in s with ASCII case folding, returning a byte
+// offset that is safe to slice from the original string even when earlier
+// Unicode runes change byte length under strings.ToLower.
+func agyIndexFoldASCII(s, sub string) int {
+	if sub == "" {
+		return 0
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			a, b := s[i+j], sub[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 const tosViolationCode = "tos_violation"

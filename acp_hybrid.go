@@ -35,6 +35,7 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		}
 		p.staged = append(p.staged, path)
 		p.stagedBytes = len(tail)
+		p.stagedLayout = newACPStagedLayout(tail)
 		log.Printf("cliproxy-antigravity: hybrid ACP replay (total_bytes=%d inline_bytes=%d staged_bytes=%d)", len(staged), b.Len(), len(tail))
 		return b.String(), true
 	}

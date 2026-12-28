@@ -1100,7 +1100,7 @@ func TestMalformedToolCallNonStreaming(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, response := range []string{echoCall + echoSuffix, malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
 				payload, err := render(agyResult{Response: response}, tools)
-				if err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+				if pe := asPluginError(err); pe.Code != "invalid_tool_call" || pe.HTTPStatus != 422 || pe.Retryable || pe.RetryAfterSeconds != 0 || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
 					t.Fatalf("expected an error without raw arguments; got err=%v payload=%s", err, payload)
 				}
 			}
@@ -1736,6 +1736,101 @@ func TestPrintMediaSurvivesToolCallContinuation(t *testing.T) {
 		}
 	})
 }
+func TestParseToolCallsKeepsLiteralParameterOpeningInStringValue(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"content":{"type":"string"}}}}}`)}
+	response := "<function_calls><invoke name=\"write\"><parameter name=\"content\">Literal: <parameter\nname=\"x\"></parameter></invoke></function_calls>"
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args map[string]string
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["content"] != "Literal: <parameter\nname=\"x\">" {
+		t.Fatalf("content = %q", args["content"])
+	}
+	editTools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	object := `<function_calls><invoke name="edit"><parameter name="change">{"text":"Literal: <parameter name=\"x\">"}</parameter></invoke></function_calls>`
+	calls, ok, err = decodeToolReply(object, editTools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("object parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var objectArgs struct {
+		Change struct{ Text string }
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &objectArgs); err != nil {
+		t.Fatal(err)
+	}
+	if objectArgs.Change.Text != `Literal: <parameter name="x">` {
+		t.Fatalf("argument value changed: %s", calls[0].Function.Arguments)
+	}
+}
+
+func TestParseToolCallsAllowsLiteralInvokedTagInStringParameter(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"content":{"type":"string"}}}}}`)}
+	response := "<function_calls><invoke name=\"write\"><parameter name=\"content\">Literal: </invoke><invoked></parameter></invoke></function_calls>"
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args map[string]string
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["content"] != "Literal: </invoke><invoked>" {
+		t.Fatalf("content = %q", args["content"])
+	}
+}
+
+func TestParseToolCallsRejectsMalformedInvocationTransitionInStringParameter(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"}}}}}`),
+	}
+	for _, tc := range []struct{ name, opening string }{
+		{"single_quotes", `<invoke name='read_file'>`},
+		{"newline_before_name", "<invoke\nname=\"read_file\">"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content">a</invoke>` + tc.opening + `<parameter name="path">b</parameter></invoke></function_calls>`
+			calls, ok, err := decodeToolReply(response, tools)
+			if err == nil || ok || len(calls) != 0 {
+				t.Fatalf("malformed invocation was absorbed: ok=%v err=%v calls=%v", ok, err, calls)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsRejectsStringParameterAbsorbingInvocation(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(readFileTool)}
+	response := `<function_calls><invoke name="read_file"><parameter name="path">a</invoke><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`
+	calls, ok, err := decodeToolReply(response, tools)
+	if err == nil || ok || len(calls) != 0 {
+		t.Fatalf("ambiguous invocation was accepted: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+}
+
+func TestParseToolCallsPreservesManyLiteralParameterOpenings(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	text := strings.Repeat(`<parameter `, 2000)
+	object, _ := json.Marshal(map[string]string{"text": text})
+	response := `<function_calls><invoke name="edit"><parameter name="change">` + string(object) + `</parameter></invoke></function_calls>`
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("parse failed: ok=%v err=%v calls=%v", ok, err, calls)
+	}
+	var args struct {
+		Change struct{ Text string }
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.Change.Text != text {
+		t.Fatal("literal parameter text changed")
+	}
+}
+
 func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit"><parameter name="change">`
@@ -1779,6 +1874,33 @@ func TestDecodeToolReplyMixedParameterClosures(t *testing.T) {
 		if call.Index != i || call.Function.Name != "edit" || call.Function.Arguments != want[i] {
 			t.Fatalf("call %d: index=%d name=%q args=%s; want edit %s", i, call.Index, call.Function.Name, call.Function.Arguments, want[i])
 		}
+	}
+}
+
+func TestDecodeToolReplyRejectsRestartedWrapperTransition(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"}}}}}`),
+	}
+	response := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content">a</invoke></function_calls><function_calls><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`
+	if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != "invalid_unclosed_parameter_value" {
+		t.Fatalf("reason = %q, want invalid_unclosed_parameter_value", reason)
+	}
+	calls, ok, err := decodeToolReply(response, tools)
+	if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+		t.Fatalf("expected restarted-wrapper batch to be rejected; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	literal := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content"><invoked>finished</invoked></parameter></invoke></function_calls>`
+	calls, ok, err = decodeToolReply(literal, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("literal <invoked> text should stay valid; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	var args struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Content != "<invoked>finished</invoked>" {
+		t.Fatalf("literal content changed: %s", calls[0].Function.Arguments)
 	}
 }
 

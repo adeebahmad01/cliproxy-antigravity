@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,18 +20,41 @@ type followupMetric struct {
 	bytes, saved int
 }
 
+// replayDiagnostic explains a full replay without exposing request content.
+// Divergence is "system", "tools", "messages" or "scope" with a hash/index only.
+type replayDiagnostic struct {
+	Reason          string
+	Divergence      string
+	DivergenceIndex int
+	DivergenceHash  string
+}
+
 var acpCacheMetricsMu sync.Mutex
+var workerEvictions atomic.Uint64
 
 // appendACPCacheMetric records aggregate ACP cache and token usage without request data.
-func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage, follow *followupMetric) {
+func appendACPCacheMetric(path, outcome string, usage *acpCacheMetricsUsage, follow *followupMetric, replay replayDiagnostic) {
 	if path == "" {
 		return
 	}
 	available := usage != nil && usage.InputTokens != nil && usage.CachedReadTokens != nil
 	event := map[string]any{
-		"time":            time.Now().UTC().Format(time.RFC3339Nano),
-		"cache":           outcome,
-		"usage_available": available,
+		"time":             time.Now().UTC().Format(time.RFC3339Nano),
+		"cache":            outcome,
+		"usage_available":  available,
+		"worker_evictions": workerEvictions.Load(),
+	}
+	if replay.Reason != "" {
+		event["replay_reason"] = replay.Reason
+	}
+	if replay.Divergence != "" {
+		event["divergence"] = replay.Divergence
+		if replay.DivergenceIndex >= 0 {
+			event["divergence_index"] = replay.DivergenceIndex
+		}
+		if replay.DivergenceHash != "" {
+			event["divergence_hash"] = replay.DivergenceHash
+		}
 	}
 	if available {
 		event["prompt_tokens"] = *usage.InputTokens + *usage.CachedReadTokens

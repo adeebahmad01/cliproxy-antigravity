@@ -56,6 +56,7 @@ type acpReply struct {
 }
 
 type acpUpdate struct {
+	tool    *acpReadEvent
 	Kind    string
 	Text    string
 	Content json.RawMessage
@@ -68,9 +69,10 @@ type acpWriteReq struct {
 
 // acpSink queues one session's updates without blocking the shared reader.
 type acpSink struct {
-	mu     sync.Mutex
-	items  []acpUpdate
-	notify chan struct{}
+	stagedReads *acpStagedReads // Owned by the turn consuming updates.
+	mu          sync.Mutex
+	items       []acpUpdate
+	notify      chan struct{}
 }
 
 func newACPSink() *acpSink { return &acpSink{notify: make(chan struct{}, 1)} }
@@ -118,11 +120,14 @@ func (m acpModelSet) has(id string) bool {
 	return false
 }
 
+var errACPWorkerExited = errors.New("agy acp exited")
+
 type acpClient struct {
 	key      string
 	home     string
 	busy     atomic.Int64
 	lastUsed atomic.Int64 // unix nanos of the last acquire, for LRU eviction
+	lastDone atomic.Int64 // unix nanos when the last prompt turn ended
 	cmd      *exec.Cmd
 	in       io.WriteCloser
 	writeCh  chan acpWriteReq
@@ -371,7 +376,7 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 		for _, c := range evicted {
 			c := c
 			safeGo("evictACP", func() {
-				c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+				c.shutdownSettled(errors.New("agy acp worker evicted by acp_max_workers"))
 			})
 		}
 		if err == nil && stillValid {
@@ -441,6 +446,7 @@ func evictIdleACPLocked(keep string, max int) []*acpClient {
 	if overflow > len(candidates) {
 		overflow = len(candidates)
 	}
+	workerEvictions.Add(uint64(overflow))
 	for _, c := range candidates[:overflow] {
 		delete(acpPool.clients, c.key)
 		evicted = append(evicted, c)
@@ -463,7 +469,7 @@ func trimACPIdle(max int) {
 	for _, c := range evicted {
 		c := c
 		safeGo("trimACP", func() {
-			c.shutdown(errors.New("agy acp worker evicted by acp_max_workers"))
+			c.shutdownSettled(errors.New("agy acp worker evicted by acp_max_workers"))
 		})
 	}
 }
@@ -573,7 +579,7 @@ func detachACPGeneration() []*acpClient {
 	acpPool.clients = map[string]*acpClient{}
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.Unlock()
-	dropAllConvs()
+	suspendAllConvs()
 	out := make([]*acpClient, 0, len(clients)+len(draining))
 	for c := range draining {
 		out = append(out, c)
@@ -585,9 +591,7 @@ func detachACPGeneration() []*acpClient {
 }
 
 func closeDetachedACP(clients []*acpClient) {
-	for _, c := range clients {
-		c.shutdown(errors.New("agy acp pool closed"))
-	}
+	shutdownSettledAll(clients, errors.New("agy acp pool closed"))
 }
 
 func closeAllACP() {
@@ -610,13 +614,15 @@ func retireAllACP() {
 	acpPool.starting = map[string]*acpStart{}
 	acpPool.temps = map[*acpClient]struct{}{}
 	acpPool.Unlock()
-	dropAllConvs()
+	suspendAllConvs()
+	all := make([]*acpClient, 0, len(clients)+len(draining))
 	for _, c := range clients {
-		c.shutdown(errors.New("agy acp pool retired"))
+		all = append(all, c)
 	}
 	for c := range draining {
-		c.shutdown(errors.New("agy acp pool retired"))
+		all = append(all, c)
 	}
+	shutdownSettledAll(all, errors.New("agy acp pool retired"))
 	for c := range temps {
 		c.shutdown(errors.New("agy acp pool retired"))
 	}
@@ -705,6 +711,47 @@ func (c *acpClient) alive() bool {
 	}
 }
 
+// agy writes a finished turn to disk asynchronously. A session whose worker is
+// killed within a few seconds of a turn resumes from an incomplete history and
+// loses most of its prompt cache (measured: 36% cached at once, 91% after 5s).
+var acpSettleWindow = 5 * time.Second
+
+// shutdownSettled stops the worker once its last turn has had acpSettleWindow
+// to persist, or at once if it exits first or has been idle that long. A turn
+// that finishes while waiting extends the settle window, bounded to twice the
+// configured window so repeated completions cannot delay shutdown forever.
+func (c *acpClient) shutdownSettled(reason error) {
+	deadline := time.Now().Add(2 * acpSettleWindow)
+	for c.alive() {
+		settleUntil := time.Unix(0, c.lastDone.Load()).Add(acpSettleWindow)
+		if settleUntil.After(deadline) {
+			settleUntil = deadline
+		}
+		wait := time.Until(settleUntil)
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-c.dead:
+			timer.Stop()
+			c.shutdown(reason)
+			return
+		case <-timer.C:
+		}
+	}
+	c.shutdown(reason)
+}
+
+func shutdownSettledAll(clients []*acpClient, reason error) {
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Add(1)
+		go func(c *acpClient) { defer wg.Done(); c.shutdownSettled(reason) }(c)
+	}
+	wg.Wait()
+}
+
 func (c *acpClient) shutdown(reason error) {
 	c.markDead(reason)
 	_ = c.in.Close()
@@ -714,7 +761,7 @@ func (c *acpClient) shutdown(reason error) {
 func (c *acpClient) markDead(reason error) {
 	c.deadOnce.Do(func() {
 		if reason == nil {
-			reason = errors.New("agy acp exited")
+			reason = errACPWorkerExited
 		}
 		c.deadErr = reason
 		close(c.dead)
@@ -752,7 +799,7 @@ func (c *acpClient) readLoop(out io.Reader) {
 		if r := recover(); r != nil {
 			log.Printf("cliproxy-antigravity: acp reader panic: %v", r)
 		}
-		c.markDead(errors.New("agy acp exited"))
+		c.markDead(errACPWorkerExited)
 		// agy spawns a language-server child in its process group; reap the whole group.
 		killProcessTree(c.cmd)
 		_ = c.cmd.Wait()
@@ -798,6 +845,9 @@ func (c *acpClient) dispatch(msg acpMessage) {
 			return
 		}
 		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content}
+		if u.Kind == "tool_call" || u.Kind == "tool_call_update" {
+			u.tool = readEvent(msg.Params)
+		}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -829,18 +879,22 @@ func (c *acpClient) dispatch(msg acpMessage) {
 // answerAgentRequest refuses every agent->client request: built-in tool permissions are denied
 // (so agy cannot touch the CLIProxyAPI host) and fs/terminal methods are not offered.
 func (c *acpClient) answerAgentRequest(msg acpMessage) {
-	if msg.Method == "session/request_permission" {
-		var p struct {
-			SessionID string `json:"sessionId"`
-		}
-		if json.Unmarshal(msg.Params, &p) == nil {
-			c.mu.Lock()
-			sink := c.sessions[p.SessionID]
-			c.mu.Unlock()
-			if sink != nil {
-				sink.push(acpUpdate{Kind: msg.Method})
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(msg.Params, &p) == nil && p.SessionID != "" {
+		c.mu.Lock()
+		sink := c.sessions[p.SessionID]
+		c.mu.Unlock()
+		if sink != nil {
+			kind := "unsupported_agent_request"
+			if msg.Method == "session/request_permission" {
+				kind = msg.Method
 			}
+			sink.push(acpUpdate{Kind: kind})
 		}
+	}
+	if msg.Method == "session/request_permission" {
 		outcome := map[string]any{"outcome": acpPermissionCancel}
 		if c.skipPermissions {
 			if id := firstAllowOption(msg.Params); id != "" {
@@ -1248,31 +1302,70 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	if err == errACPCancelConfirmed {
 		return result, nil, errACPClientGone
 	}
-	if err != nil && !errors.As(err, &violation) && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && (retryable || (reuse != nil && sessionGone(err))) {
+	canReplay := err != nil && !errors.As(err, &violation) && (canRetry == nil || canRetry()) && ctx.Err() == nil
+	if opts.recovery != nil && canReplay && !plan.boundedReplay() {
+		canReplay = false
+	}
+	if canReplay && ((!emitted && (retryable || (reuse != nil && sessionGone(err)))) || (!opts.WebSearch && opts.recovery.retryIdle(ctx, result, err))) {
+		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
+		ctx = opts.recovery.begin(ctx)
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
 			return agyResult{}, nil, fullErr
 		}
+		if ctx.Err() != nil && opts.recovery != nil {
+			if ctx.Err() == context.Canceled {
+				return result, nil, errACPClientGone
+			}
+			return result, nil, classifyAgyError(ctx.Err(), "")
+		}
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
-		result, conv, err, _ = runACPOnce(ctx, cfg, opts, full, wrapped, onPromptStart, nil)
+		previousUsage := result.Usage
+		result, conv, err, _ = runACPWithRetention(ctx, cfg, opts, full, wrapped, onPromptStart, nil, plan)
+		if opts.recovery != nil {
+			result.Usage.addTurn(previousUsage)
+		}
 	}
 	if err == nil && result.Status == "SUCCESS" {
 		outcome := plan.cacheMetric
 		if outcome == "" {
 			outcome = "fresh"
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow)
+		diag := plan.replay
+		if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
+			diag.Reason = "lookup_miss"
+		}
+		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow, diag)
 	}
-	if err == nil && conv != nil && (plan.canRepair == nil || plan.canRepair()) {
+	if err == nil && conv != nil {
 		opts.holdForRepair = nil
 		opts.onStreamGrace = nil
-		if plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
+		uncommitted := plan.canRepair == nil || plan.canRepair()
+		if uncommitted && plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
 			result, conv, err = repairACPEmpty(ctx, cfg, opts, result, conv)
 		}
-		if err == nil && opts.HasTools && cfg.ToolCallRepairAttempts > 0 {
-			result, conv, err = repairACPToolCall(ctx, cfg, opts, plan.tools, result, conv)
+		if err == nil && conv != nil && opts.HasTools {
+			// An empty continuation has no streamed deltas. Classify its actual
+			// response just like the initial turn instead of relying on emittedLen.
+			// Mixed prose/tool extraction is opt-in with stream recovery; without it,
+			// prose that mentions tool markup stays ordinary text.
+			if plan.canRepair != nil && needsMixedClassification(result.Response, opts.recovery != nil) {
+				result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
+			} else if (uncommitted || lateInspectionEligible(result, opts.recovery != nil)) && cfg.ToolCallRepairAttempts > 0 {
+				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)
+			}
 		}
+	}
+	if err == nil && opts.recovery != nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
+		if conv != nil {
+			rememberClosedConv(conv, "error_reset")
+			closeConvs([]*acpConv{conv})
+		}
+		return result, nil, opts.recovery.check()
+	}
+	if u := result.Usage; cfg.ACPCacheMetricsFile != "" && u.latest != nil {
+		log.Printf("cliproxy-antigravity: ACP cumulative usage prompt_tokens=%d cached_tokens=%d output_tokens=%d thinking_tokens=%d latest_prompt_tokens=%d", u.InputTokens, u.CacheReadTokens, u.OutputTokens, u.ThinkingTokens, u.latest.InputTokens)
 	}
 	return result, conv, handleTOSFailover(cfg.AccountHome, err)
 }
@@ -1291,15 +1384,59 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, onUpdate func(acpUpdate) error, onPromptStart func(), reuse *acpConv, plan *acpPlan) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
-	if reuse != nil {
+	if reuse != nil && reuse.client != nil && reserveACPClient(reuse.client) {
 		c, sessionID = reuse.client, reuse.sessionID
-		if !reserveACPClient(c) {
-			return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
+		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
+	} else if reuse != nil && !resumeEnabled() {
+		forgetInFlightSession(reuse.sessionID)
+		return agyResult{}, nil, errors.New("resident agy of the reused session exited"), true
+	} else if reuse != nil {
+		// The worker that held this session is gone. Its cache follows the
+		// session ID, so reopen it on the account's current worker.
+		var err error
+		if opts.recovery != nil && opts.recovery.ctx != nil {
+			c, err = acquireACPContext(ctx, cfg)
+		} else {
+			c, err = acquireACP(cfg)
+		}
+		if err != nil {
+			forgetInFlightSession(reuse.sessionID)
+			return agyResult{}, nil, err, false
 		}
 		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
+		sessionID = reuse.sessionID
+		info, err := c.resumeSession(ctx, sessionID, resolveSessionWorkdir(cfg.Workdir))
+		if err == nil {
+			if model := acpModelChoice(opts, info.modelSet()); model != "" {
+				_, err = c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model})
+			}
+		}
+		if err != nil {
+			log.Printf("cliproxy-antigravity: ACP session resume failed: %v", err)
+			c.closeSession(sessionID)
+			forgetInFlightSession(sessionID)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.Canceled) {
+					return agyResult{}, nil, errACPClientGone, false
+				}
+				return agyResult{}, nil, classifyAgyError(ctxErr, ""), false
+			}
+			rememberClosedConv(reuse, "session_evicted")
+			// Retryable before any output: the caller replays the full transcript.
+			return agyResult{}, nil, errors.New("session not found: resume failed"), true
+		}
+		log.Print("cliproxy-antigravity: resumed dormant ACP session")
+		if plan != nil {
+			plan.cacheMetric = "resumed_" + plan.cacheMetric
+		}
 	} else {
 		var err error
-		if c, err = acquireACP(cfg); err != nil {
+		if opts.recovery != nil && opts.recovery.ctx != nil {
+			c, err = acquireACPContext(ctx, cfg)
+		} else {
+			c, err = acquireACP(cfg)
+		}
+		if err != nil {
 			return agyResult{}, nil, err, false
 		}
 		defer func() { c.busy.Add(-1); trimACPAfterWork() }()
@@ -1320,12 +1457,33 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		}
 	}
 
+	if err := opts.recovery.check(); err != nil {
+		if plan != nil {
+			rememberClosedConv(plan.reuse, "error_reset")
+		}
+		closeConvs([]*acpConv{{client: c, sessionID: sessionID}})
+		return agyResult{}, nil, err, false
+	}
 	sink := c.register(sessionID)
+	if opts.recovery != nil && plan != nil && !opts.WebSearch && len(plan.staged) > 0 {
+		sink.stagedReads = &acpStagedReads{path: plan.staged[len(plan.staged)-1], pending: make(map[string]acpReadEvent), layout: plan.stagedLayout}
+	}
 	cfg.ACPFirstResponseTimeout = plan.firstDeadline(cfg, blocks)
 	if onPromptStart != nil && cfg.ACPFirstResponseTimeout <= 0 {
 		onPromptStart()
 	}
 	result, err, retryable := runACPTurn(ctx, c, sessionID, sink, blocks, onUpdate, cfg, opts.onStreamGrace)
+	c.lastDone.Store(time.Now().UnixNano())
+	if plan != nil && result.completion.stagedRead {
+		plan.stagedRead = true
+	}
+	if opts.recovery != nil {
+		if err != nil && err != errACPCancelConfirmed && err != errACPClientGone {
+			opts.recovery.begin(ctx)
+		} else if err == nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
+			err = opts.recovery.check()
+		}
+	}
 	if err == errACPCancelConfirmed {
 		if plan != nil && len(plan.staged) == 0 {
 			c.unregister(sessionID)
@@ -1335,7 +1493,22 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 		err = errACPClientGone
 	}
 	if err != nil {
-		c.closeSession(sessionID)
+		reason := errorReplayReason(err)
+		closed := reuse
+		if closed == nil && plan != nil {
+			closed = plan.reuse
+		}
+		if closed != nil {
+			rememberClosedConv(closed, reason)
+		} else if plan != nil && !plan.fingerprint.empty() {
+			rememberClosedConv(&acpConv{fingerprint: plan.fingerprint}, reason)
+		}
+		if opts.recovery != nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
+			closeConvs([]*acpConv{{client: c, sessionID: sessionID}})
+		} else {
+			forgetInFlightSession(sessionID)
+			c.closeSession(sessionID)
+		}
 		result.ConversationID = sessionID
 		return result, nil, err, retryable
 	}
@@ -1343,7 +1516,12 @@ func runACPWithRetention(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	if opts.holdForRepair != nil {
 		opts.holdForRepair(c)
 	}
-	return result, &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage}, nil, false
+	next := &acpConv{client: c, sessionID: sessionID, lastUsage: result.cacheMetricsUsage, fingerprint: reuseFingerprint(reuse, plan)}
+	if reuse != nil {
+		// A parked lineage stays parked until a turn succeeds (retainConv clears it).
+		next.parked = reuse.parked
+	}
+	return result, next, nil, false
 }
 
 // acpTurnResult converts a completed ACP turn into a plugin result. A leading
@@ -1423,6 +1601,9 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		var deliveryErr error
 		for _, u := range items {
 			completion.observe(u)
+			if sink.stagedReads != nil {
+				sink.stagedReads.observe(u)
+			}
 			watch.observe(u)
 			if u.Text == "" || (u.Kind != "agent_message_chunk" && u.Kind != "agent_thought_chunk") {
 				continue
@@ -1521,6 +1702,15 @@ func runACPTurn(ctx context.Context, c *acpClient, sessionID string, sink *acpSi
 		}
 		usage := acpUsageToAgy(res.Usage)
 		result, err := acpTurnResult(sessionID, text.String(), usage)
+		if err != nil && cfg.ACPRecoveryTimeout > 0 {
+			result.Usage = usage
+		}
+		if reads := sink.stagedReads; reads != nil && completion.calls > 0 && len(reads.pending) == 0 && !completion.unsupportedRequest && completion.permissions == 0 && completion.stop == "end_turn" && reads.complete() {
+			completion.stagedReadOnly = true
+		}
+		if reads := sink.stagedReads; reads != nil && reads.complete() {
+			completion.stagedRead = true
+		}
 		result.completion = completion
 		if err == nil && strings.TrimSpace(result.Response) == "" {
 			completion.logEmpty()
