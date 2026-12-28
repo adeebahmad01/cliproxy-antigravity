@@ -4,6 +4,8 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-28
+
 ### Added
 
 - `skills/cpa-image-gen`: a stdlib-only agent skill for generating and editing raster images through a CPA server's `nano-banana` endpoint (`/v1/images/generations` JSON and `/v1/images/edits` multipart with up to 4 reference images plus an optional mask). Requires an explicit `CPA_API_BASE_URL` and `CPA_API_KEY` issued for that server, uses a Cloudflare-safe User-Agent, refuses cross-origin or downgrade redirects before forwarding the bearer token, decodes `b64_json`, checks the image magic-byte signature against `.png`/`.jpg`/`.jpeg`, and prints only the verified output path.
