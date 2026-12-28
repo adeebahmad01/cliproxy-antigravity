@@ -1255,12 +1255,15 @@ func isImageCapacityFailureResponse(text string) bool {
 	if lower == "" {
 		return false
 	}
+	if agyTransientUnavailable(text) {
+		return true
+	}
 	for _, negated := range []string{"not a server capacity error", "not a capacity error", "not server capacity", "no capacity error", "without a capacity error"} {
 		if strings.Contains(lower, negated) {
 			return false
 		}
 	}
-	return agyTransientUnavailable(text) || strings.Contains(lower, "server capacity error")
+	return strings.Contains(lower, "server capacity error")
 }
 
 func imageCapacityErrorFromResponse(text string) error {

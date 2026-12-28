@@ -146,8 +146,26 @@ func needsMixedClassification(text string, recoveryEnabled bool) bool {
 	}
 	trimmed := strings.TrimSpace(text)
 	return strings.HasPrefix(trimmed, "<function_calls>") ||
-		strings.HasPrefix(trimmed, "<invoke") ||
-		strings.HasPrefix(trimmed, "```tool_calls")
+		startsInvocationTag(trimmed) ||
+		startsToolFence(trimmed)
+}
+
+func startsInvocationTag(trimmed string) bool {
+	const tag = "<invoke"
+	if !strings.HasPrefix(trimmed, tag) {
+		return false
+	}
+	rest := trimmed[len(tag):]
+	return rest == "" || strings.ContainsRune(" \t\r\n>/_", rune(rest[0]))
+}
+
+func startsToolFence(trimmed string) bool {
+	const tag = "```tool_calls"
+	if !strings.HasPrefix(trimmed, tag) {
+		return false
+	}
+	rest := trimmed[len(tag):]
+	return rest == "" || strings.HasPrefix(rest, "\n") || strings.HasPrefix(rest, "\r")
 }
 
 // Reasoning is not a tool transport. Hold at most a partial marker, then

@@ -1877,6 +1877,33 @@ func TestDecodeToolReplyMixedParameterClosures(t *testing.T) {
 	}
 }
 
+func TestDecodeToolReplyRejectsRestartedWrapperTransition(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"}}}}}`),
+	}
+	response := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content">a</invoke></function_calls><function_calls><invoke name="read_file"><parameter name="path">b</parameter></invoke></function_calls>`
+	if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != "invalid_unclosed_parameter_value" {
+		t.Fatalf("reason = %q, want invalid_unclosed_parameter_value", reason)
+	}
+	calls, ok, err := decodeToolReply(response, tools)
+	if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+		t.Fatalf("expected restarted-wrapper batch to be rejected; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	literal := `<function_calls><invoke name="write"><parameter name="path">out.txt</parameter><parameter name="content"><invoked>finished</invoked></parameter></invoke></function_calls>`
+	calls, ok, err = decodeToolReply(literal, tools)
+	if err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("literal <invoked> text should stay valid; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	var args struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal([]byte(calls[0].Function.Arguments), &args) != nil || args.Content != "<invoked>finished</invoked>" {
+		t.Fatalf("literal content changed: %s", calls[0].Function.Arguments)
+	}
+}
+
 func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
 	const start = `<function_calls><invoke name="edit">`

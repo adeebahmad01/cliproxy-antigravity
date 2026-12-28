@@ -715,12 +715,27 @@ func (c *acpClient) alive() bool {
 var acpSettleWindow = 5 * time.Second
 
 // shutdownSettled stops the worker once its last turn has had acpSettleWindow
-// to persist, or at once if it exits first or has been idle that long.
+// to persist, or at once if it exits first or has been idle that long. A turn
+// that finishes while waiting extends the settle window, bounded to twice the
+// configured window so repeated completions cannot delay shutdown forever.
 func (c *acpClient) shutdownSettled(reason error) {
-	if wait := time.Until(time.Unix(0, c.lastDone.Load()).Add(acpSettleWindow)); wait > 0 && c.alive() {
+	deadline := time.Now().Add(2 * acpSettleWindow)
+	for c.alive() {
+		settleUntil := time.Unix(0, c.lastDone.Load()).Add(acpSettleWindow)
+		if settleUntil.After(deadline) {
+			settleUntil = deadline
+		}
+		wait := time.Until(settleUntil)
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-c.dead:
-		case <-time.After(wait):
+			timer.Stop()
+			c.shutdown(reason)
+			return
+		case <-timer.C:
 		}
 	}
 	c.shutdown(reason)

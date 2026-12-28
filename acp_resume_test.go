@@ -453,3 +453,47 @@ func TestACPShutdownWaitsForRecentTurn(t *testing.T) {
 		t.Fatalf("idle worker waited %v", waited)
 	}
 }
+
+func TestACPShutdownRechecksCompletionTimestamp(t *testing.T) {
+	prev := acpSettleWindow
+	acpSettleWindow = 200 * time.Millisecond
+	t.Cleanup(func() { acpSettleWindow = prev })
+	c := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	c.lastDone.Store(time.Now().UnixNano())
+	start := time.Now()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		c.lastDone.Store(time.Now().UnixNano())
+	}()
+	c.shutdownSettled(errors.New("test"))
+	waited := time.Since(start)
+	if waited < 270*time.Millisecond || waited > 2*acpSettleWindow+150*time.Millisecond || c.alive() {
+		t.Fatalf("waited %v alive=%t; want the newer turn to receive its settle window with a bounded total wait", waited, c.alive())
+	}
+}
+
+func TestACPShutdownBoundsRepeatedCompletions(t *testing.T) {
+	prev := acpSettleWindow
+	acpSettleWindow = 120 * time.Millisecond
+	t.Cleanup(func() { acpSettleWindow = prev })
+	c := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	c.lastDone.Store(time.Now().UnixNano())
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+				c.lastDone.Store(time.Now().UnixNano())
+			}
+		}
+	}()
+	start := time.Now()
+	c.shutdownSettled(errors.New("test"))
+	waited := time.Since(start)
+	if waited < acpSettleWindow || waited > 2*acpSettleWindow+200*time.Millisecond || c.alive() {
+		t.Fatalf("waited %v alive=%t; want repeated completions to stay bounded", waited, c.alive())
+	}
+}

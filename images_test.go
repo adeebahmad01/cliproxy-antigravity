@@ -2030,6 +2030,36 @@ func TestImageCapacityFailureResponseReturnsUpstreamUnavailable(t *testing.T) {
 	}
 }
 
+func TestImageMaintenanceResponseReturnsUpstreamUnavailable(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	t.Setenv("IMG_CAPACITY_RESPONSE", `The image-generator is unavailable (code 503). This is not a server capacity error; the service is down for maintenance.`)
+
+	_, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected upstream unavailable")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable || pe.RetryAfterSeconds != 120 {
+		t.Fatalf("got %s/%d retryable=%v retry_after=%d, want agy_upstream_unavailable/503 retryable=true retry_after=120", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt, got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
 func TestIsImageCapacityFailureResponse(t *testing.T) {
 	for _, tc := range []struct {
 		text string
@@ -2037,6 +2067,7 @@ func TestIsImageCapacityFailureResponse(t *testing.T) {
 	}{
 		{"No capacity available for model gemini-nano-banana-3 on the server", true},
 		{"Unable to generate the requested image due to a server capacity error from generate_image", true},
+		{"The image-generator is unavailable (code 503). This is not a server capacity error; the service is down for maintenance.", true},
 		{"I cannot create this image because it violates the content policy. This is not a server capacity error.", false},
 		{"Image generation quota exceeded. RESOURCE_EXHAUSTED (code 429)", false},
 	} {

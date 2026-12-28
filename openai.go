@@ -997,16 +997,28 @@ func isInvocationOpening(s string) bool {
 }
 
 func hasInvocationTransition(value string) bool {
+	const invokeClose = "</invoke>"
 	for {
-		i := strings.Index(value, "</invoke>")
+		i := strings.Index(value, invokeClose)
 		if i < 0 {
 			return false
 		}
-		rest := strings.TrimSpace(value[i+len("</invoke>"):])
+		rest := strings.TrimLeftFunc(value[i+len(invokeClose):], unicode.IsSpace)
+		for {
+			if strings.HasPrefix(rest, "</function_calls>") {
+				rest = strings.TrimLeftFunc(rest[len("</function_calls>"):], unicode.IsSpace)
+				continue
+			}
+			if strings.HasPrefix(rest, "<function_calls>") {
+				rest = strings.TrimLeftFunc(rest[len("<function_calls>"):], unicode.IsSpace)
+				continue
+			}
+			break
+		}
 		if isInvocationOpening(rest) {
 			return true
 		}
-		value = value[i+len("</invoke>"):]
+		value = value[i+len(invokeClose):]
 	}
 }
 

@@ -97,6 +97,7 @@ func TestACPMixedProseRemainsTextWhenRecoveryDisabled(t *testing.T) {
 		text string
 	}{
 		{"inline invoke mention", `To call it, use <invoke name="edit"> in your reply.`},
+		{"non-invocation tag", "<invoked>finished</invoked>"},
 		{"closed example with trailing prose", "Here is an example\n" + batch + "\nThat is all."},
 		{"closed example without trailing prose", "Here is an example\n" + batch},
 	} {
