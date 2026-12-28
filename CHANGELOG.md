@@ -6,7 +6,7 @@ All notable changes to this project will be documented here.
 
 ### Added
 
-- Opt-in bounded silent recovery for ACP streams (`acp_recovery_timeout`, default `0s` = disabled): recoverable failures stay inside one client stream, malformed tool batches are corrected in the same session with backoff until the deadline, and exhaustion surfaces a single `request_scoped` 422 instead of parser details. Mixed prose/tool replies only produce calls after a same-session confirmation that matches the whole ordered batch; required keys and simple scalar types are checked.
+- Opt-in bounded silent recovery for ACP streams (`acp_recovery_timeout`, default `0s` = disabled): recoverable failures stay inside one client stream, malformed tool batches are corrected in the same session with backoff until the deadline, and rejected-batch exhaustion surfaces a single `request_scoped` 422 instead of parser details (deadline and idle-stream exhaustion keep their `agy_timeout`/`agy_upstream_stream_timeout` outcomes). Mixed prose/tool replies only produce calls after a same-session confirmation that matches the whole ordered batch; required keys and simple scalar types are checked.
 - Keep the ACP session after a rejected client tool batch, so the client's exact retry (nothing streamed) or a follow-up carrying the streamed text (for example "Continue") continues it instead of replaying the whole history into a new, uncached session. Once per lineage; the next prompt notes that no tool from the failed reply ran.
 - Opt-in `acp_session_index_file`: a private index (fingerprints and session IDs only) lets retained sessions survive plugin restarts, config reloads and worker eviction through `session/resume`, with a full-replay fallback. Antigravity's prompt cache follows the session ID, so resumed sessions keep their cache.
 - Opt-in `acp_repair_parameter_tags`: rewrite damaged parameter tags that still name a declared argument and close explicitly (`<key>v</key>`, `<key">v</parameter>`, `<parameter name="key>v</parameter>`) and a repeated closing wrapper locally before model-assisted repair.
@@ -27,7 +27,7 @@ All notable changes to this project will be documented here.
 - Recover a self-corrected tool batch: when a model writes a malformed batch (for example a nested `<invoke_calls>` wrapper), apologizes and writes a clean batch at the end of the same reply, the clean batch becomes the reference for the usual same-session confirmation instead of failing the turn with a 422. The draft and the apology are not sent to the client.
 - A text-only recovery answer that names a protocol word in prose (for example the `parallel_tool_calls` setting) is no longer rejected as tool markup.
 - Continue the kept session when a client records the failed turn as its own assistant notice (for example "Your request was not processed") before the next user message, instead of replaying the whole history (`failure_notice_reuse` in cache metrics).
-- Rejected tool batches log their element names (never parameter values) so malformed shapes can be diagnosed.
+- Rejected tool batches log their element names (never parameter values, including unclosed values) so malformed shapes can be diagnosed.
 - A rejected batch whose argument value contains transcript-looking markup (for example editing a file that defines `<USER_REQUEST>`, `--- message` or literal `</parameter>` text) is treated as argument data and can still be replanned; simulated turns outside parameter values are still rejected without dispatch.
 
 ## [0.17.0] - 2026-12-19

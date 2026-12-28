@@ -530,6 +530,8 @@ func protocolTagShape(text string) string {
 				text = text[end:]
 			} else if _, rest, ok := strings.Cut(text, "</parameter>"); ok {
 				text = rest
+			} else {
+				break
 			}
 		}
 	}

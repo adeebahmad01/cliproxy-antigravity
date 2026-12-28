@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -242,7 +243,9 @@ func (c *acpClient) resumeSession(ctx context.Context, sessionID, cwd string) (a
 	if err != nil {
 		return info, err
 	}
-	_ = json.Unmarshal(raw, &info)
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return info, pError("invalid_upstream_response", "agy acp returned an invalid session/resume response", http.StatusBadGateway)
+	}
 	if info.SessionID == "" {
 		info.SessionID = sessionID
 	}

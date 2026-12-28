@@ -66,4 +66,8 @@ func TestProtocolTagShape(t *testing.T) {
 	if got != "function_calls,invoke,parameter" {
 		t.Fatalf("shape with closing tag in value = %q", got)
 	}
+	got = protocolTagShape("<function_calls><invoke name=\"read_file\"><parameter name=\"path\"><PRIVATE_PROJECT>")
+	if got != "function_calls,invoke,parameter" || strings.Contains(got, "PRIVATE") {
+		t.Fatalf("shape with unclosed parameter value = %q", got)
+	}
 }

@@ -22,6 +22,10 @@ func resumeFakeACP(t *testing.T) (pluginConfig, string, string, string) {
       printf '%s\n' "$rsid" >> "$ACP_RESUME_LOG"
       if [ "$ACP_RESUME_WRONG_ID" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"unrelated-session"}}\n' "$id"
+      elif [ "$ACP_RESUME_MALFORMED" = "array" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":[]}\n' "$id"
+      elif [ "$ACP_RESUME_MALFORMED" = "number" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":123}}\n' "$id"
       elif [ "$ACP_RESUME_FAIL" = "1" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
       else
@@ -160,6 +164,22 @@ func TestACPSessionResumeMismatchKeepsUnrelatedSessionSink(t *testing.T) {
 	c.mu.Unlock()
 	if got != sink {
 		t.Fatal("resume-ID mismatch closed or replaced an unrelated session sink")
+	}
+}
+
+func TestACPSessionResumeMalformedResponseReplays(t *testing.T) {
+	for _, malformed := range []string{"array", "number"} {
+		t.Run(malformed, func(t *testing.T) {
+			cfg, promptLog, _, index := resumeFakeACP(t)
+			reply := runResumeTurn(t, cfg, resumeFirst)
+			simulateRestart(t, index)
+			t.Setenv("ACP_RESUME_MALFORMED", malformed)
+			follow, _ := json.Marshal(reply)
+			runResumeTurn(t, cfg, resumeFirst+`,{"role":"assistant","content":`+string(follow)+`},{"role":"user","content":"which word?"}`)
+			if _, text := lastPrompt(t, promptLog); !strings.Contains(text, "remember the word kiwi") {
+				t.Fatalf("malformed resume response did not fall back to replay: %q", text)
+			}
+		})
 	}
 }
 

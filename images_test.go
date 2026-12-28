@@ -1984,6 +1984,16 @@ func TestImageQuotaRPCErrorNormalizesRetryAfterAndPreservesUnrelated(t *testing.
 	if got := asPluginError(normalizeImageQuotaError(unrelated)); got.RetryAfterSeconds != 17037 {
 		t.Fatalf("unrelated quota retry after = %d, want 17037", got.RetryAfterSeconds)
 	}
+	coordinator := &pluginError{
+		Code:              "agy_rate_limit",
+		Message:           "Quota exceeded for coordinator gemini-4-hydrogen-low. Resets in 4h43m57s.",
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: 17037,
+	}
+	if got := asPluginError(normalizeImageQuotaError(coordinator)); got.RetryAfterSeconds != 17037 {
+		t.Fatalf("coordinator quota retry after = %d, want 17037", got.RetryAfterSeconds)
+	}
 }
 
 func TestImageCapacityFailureResponseReturnsUpstreamUnavailable(t *testing.T) {
@@ -2017,6 +2027,22 @@ func TestImageCapacityFailureResponseReturnsUpstreamUnavailable(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("expected exactly 1 prompt attempt for capacity failure, got %d: %q", len(lines), string(promptsRaw))
+	}
+}
+
+func TestIsImageCapacityFailureResponse(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"No capacity available for model gemini-nano-banana-3 on the server", true},
+		{"Unable to generate the requested image due to a server capacity error from generate_image", true},
+		{"I cannot create this image because it violates the content policy. This is not a server capacity error.", false},
+		{"Image generation quota exceeded. RESOURCE_EXHAUSTED (code 429)", false},
+	} {
+		if got := isImageCapacityFailureResponse(tc.text); got != tc.want {
+			t.Fatalf("isImageCapacityFailureResponse(%q) = %t, want %t", tc.text, got, tc.want)
+		}
 	}
 }
 

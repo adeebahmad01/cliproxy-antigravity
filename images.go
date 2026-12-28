@@ -1222,9 +1222,19 @@ func isImageQuotaFailureResponse(text string) bool {
 	return quota && exhausted
 }
 
+func hasImageQuotaEvidence(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "image generation quota") ||
+		strings.Contains(lower, "image quota") ||
+		strings.Contains(lower, "image-generator") ||
+		strings.Contains(lower, "image_generator") ||
+		strings.Contains(lower, "generate_image") ||
+		strings.Contains(lower, "nano-banana")
+}
+
 func normalizeImageQuotaError(err error) error {
 	var pe *pluginError
-	if !errors.As(err, &pe) || pe.Code != "agy_rate_limit" || pe.RetryAfterSeconds == 0 || !isImageQuotaFailureResponse(pe.Message) {
+	if !errors.As(err, &pe) || pe.Code != "agy_rate_limit" || pe.RetryAfterSeconds == 0 || !isImageQuotaFailureResponse(pe.Message) || !hasImageQuotaEvidence(pe.Message) {
 		return err
 	}
 	normalized := *pe
@@ -1241,7 +1251,16 @@ func imageQuotaErrorFromResponse(text string) error {
 }
 
 func isImageCapacityFailureResponse(text string) bool {
-	return agyTransientUnavailable(text) || strings.Contains(strings.ToLower(text), "server capacity error")
+	lower := strings.ToLower(text)
+	if lower == "" {
+		return false
+	}
+	for _, negated := range []string{"not a server capacity error", "not a capacity error", "not server capacity", "no capacity error", "without a capacity error"} {
+		if strings.Contains(lower, negated) {
+			return false
+		}
+	}
+	return agyTransientUnavailable(text) || strings.Contains(lower, "server capacity error")
 }
 
 func imageCapacityErrorFromResponse(text string) error {
