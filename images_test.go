@@ -108,6 +108,11 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
         continue
       fi
+      if [ -n "$IMG_CAPACITY_RESPONSE" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" "$IMG_CAPACITY_RESPONSE"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":10}}}\n' "$id"
+        continue
+      fi
       ext="${IMG_FIXTURE_EXT:-png}"
       out="$bdir/generated-$session_n.$ext"
       cp "$IMG_FIXTURE_PATH" "$out"
@@ -1978,6 +1983,40 @@ func TestImageQuotaRPCErrorNormalizesRetryAfterAndPreservesUnrelated(t *testing.
 	}
 	if got := asPluginError(normalizeImageQuotaError(unrelated)); got.RetryAfterSeconds != 17037 {
 		t.Fatalf("unrelated quota retry after = %d, want 17037", got.RetryAfterSeconds)
+	}
+}
+
+func TestImageCapacityFailureResponseReturnsUpstreamUnavailable(t *testing.T) {
+	accountCooldowns.reset()
+	t.Cleanup(accountCooldowns.reset)
+
+	pngFixture := testPNGBytes(t, color.RGBA{10, 20, 30, 255})
+	_, home, _, promptLog, _ := setupFakeImageACP(t, modeACP, pngFixture, "png")
+	t.Setenv("IMG_CAPACITY_RESPONSE", `Unable to generate the requested image due to a server capacity error from generate_image:\ntransport error (Unavailable, HTTP 503): No capacity available for model gemini-nano-banana-3 on the server:\nUNAVAILABLE (code 503): No capacity available for model gemini-nano-banana-3 on the server.`)
+
+	_, err := executeImage(rpcExecutorRequest{
+		Model:        imageModelID,
+		Format:       imageFormatOpenAI,
+		AuthMetadata: map[string]any{"home": home},
+		Payload:      []byte(`{"model":"nano-banana","prompt":"a cat"}`),
+	})
+	if err == nil {
+		t.Fatal("expected image capacity failure")
+	}
+	pe := asPluginError(err)
+	if pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_upstream_unavailable/503 retryable=true", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+	if pe.RetryAfterSeconds != 120 {
+		t.Fatalf("retry after = %d, want 120", pe.RetryAfterSeconds)
+	}
+	promptsRaw, readErr := os.ReadFile(promptLog)
+	if readErr != nil {
+		t.Fatalf("read prompt log: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 prompt attempt for capacity failure, got %d: %q", len(lines), string(promptsRaw))
 	}
 }
 

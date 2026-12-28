@@ -1163,10 +1163,15 @@ func generateOneImageAttempt(ctx context.Context, cfg pluginConfig, coordinatorM
 
 	_, imgBytes, imgMIME, decodedImg, err := findAndDecodeGeneratedImage(brainDir, result.Response, inputHashes...)
 	if err != nil {
-		if isImageMissingError(err) && isImageQuotaFailureResponse(result.Response) {
-			quotaErr := imageQuotaErrorFromResponse(result.Response)
-			noteAccountCooldownFromError(cfg.AccountHome, quotaErr)
-			return nil, "", agyUsage{}, "", quotaErr, false
+		if isImageMissingError(err) {
+			if isImageQuotaFailureResponse(result.Response) {
+				quotaErr := imageQuotaErrorFromResponse(result.Response)
+				noteAccountCooldownFromError(cfg.AccountHome, quotaErr)
+				return nil, "", agyUsage{}, "", quotaErr, false
+			}
+			if isImageCapacityFailureResponse(result.Response) {
+				return nil, "", agyUsage{}, "", imageCapacityErrorFromResponse(result.Response), false
+			}
 		}
 		return nil, "", agyUsage{}, "", err, false
 	}
@@ -1234,6 +1239,15 @@ func imageQuotaErrorFromResponse(text string) error {
 	// the host would cool the whole credential instead of retrying on another model.
 	msg := strings.TrimSpace(text)
 	return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity image generation quota exceeded"), http.StatusTooManyRequests)
+}
+
+func isImageCapacityFailureResponse(text string) bool {
+	return agyTransientUnavailable(text) || strings.Contains(strings.ToLower(text), "server capacity error")
+}
+
+func imageCapacityErrorFromResponse(text string) error {
+	msg := strings.TrimSpace(text)
+	return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity image generation upstream is unavailable"), http.StatusServiceUnavailable, 120)
 }
 
 func imageBrainSessionDir(accountHome, sessionID string) (string, error) {
