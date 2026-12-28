@@ -241,7 +241,7 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
   -p "Keep the subject identical. Change the background to a soft studio blue gradient."
 ```
 
-The script is stdlib-only (Python 3.8+), uses JSON for `/v1/images/generations` and multipart for `/v1/images/edits` (up to 4 references plus optional `--mask`), requests `model: "nano-banana"` without an `agy/` prefix, sets a browser-like `User-Agent` for Cloudflare, refuses cross-origin or downgrade redirects before forwarding the bearer token, checks the returned image's magic-byte signature against the requested `.png`/`.jpg`/`.jpeg` format (not a full decode), and prints only the verified absolute output path.
+The script is stdlib-only (Python 3.8+), uses JSON for `/v1/images/generations` and multipart for `/v1/images/edits` (up to 4 references plus optional `--mask`), requests `model: "nano-banana"` without an `agy/` prefix, sets a browser-like `User-Agent` for Cloudflare, refuses cross-origin or downgrade redirects before forwarding the bearer token, checks the returned image's magic-byte signature against the requested `.png`/`.jpg`/`.jpeg` format (not a full decode), and prints only the verified absolute output path. Prefer `CPA_API_KEY` over `--api-key`, because command-line flags can appear in `ps` output and shell history.
 
 ### Audio, Video, and File Attachments
 

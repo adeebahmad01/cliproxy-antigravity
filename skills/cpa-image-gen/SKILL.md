@@ -34,17 +34,17 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
 
 ## Options & Environment Variables
 
-| Flag            | Env Var             | Default       | Purpose                                                           |
-| --------------- | ------------------- | ------------- | ----------------------------------------------------------------- |
-| `-o, --output`  | —                   | required      | Destination path (`.png`, `.jpg`, `.jpeg`)                        |
-| `-p, --prompt`  | —                   | required      | Generation or edit prompt                                         |
-| `-i, --input`   | —                   | none          | Reference image path (repeatable, max 4)                          |
-| `--mask`        | —                   | none          | Optional mask image for edits (use with at least one `-i`)        |
-| `-m, --model`   | `CPA_IMAGE_MODEL`   | `nano-banana` | CPA image model; must be exactly `nano-banana` (no `agy/` prefix) |
-| `--size`        | `CPA_IMAGE_SIZE`    | none          | Optional size hint, e.g. `1024x1024`                              |
-| `--base-url`    | `CPA_API_BASE_URL`  | required      | Trusted CPA API base URL (no default)                             |
-| `--api-key`     | `CPA_API_KEY`       | required      | CPA API key (Bearer token)                                        |
-| `-t, --timeout` | `CPA_IMAGE_TIMEOUT` | `300`         | Request timeout in seconds                                        |
+| Flag            | Env Var             | Default       | Purpose                                                                               |
+| --------------- | ------------------- | ------------- | ------------------------------------------------------------------------------------- |
+| `-o, --output`  | —                   | required      | Destination path (`.png`, `.jpg`, `.jpeg`)                                            |
+| `-p, --prompt`  | —                   | required      | Generation or edit prompt                                                             |
+| `-i, --input`   | —                   | none          | Reference image path (repeatable, max 4)                                              |
+| `--mask`        | —                   | none          | Optional mask image for edits (use with at least one `-i`)                            |
+| `-m, --model`   | `CPA_IMAGE_MODEL`   | `nano-banana` | CPA image model; must be exactly `nano-banana` (no `agy/` prefix)                     |
+| `--size`        | `CPA_IMAGE_SIZE`    | none          | Optional size hint, e.g. `1024x1024`                                                  |
+| `--base-url`    | `CPA_API_BASE_URL`  | required      | Trusted CPA API base URL (no default)                                                 |
+| `--api-key`     | `CPA_API_KEY`       | required      | CPA API key (prefer `CPA_API_KEY`; `--api-key` can show up in `ps` and shell history) |
+| `-t, --timeout` | `CPA_IMAGE_TIMEOUT` | `300`         | Request timeout in seconds                                                            |
 
 ## Requirements & Format Behavior
 
@@ -66,7 +66,7 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
 ## Troubleshooting
 
 - `CPA_API_BASE_URL is required` / `must use http:// or https://`: set the trusted CPA base URL or pass `--base-url`.
-- `CPA_API_KEY is required` / HTTP 401 or 403: export the key or pass `--api-key`.
+- `CPA_API_KEY is required` / HTTP 401 or 403: export `CPA_API_KEY` (preferred over `--api-key`, which can appear in process listings and shell history).
 - `only nano-banana is supported`: send `model: "nano-banana"` without an `agy/` or `antigravity/` prefix.
 - HTTP 404 with `image generation is disabled`: enable `image_generation_enabled: true` and `mode: acp` in the plugin config on the server.
 - HTTP 400: check the prompt, reference image format, or size of uploaded images.
@@ -77,5 +77,5 @@ python3 ~/.agents/skills/cpa-image-gen/scripts/generate.py \
 ## When NOT to Use
 
 - The user wants pure SVG/CSS/HTML code rather than a raster image.
-- The target environment has no reachable CPA endpoint or API key; use `agy-image-gen` (local `agy` CLI) instead.
+- The target environment has no reachable CPA endpoint or API key; use the local `agy` CLI directly instead.
 - You are already inside an agent with a native image-generation tool and the user requested that tool.
