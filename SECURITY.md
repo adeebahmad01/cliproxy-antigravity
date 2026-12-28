@@ -9,6 +9,7 @@
 `cliproxy-antigravity` deliberately operates as an external CLI runner for Google's official Antigravity CLI (`agy`).
 
 **Why this architecture is chosen:**
+
 - **Zero Token Extraction**: The plugin strictly avoids reading, persisting, exporting, or managing Antigravity OAuth tokens, refresh tokens, or session credentials.
 - **Official Client Isolation**: Authentication, session state, access tokens, and API protocol handshakes remain contained entirely inside the official `agy` binary and Google's designated user cache.
 - **Full Parity**: Ensures users get identical model behavior, session management, and official account handling without exposing credentials to third-party proxies.
@@ -49,6 +50,8 @@ To prevent command injection, binary substitution, or PATH manipulation attacks:
 
 - **Safe Defaults**: `dangerously_skip_permissions` defaults to `false`.
 - **Sandbox Mode**: When `sandbox: true` is configured in `config.yaml`, the `--sandbox` flag is passed to `agy`, enforcing strict workspace boundaries on internal tool execution.
+
+- **ACP recovery replan allowlist**: When ACP recovery asks for a fresh read-only inspection after a malformed tool batch, the allowlist includes `read_file`, `search_files`, `web_search`, `web_extract`, `skills_list`, `skill_view`, `find_path`, `grep`, `list_directory`, and `diagnostics`. Clients that auto-approve read-only tools may therefore allow the model to fetch or extract a URL it chose during recovery. Require approval for `web_search`/`web_extract`, disable them in the client, or avoid `acp_recovery_timeout` if that is not acceptable. The replanner never selects writes, commands, or delegation.
 
 ---
 

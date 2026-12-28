@@ -90,6 +90,106 @@ func TestACPProtocolEverySplit(t *testing.T) {
 	}
 }
 
+func TestACPMixedProseRemainsTextWhenRecoveryDisabled(t *testing.T) {
+	const batch = `<function_calls><invoke name="edit"><parameter name="change">{"text":"example"}</parameter></invoke></function_calls>`
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"inline invoke mention", `To call it, use <invoke name="edit"> in your reply.`},
+		{"closed example with trailing prose", "Here is an example\n" + batch + "\nThat is all."},
+		{"closed example without trailing prose", "Here is an example\n" + batch},
+	} {
+		for _, repair := range []struct {
+			name     string
+			attempts int
+		}{
+			{"repairs enabled", 2},
+			{"repairs disabled", 0},
+		} {
+			for _, stream := range []bool{true, false} {
+				mode := "nonstream"
+				if stream {
+					mode = "stream"
+				}
+				t.Run(tc.name+"/"+repair.name+"/"+mode, func(t *testing.T) {
+					useTempModelCache(t)
+					cfg, _, _, promptLog := setupFakeACP(t)
+					cfg.AccountHome = t.TempDir()
+					signInAccount(t, cfg.AccountHome, "prose@example.com")
+					cfg.ToolCallRepairAttempts = repair.attempts
+					if cfg.ACPRecoveryTimeout != 0 {
+						t.Fatalf("recovery must be disabled by default, got %v", cfg.ACPRecoveryTimeout)
+					}
+					reply, _ := json.Marshal(tc.text)
+					t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+					req := rpcExecutorRequest{
+						StreamID: "default-prose",
+						Model:    "agy/gemini-4-hydrogen",
+						Payload:  []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"how do I call tools?"}],"tools":[` + typedEditTool + `]}`),
+					}
+					opts := agyOptions{NativeModel: "gemini-4-hydrogen", HasTools: true}
+					if !stream {
+						result, _, err := executeNonStreamACP(req, cfg, opts)
+						if err != nil {
+							t.Fatalf("non-stream reply failed: %v", err)
+						}
+						if result.Response != tc.text {
+							t.Fatalf("response = %q, want %q", result.Response, tc.text)
+						}
+					} else {
+						emit, closeFn := chatStreamEmitChunk, chatStreamClose
+						t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = emit, closeFn })
+						var out strings.Builder
+						var terminal error
+						chatStreamEmitChunk = func(_ string, raw []byte) error { out.Write(raw); return nil }
+						chatStreamClose = func(_ string, err error) { terminal = err }
+						executeStreamACP(req, cfg, opts)
+						if terminal != nil {
+							t.Fatalf("stream failed: %v", terminal)
+						}
+						var content strings.Builder
+						calls := 0
+						for _, line := range strings.Split(out.String(), "\n") {
+							if !strings.HasPrefix(line, "data: {") {
+								continue
+							}
+							var frame struct {
+								Choices []struct {
+									Delta struct {
+										Content string           `json:"content"`
+										Calls   []openAIToolCall `json:"tool_calls"`
+									}
+								}
+							}
+							if json.Unmarshal([]byte(line[6:]), &frame) != nil {
+								continue
+							}
+							for _, choice := range frame.Choices {
+								content.WriteString(choice.Delta.Content)
+								calls += len(choice.Delta.Calls)
+							}
+						}
+						if calls != 0 {
+							t.Fatalf("got %d tool calls from prose", calls)
+						}
+						if content.String() != tc.text {
+							t.Fatalf("content = %q, want %q", content.String(), tc.text)
+						}
+					}
+					logRaw, err := os.ReadFile(promptLog)
+					if err != nil {
+						t.Fatalf("read prompt log: %v", err)
+					}
+					if n := strings.Count(strings.TrimSpace(string(logRaw)), "\n") + 1; n != 1 {
+						t.Fatalf("expected 1 prompt without confirmation, got %d", n)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestACPMixedStream(t *testing.T) {
 	const invoke = `<invoke name="edit"><parameter name="change">{"text":"fixed"}</parameter></invoke>`
 	const batch = `<function_calls>` + invoke + `<invoke name="edit"><parameter name="change">{"text":"second"}</parameter></invoke></function_calls>`
@@ -99,11 +199,11 @@ func TestACPMixedStream(t *testing.T) {
 		calls                            bool
 	}{
 		{"broken tag", "Checking both.\n", strings.Replace(batch, `<parameter name="change">`, `<change">`, 1), batch, 2, true},
-		{"missing name", "Checking both.\n", strings.Replace(batch, `<parameter name="change">`, `<parameter>`, 1), batch, 1, false},
-		{"altered repair", "Checking both.\n", strings.Replace(batch, `<parameter name="change">`, `<change">`, 1), strings.Replace(batch, "fixed", "different", 1), 2, false},
+		{"missing name", "Checking both.\n", strings.Replace(batch, `<parameter name="change">`, `<parameter>`, 1), batch, 2, false},
+		{"altered repair", "Checking both.\n", strings.Replace(batch, `<parameter name="change">`, `<change">`, 1), strings.Replace(batch, "fixed", "different", 1), 3, false},
 		{"confirmed", "Checking both.\n", batch, batch, 2, true},
 		{"retry confirmation", "Checking both.\n", batch, batch, 3, true},
-		{"changed", "Checking both.\n", batch, strings.Replace(batch, "fixed", "other", 1), 2, false},
+		{"changed", "Checking both.\n", batch, strings.Replace(batch, "fixed", "other", 1), 3, false},
 		{"example", "Example:\n", batch, batch, 1, false},
 		{"quoted", "Here.\n```xml\n", batch + "\n```", batch, 1, false},
 		{"bare invoke", "Checking both. ", invoke, batch, 1, false},
@@ -118,7 +218,7 @@ func TestACPMixedStream(t *testing.T) {
 		{"trailing transcript", "Checking both.\n", batch + echoSuffix, batch, 1, false},
 		{"disabled", "Checking both.\n", batch, batch, 1, false},
 		{"empty continuation", "Checking both.\n", batch, batch, 3, true},
-		{"bad second call", "Checking both.\n", strings.Replace(batch, `</invoke><invoke`, `</invoke><function_calls><invoke broken`, 1), batch, 1, false},
+		{"bad second call", "Checking both.\n", strings.Replace(batch, `</invoke><invoke`, `</invoke><function_calls><invoke broken`, 1), batch, 2, false},
 		{"declined", "Checking both.\n", batch, "TEXT", 2, false},
 		{"leading nested", "", "<function_calls>" + batch + "</function_calls>", batch, 2, true},
 		{"fenced truncated", "", "```tool_calls\n<inv", batch, 1, false},
@@ -130,7 +230,7 @@ func TestACPMixedStream(t *testing.T) {
 		{"inline documentation", "Use `", batch + "` for this example.", batch, 1, false},
 		{"closed code before action", "Checking both. `module`\n", batch, batch, 2, true},
 		{"literal then action", "Checking both. `<function_calls>`\n", batch, batch, 2, true},
-		{"reordered", "Checking both.\n", batch, strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(batch, "second", "tmp"), "fixed", "second"), "tmp", "fixed"), 2, false},
+		{"reordered", "Checking both.\n", batch, strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(batch, "second", "tmp"), "fixed", "second"), "tmp", "fixed"), 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useTempModelCache(t)
@@ -138,6 +238,10 @@ func TestACPMixedStream(t *testing.T) {
 			cfg.AccountHome = t.TempDir()
 			signInAccount(t, cfg.AccountHome, "test@example.com")
 			cfg.ACPDeferStreamStart = true
+			cfg.ACPRecoveryTimeout = 5 * time.Second
+			if tc.name == "leading truncated" {
+				cfg.ACPRecoveryTimeout = 0
+			}
 			if tc.name == "disabled" {
 				cfg.ToolCallRepairAttempts = 0
 			}
@@ -161,7 +265,6 @@ func TestACPMixedStream(t *testing.T) {
 				t.Setenv("ACP_TEST_REPLY_JSON", `""`)
 			}
 			if tc.name == "retry confirmation" {
-				cfg.ACPRecoveryTimeout = 5 * time.Second
 				bad, _ := json.Marshal(strings.Replace(batch, `name="change"`, `name="wrong"`, 1))
 				t.Setenv("BAD", string(bad))
 				script = strings.Replace(script, `ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON`, `if [ -z "$once" ]; then once=1; ACP_TEST_REPLY_JSON=$BAD; else ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON; fi`, 1)
@@ -189,8 +292,8 @@ func TestACPMixedStream(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(string(log), "\n") != tc.prompts {
-				t.Errorf("expected %d prompts", tc.prompts)
+			if got := strings.Count(string(log), "\n"); got != tc.prompts {
+				t.Errorf("expected %d prompts, got %d", tc.prompts, got)
 			}
 			if tc.name == "prefix failure" {
 				if closes != 1 || failure != os.ErrClosed || strings.Contains(s, "tool_calls") {
@@ -200,7 +303,7 @@ func TestACPMixedStream(t *testing.T) {
 			}
 			if !tc.calls && tc.name != "example" && tc.name != "quoted" && tc.name != "inline documentation" {
 				if asPluginError(failure).HTTPStatus != 422 || strings.Contains(s, "invoke") || strings.Contains(s, "tool_calls") || strings.Contains(s, "fixed") || strings.Contains(s, "function_calls") {
-					t.Fatal("unsafe batch leaked or was accepted")
+					t.Fatalf("unsafe batch leaked or was accepted: err=%v stream=%q", failure, s)
 				}
 				return
 			}

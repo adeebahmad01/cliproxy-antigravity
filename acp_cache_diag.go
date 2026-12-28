@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// Fingerprints keep only short hashes and indices, never request content.
+// Fingerprints keep only short unsalted 48-bit SHA-256 hashes and indices,
+// never request content.
 // They are used to classify why a retained session was not found and to
 // report which prompt component diverged.
 type transcriptFingerprint struct {

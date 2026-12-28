@@ -283,6 +283,12 @@ func TestMixedReplan(t *testing.T) {
 			if (tc.name == "missing required retry" || tc.name == "wrong type retry") && !strings.Contains(notes[2], "required arguments") {
 				t.Fatal("schema-specific correction missing")
 			}
+			if tc.name == "disabled" {
+				if terminal != nil || strings.Contains(s, `"tool_calls"`) || !strings.Contains(s, `"finish_reason":"stop"`) || !strings.Contains(s, "bad.go") || !strings.Contains(s, "function_calls") {
+					t.Fatalf("disabled recovery should keep mixed reply as text; terminal=%v stream=%s", terminal, s)
+				}
+				return
+			}
 			if strings.Contains(s, "bad.go") || strings.Contains(s, "Retrying now.") || strings.Contains(s, "other.go") && tc.name != "new inspection" || strings.Contains(s, "function_calls") || strings.Count(s, "Checking.") != strings.Count(prefix, "Checking.") || strings.Contains(s, "discard") || strings.Contains(s, `"name":"edit"`) || strings.Contains(s, "ADDITIONAL_METADATA") || tc.name == "large write batch" && strings.Contains(s, "large") {
 				t.Fatal("rejected content escaped")
 			}

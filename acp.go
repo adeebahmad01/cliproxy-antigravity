@@ -1331,7 +1331,9 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if err == nil && conv != nil && opts.HasTools {
 			// An empty continuation has no streamed deltas. Classify its actual
 			// response just like the initial turn instead of relying on emittedLen.
-			if plan.canRepair != nil && needsACPClassification(result.Response) {
+			// Mixed prose/tool extraction is opt-in with stream recovery; without it,
+			// prose that mentions tool markup stays ordinary text.
+			if plan.canRepair != nil && needsMixedClassification(result.Response, opts.recovery != nil) {
 				result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
 			} else if (uncommitted || lateInspectionEligible(result, opts.recovery != nil)) && cfg.ToolCallRepairAttempts > 0 {
 				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)

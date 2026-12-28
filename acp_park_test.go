@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The fake agy answers with a malformed batch until a prompt carries one of the
@@ -99,6 +100,7 @@ func TestACPRetryAfterRejectedBatchReusesSession(t *testing.T) {
 func TestACPContinueAfterStreamedTextReusesSession(t *testing.T) {
 	cfg, promptLog := parkFakeACP(t, true)
 	cfg.ACPDeferStreamStart = false
+	cfg.ACPRecoveryTimeout = 5 * time.Second
 	bad, _ := json.Marshal("Checking both.\n<function_calls><invoke name=\"edit\"><parameter>{}</parameter></invoke></function_calls>")
 	t.Setenv("ACP_TEST_REPLY_JSON", string(bad))
 	out, err := runParkStream(t, cfg, parkHistory)

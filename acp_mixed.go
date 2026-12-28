@@ -134,6 +134,22 @@ func needsACPClassification(text string) bool {
 	}
 }
 
+// Mixed prose/tool classification is opt-in with stream recovery. Without it,
+// only direct leading tool markup keeps the prior rejection path; prose and
+// quoted examples remain ordinary text.
+func needsMixedClassification(text string, recoveryEnabled bool) bool {
+	if !needsACPClassification(text) {
+		return false
+	}
+	if recoveryEnabled {
+		return true
+	}
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, "<function_calls>") ||
+		strings.HasPrefix(trimmed, "<invoke") ||
+		strings.HasPrefix(trimmed, "```tool_calls")
+}
+
 // Reasoning is not a tool transport. Hold at most a partial marker, then
 // suppress the rest of that channel if the model starts a tool frame there.
 type acpReasoningGuard struct {
@@ -179,6 +195,10 @@ func canRepairLeadingFrame(prefix, block string, result agyResult, opts agyOptio
 // Only complete invocations bounded by protocol elements can be compared
 // with a fresh, strictly parsed confirmation. Never edit parameter values.
 func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
+	if opts.recovery == nil {
+		releaseRejected(opts, conv)
+		return agyResult{Usage: result.Usage}, nil, invalidToolCallError()
+	}
 	i := acpToolBoundary(result.Response)
 	if i == ambiguousACPBoundary {
 		releaseRejected(opts, conv)

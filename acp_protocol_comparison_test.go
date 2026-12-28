@@ -67,12 +67,12 @@ func TestProtocolReplay(t *testing.T) {
 		{"echoed short repeated wrappers", "", shortWrappers, jsonBad, 2, 200, "repair"},
 		{"malformed confirmation", "Checking.\n", xmlBad, jsonBad, 2, 422, "repair"},
 		{"changed correction", "Checking.\n", xmlBad, jsonBad, 3, 422, "repair"},
-		{"disabled recovery", "Checking.\n", xmlBad, jsonBad, 1, 422, "repair"},
+		{"disabled recovery", "Checking.\n", xmlBad, jsonBad, 1, 200, "repair"},
 		{"two missing closes", "Checking.\n", strings.Replace(xmlBad, "</invoke>", "", 1), jsonBad, 2, 422, "repair"},
 		{"continuation answer", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 200, "repair"},
 		{"continuation markup", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 422, "repair"},
 		{"continuation error echo", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 422, "repair"},
-		{"continuation disabled", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 1, 422, "repair"},
+		{"continuation disabled", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 1, 200, "repair"},
 		{"continuation declined", "Checking.\n", strings.Replace(xmlGood, `<parameter name="change">`, `<parameter>`, 1), jsonBad, 2, 422, "repair"},
 		{"unknown argument after progress", "Checking.\n", strings.Replace(xmlGood, `"change"`, `"unknown"`, 1), strings.Replace(jsonGood, `"change"`, `"unknown"`, 1), 2, 422, "repair"},
 		{"truncated after progress", "Checking.\n", xmlGood[:len(xmlGood)-22], jsonGood[:len(jsonGood)-4], 1, 422, "repair"},
@@ -221,7 +221,12 @@ func TestProtocolReplay(t *testing.T) {
 				}
 				return
 			}
-			if tc.decision == "literal" {
+			disabledRecovery := tc.name == "disabled recovery" || tc.name == "continuation disabled"
+			if disabledRecovery {
+				if terminal != nil || len(calls) != 0 || content != tc.prefix+tc.xml || !strings.Contains(out.String(), `"finish_reason":"stop"`) {
+					t.Fatal("disabled recovery should keep the mixed reply as literal text")
+				}
+			} else if tc.decision == "literal" {
 				if len(calls) != 0 || content != tc.prefix+tc.xml {
 					t.Fatal("example changed")
 				}
