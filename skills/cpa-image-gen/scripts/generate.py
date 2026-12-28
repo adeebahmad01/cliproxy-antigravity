@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
@@ -126,8 +127,11 @@ def error_message(raw: bytes) -> str:
 
 class SameOriginRedirectHandler(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old = parse.urlsplit(req.full_url)
-        new = parse.urlsplit(newurl)
+        try:
+            old = parse.urlsplit(req.full_url)
+            new = parse.urlsplit(newurl)
+        except ValueError:
+            return None
         if new.scheme not in ALLOWED_SCHEMES or (new.scheme, new.netloc) != (
             old.scheme,
             old.netloc,
@@ -139,7 +143,10 @@ class SameOriginRedirectHandler(request.HTTPRedirectHandler):
 def post(
     url: str, body: bytes, content_type: str, api_key: str, timeout: float
 ) -> tuple[int, bytes]:
-    parsed = parse.urlsplit(url)
+    try:
+        parsed = parse.urlsplit(url)
+    except ValueError as exc:
+        raise RuntimeError(f"unsupported CPA base URL: {url!r}") from exc
     if parsed.scheme not in ALLOWED_SCHEMES or not parsed.netloc:
         raise RuntimeError(f"unsupported CPA base URL: {url!r}")
     try:
@@ -158,11 +165,26 @@ def post(
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except error.HTTPError as exc:
-        return exc.code, exc.read()
+        try:
+            return exc.code, exc.read()
+        except (OSError, http.client.HTTPException) as read_exc:
+            raise RuntimeError(
+                "request failed: could not read error response"
+            ) from read_exc
     except ValueError as exc:
         raise RuntimeError("request failed: invalid API key or request header") from exc
+    except OverflowError as exc:
+        raise RuntimeError(f"request failed: {exc}") from exc
+    except http.client.HTTPException as exc:
+        raise RuntimeError(
+            "request failed: incomplete or invalid HTTP response"
+        ) from exc
     except (error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", None) or exc
+        if isinstance(reason, http.client.HTTPException):
+            raise RuntimeError(
+                "request failed: incomplete or invalid HTTP response"
+            ) from exc
         raise RuntimeError(f"request failed: {reason}") from exc
 
 
@@ -255,7 +277,11 @@ def main() -> int:
             raise RuntimeError(
                 "CPA_API_BASE_URL is required (set the environment variable or pass --base-url)"
             )
-        if parse.urlsplit(base_url).scheme not in ALLOWED_SCHEMES:
+        try:
+            parsed_base = parse.urlsplit(base_url)
+        except ValueError as exc:
+            raise RuntimeError("CPA_API_BASE_URL is invalid") from exc
+        if parsed_base.scheme not in ALLOWED_SCHEMES:
             raise RuntimeError("CPA_API_BASE_URL must use http:// or https://")
 
         if inputs or mask:
@@ -297,7 +323,7 @@ def main() -> int:
 
         try:
             response = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise RuntimeError(f"CPA returned invalid JSON: {exc}") from exc
         if not isinstance(response, dict):
             raise RuntimeError("CPA returned an unexpected response")
