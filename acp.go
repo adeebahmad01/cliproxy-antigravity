@@ -174,6 +174,7 @@ type acpStart struct {
 	err       error
 	waiters   int // acquires blocked on done; each holds a reservation
 	completed bool
+	noEvict   bool // discovery: never evict warm conversation workers
 }
 
 var acpPool = struct {
@@ -264,7 +265,14 @@ func resolveSessionWorkdir(workdir string) string {
 
 // acquireACP returns the live resident client for cfg's account, starting one when needed.
 func acquireACP(cfg pluginConfig) (*acpClient, error) {
-	return acquireACPContext(context.Background(), cfg)
+	return acquireACPContextMode(context.Background(), cfg, false)
+}
+
+// acquireACPDiscovery reuses or starts a pooled worker for model discovery
+// without evicting warm conversation workers: a catalog refresh must never
+// kick out the resident that holds retained sessions.
+func acquireACPDiscovery(cfg pluginConfig) (*acpClient, error) {
+	return acquireACPContextMode(context.Background(), cfg, true)
 }
 
 func acquireACPContextError(err error) error {
@@ -305,6 +313,10 @@ func waitForACPStart(ctx context.Context, pending *acpStart) (*acpClient, error)
 // acquireACPContext returns the live resident client for cfg's account, starting one when needed
 // while respecting ctx cancellation and deadlines.
 func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error) {
+	return acquireACPContextMode(ctx, cfg, false)
+}
+
+func acquireACPContextMode(ctx context.Context, cfg pluginConfig, noEvict bool) (*acpClient, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -332,7 +344,7 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 		return waitForACPStart(ctx, pending)
 	}
 	gen := acpPool.generation
-	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{}), waiters: 1}
+	pending := &acpStart{home: cfg.AccountHome, done: make(chan struct{}), waiters: 1, noEvict: noEvict}
 	acpPool.starting[key] = pending
 	acpPool.Unlock()
 
@@ -369,7 +381,9 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 				client.lastUsed.Store(time.Now().UnixNano())
 				keepKey = ""
 			}
-			evicted = evictIdleACPLocked(keepKey, maxWorkers)
+			if !pending.noEvict {
+				evicted = evictIdleACPLocked(keepKey, maxWorkers)
+			}
 		}
 		pending.client, pending.err, pending.completed = client, err, true
 		acpPool.Unlock()
@@ -379,7 +393,7 @@ func acquireACPContext(ctx context.Context, cfg pluginConfig) (*acpClient, error
 				c.shutdownSettled(errors.New("agy acp worker evicted by acp_max_workers"))
 			})
 		}
-		if err == nil && stillValid {
+		if err == nil && stillValid && !pending.noEvict {
 			if latest := currentConfig().ACPMaxWorkers; latest > 0 && latest != maxWorkers {
 				trimACPIdle(latest)
 			}
@@ -1221,6 +1235,11 @@ func acpUsageToAgy(raw json.RawMessage) agyUsage {
 var errACPCancelConfirmed = errors.New("ACP confirmed cancellation before answer text")
 var errACPClientGone = errors.New("client stream closed")
 
+// errACPRepairReplay marks a retryable failure of a repair, continuation or
+// replan turn so the caller can replay the full transcript when no output was
+// sent yet, instead of returning the raw upstream error.
+var errACPRepairReplay = errors.New("ACP repair turn failed retryably before output")
+
 func drainACP(limit time.Duration) {
 	acpQuiesceState.Lock()
 	acpQuiesceState.draining = true
@@ -1296,28 +1315,20 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		}
 	}
 	result, conv, err, retryable := runACPWithRetention(ctx, cfg, opts, blocks, wrapped, onPromptStart, reuse, plan)
-	// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
-	// fresh session whose resident died; both only before any chunk reached the client.
-	var violation *structuredTOSError
-	if err == errACPCancelConfirmed {
-		return result, nil, errACPClientGone
-	}
-	canReplay := err != nil && !errors.As(err, &violation) && (canRetry == nil || canRetry()) && ctx.Err() == nil
-	if opts.recovery != nil && canReplay && !plan.boundedReplay() {
-		canReplay = false
-	}
-	if canReplay && ((!emitted && (retryable || (reuse != nil && sessionGone(err)))) || (!opts.WebSearch && opts.recovery.retryIdle(ctx, result, err))) {
-		plan.replay = replayDiagnostic{Reason: errorReplayReason(err)}
+	replayed := false
+	metricWritten := false
+	replayFull := func(reason string) error {
+		plan.replay = replayDiagnostic{Reason: reason}
 		ctx = opts.recovery.begin(ctx)
 		full, fullErr := plan.ensureFull()
 		if fullErr != nil {
-			return agyResult{}, nil, fullErr
+			return fullErr
 		}
 		if ctx.Err() != nil && opts.recovery != nil {
 			if ctx.Err() == context.Canceled {
-				return result, nil, errACPClientGone
+				return errACPClientGone
 			}
-			return result, nil, classifyAgyError(ctx.Err(), "")
+			return classifyAgyError(ctx.Err(), "")
 		}
 		plan.cacheMetric = "retry_full_replay"
 		follow = nil
@@ -1326,36 +1337,89 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 		if opts.recovery != nil {
 			result.Usage.addTurn(previousUsage)
 		}
+		replayed = true
+		return nil
 	}
-	if err == nil && result.Status == "SUCCESS" {
-		outcome := plan.cacheMetric
-		if outcome == "" {
-			outcome = "fresh"
+	for {
+		// A reused session that is gone (agy restarted, session evicted) is replayed in full, as is a
+		// fresh session whose resident died; both only before any chunk reached the client.
+		var violation *structuredTOSError
+		if err == errACPCancelConfirmed {
+			return result, nil, errACPClientGone
 		}
-		diag := plan.replay
-		if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
-			diag.Reason = "lookup_miss"
+		canReplay := !replayed && err != nil && !errors.As(err, &violation) && (canRetry == nil || canRetry()) && ctx.Err() == nil
+		if opts.recovery != nil && canReplay && !plan.boundedReplay() {
+			canReplay = false
 		}
-		appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow, diag)
-	}
-	if err == nil && conv != nil {
-		opts.holdForRepair = nil
-		opts.onStreamGrace = nil
-		uncommitted := plan.canRepair == nil || plan.canRepair()
-		if uncommitted && plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
-			result, conv, err = repairACPEmpty(ctx, cfg, opts, result, conv)
-		}
-		if err == nil && conv != nil && opts.HasTools {
-			// An empty continuation has no streamed deltas. Classify its actual
-			// response just like the initial turn instead of relying on emittedLen.
-			// Mixed prose/tool extraction is opt-in with stream recovery; without it,
-			// prose that mentions tool markup stays ordinary text.
-			if plan.canRepair != nil && needsMixedClassification(result.Response, opts.recovery != nil) {
-				result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
-			} else if (uncommitted || lateInspectionEligible(result, opts.recovery != nil)) && cfg.ToolCallRepairAttempts > 0 {
-				result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)
+		if canReplay && ((!emitted && (retryable || (reuse != nil && sessionGone(err)))) || (!opts.WebSearch && opts.recovery.retryIdle(ctx, result, err))) {
+			if rerr := replayFull(errorReplayReason(err)); rerr != nil {
+				if rerr == errACPClientGone {
+					return result, nil, rerr
+				}
+				var pe *pluginError
+				if errors.As(rerr, &pe) {
+					return result, nil, rerr
+				}
+				return agyResult{}, nil, rerr
 			}
 		}
+		if !metricWritten && err == nil && result.Status == "SUCCESS" {
+			metricWritten = true
+			outcome := plan.cacheMetric
+			if outcome == "" {
+				outcome = "fresh"
+			}
+			diag := plan.replay
+			if (outcome == "full_replay" || outcome == "retry_full_replay") && diag.Reason == "" {
+				diag.Reason = "lookup_miss"
+			}
+			appendACPCacheMetric(cfg.ACPCacheMetricsFile, outcome, result.cacheMetricsUsage, follow, diag)
+		}
+		if err == nil && conv != nil {
+			opts.holdForRepair = nil
+			opts.onStreamGrace = nil
+			uncommitted := plan.canRepair == nil || plan.canRepair()
+			if uncommitted && plan.stagedBytes == 0 && !opts.WebSearch && cfg.EmptyResponseRepairAttempts > 0 {
+				result, conv, err = repairACPEmpty(ctx, cfg, opts, result, conv)
+			}
+			if err == nil && conv != nil && opts.HasTools {
+				// An empty continuation has no streamed deltas. Classify its actual
+				// response just like the initial turn instead of relying on emittedLen.
+				// Mixed prose/tool extraction is opt-in with stream recovery; without it,
+				// prose that mentions tool markup stays ordinary text.
+				if plan.canRepair != nil && needsMixedClassification(result.Response, opts.recovery != nil) {
+					result, conv, err = confirmMixedACP(ctx, cfg, opts, plan, result, conv)
+				} else if (uncommitted || lateInspectionEligible(result, opts.recovery != nil)) && cfg.ToolCallRepairAttempts > 0 {
+					result, conv, err = repairACPToolCall(ctx, cfg, opts, plan, result, conv)
+				}
+			}
+		}
+		// A repair, continuation or replan turn failed retryably before any
+		// bytes reached the client: run the normal full-transcript replay.
+		if errors.Is(err, errACPRepairReplay) && !replayed && !emitted {
+			var violation *structuredTOSError
+			canReplay := !errors.As(err, &violation) && (canRetry == nil || canRetry()) && ctx.Err() == nil
+			if opts.recovery != nil && canReplay && !plan.boundedReplay() {
+				canReplay = false
+			}
+			if canReplay {
+				if rerr := replayFull(errorReplayReason(err)); rerr != nil {
+					if rerr == errACPClientGone {
+						return result, nil, rerr
+					}
+					var pe *pluginError
+					if errors.As(rerr, &pe) {
+						return result, nil, rerr
+					}
+					return agyResult{}, nil, rerr
+				}
+				continue
+			}
+		}
+		break
+	}
+	if errors.Is(err, errACPRepairReplay) {
+		err = errors.Unwrap(err)
 	}
 	if err == nil && opts.recovery != nil && opts.recovery.ctx != nil && opts.recovery.ctx.Err() != nil {
 		if conv != nil {

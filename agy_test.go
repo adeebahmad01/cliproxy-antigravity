@@ -642,9 +642,9 @@ func TestClassifyAgyErrorStructuredUnavailableHonorsRetryable(t *testing.T) {
 			wantAfter:     120,
 		},
 		{
-			name:          "non-retryable payload skips cooldown",
+			name:          "non-retryable payload still fails over without cooldown",
 			stderr:        `AGY_ERROR: {"status":"UNAVAILABLE","error_code":503,"retryable":false,"short_error":"backend maintenance in progress"}`,
-			wantRetryable: false,
+			wantRetryable: true,
 			wantAfter:     0,
 		},
 		{
@@ -791,6 +791,9 @@ func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
 		t.Fatalf("got %s/%d retryable=%v, want agy_rate_limit/429 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
 	}
 	want := int(time.Until(resetAt).Seconds())
+	if want > quotaCooldownCapSeconds {
+		want = quotaCooldownCapSeconds
+	}
 	if diff := pe.RetryAfterSeconds - want; diff < -5 || diff > 5 {
 		t.Fatalf("retry after = %d, want ~%d", pe.RetryAfterSeconds, want)
 	}
@@ -810,6 +813,9 @@ func TestClassifyAgyErrorQuotaBannerIsRateLimit(t *testing.T) {
 	banner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
 	pe := asPluginError(classifyAgyError(errors.New(banner), ""))
 	wantAfter := int((98*time.Hour + 43*time.Minute + 51*time.Second).Seconds())
+	if wantAfter > quotaCooldownCapSeconds {
+		wantAfter = quotaCooldownCapSeconds
+	}
 	if pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != wantAfter {
 		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=%d", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds, wantAfter)
 	}

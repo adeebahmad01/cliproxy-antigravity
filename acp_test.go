@@ -257,7 +257,7 @@ func TestACPDeferredStreamStart(t *testing.T) {
 				if pe.Code != tc.code || pe.HTTPStatus != tc.status || stream.Len() != 0 {
 					t.Fatalf("want %s/%d before any payload, got %s/%d after %d bytes", tc.code, tc.status, pe.Code, pe.HTTPStatus, stream.Len())
 				}
-				if tc.status == 429 && pe.RetryAfterSeconds != 1800 {
+				if tc.status == 429 && pe.RetryAfterSeconds != quotaCooldownCapSeconds {
 					t.Fatalf("lost quota reset: %+v", pe)
 				}
 				return
@@ -1755,8 +1755,8 @@ func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
 	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
 	if _, err := acpTurnResult("conv-1", quotaBanner, agyUsage{}); err == nil {
 		t.Fatal("expected quota banner turn to fail even with zero usage")
-	} else if pe := asPluginError(err); pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != 355431 {
-		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=355431", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	} else if pe := asPluginError(err); pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != quotaCooldownCapSeconds {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=quotaCooldownCapSeconds", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
 	}
 
 	answer := "⚠ Heads up: the build finished successfully, see the log for details."

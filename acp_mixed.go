@@ -280,9 +280,6 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 	}
-	if reason == "" && duplicateRepairCalls(calls) {
-		return reject(conv)
-	}
 	if reason == "" {
 		reason = acpSchemaRejection(calls, plan.tools)
 	}
@@ -339,7 +336,7 @@ var referenceParameter = regexp.MustCompile(`^<(?:parameter\s+name\s*=\s*([a-zA-
 
 func normalizedMixedTags(frame string, tools []json.RawMessage) (string, []openAIToolCall) {
 	// Never collapse multiple batches or accept a missing wrapper here.
-	if strings.Count(frame, "<function_calls>") != 1 || strings.Count(frame, "</function_calls>") != 1 {
+	if countOutsideParameterValues(frame, "<function_calls>") != 1 || countOutsideParameterValues(frame, "</function_calls>") != 1 {
 		return "", nil
 	}
 	fixed, n := repairParameterTags(frame, tools)
@@ -347,7 +344,7 @@ func normalizedMixedTags(frame string, tools []json.RawMessage) (string, []openA
 		return "", nil
 	}
 	calls := checkedInvokeBatch(fixed, tools, false)
-	if len(calls) == 0 || len(calls) != strings.Count(frame, "<invoke ") {
+	if len(calls) == 0 || len(calls) != countOutsideParameterValues(frame, "<invoke ") {
 		return "", nil
 	}
 	return fixed, calls

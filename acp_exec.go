@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -717,28 +716,24 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 	}
 	defer endACPWork()
 
+	// Discovery reuses a live pooled worker (sharing it with execution) and may
+	// start one, but it never evicts warm conversation workers.
 	c := livePooledACP(cfg)
-	switch {
-	case c != nil:
-	case cfg.AccountHome != "" || processHomeServesRequests():
+	discoveryStarted := false
+	if c == nil {
 		var err error
-		if c, err = acquireACP(cfg); err != nil {
+		if c, err = acquireACPDiscovery(cfg); err != nil {
 			return nil, nil, err
 		}
-	default:
-		temp, err := startACP(cfg, "discovery", true)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer func() {
-			untrackTempACP(temp)
-			temp.shutdown(errors.New("discovery finished"))
-		}()
-		c = temp
-		c.busy.Add(1) // temp residents are not pooled; keep the same usage contract
+		discoveryStarted = true
 	}
-	// livePooledACP and acquireACP return an already-reserved worker.
-	defer func() { c.busy.Add(-1); trimACPAfterWork() }()
+	// livePooledACP and acquireACPDiscovery return an already-reserved worker.
+	defer func() {
+		c.busy.Add(-1)
+		if !discoveryStarted {
+			trimACPAfterWork()
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
 	cwd := resolveSessionWorkdir(cfg.Workdir)

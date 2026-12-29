@@ -48,10 +48,14 @@ func writeTOSAuth(t *testing.T, path, home string, disabled bool) []byte {
 	return raw
 }
 
-func expectTOSResult(t *testing.T, err error, code string, status, delay int) {
+func expectTOSResult(t *testing.T, err error, code string, status, delay int, retryable ...bool) {
 	t.Helper()
 	got := asPluginError(err).envelopeError()
-	if got.Code != code || got.HTTPStatus != status || got.Retryable != (delay > 0) || got.RetryAfterSeconds != delay {
+	wantRetryable := delay > 0
+	if len(retryable) > 0 {
+		wantRetryable = retryable[0]
+	}
+	if got.Code != code || got.HTTPStatus != status || got.Retryable != wantRetryable || got.RetryAfterSeconds != delay {
 		t.Fatalf("error = %+v, want %s/%d after=%d", got, code, status, delay)
 	}
 }
@@ -83,7 +87,14 @@ func TestTOSFailoverPolicy(t *testing.T) {
 			cfg.AccountHome = t.TempDir()
 			cfg.AutoDisableTOS, cfg.AutoDisableInvalidLicense = tc.disableTOS, tc.licenseFlag
 			path, saves := setupTOSAuth(t, cfg)
-			expectTOSResult(t, classifyAgyErrorForAccount(cfg, errors.New(tc.msg), tc.stderr), tc.code, tc.status, tc.delay)
+			// Plain permission denials fail over to another credential; the ToS
+			// paths stay non-retryable.
+			gotErr := classifyAgyErrorForAccount(cfg, errors.New(tc.msg), tc.stderr)
+			if tc.name == "near miss reason" || tc.name == "plain 403" {
+				expectTOSResult(t, gotErr, tc.code, tc.status, tc.delay, true)
+			} else {
+				expectTOSResult(t, gotErr, tc.code, tc.status, tc.delay)
+			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

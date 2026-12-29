@@ -4,6 +4,28 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-29
+
+### Added
+
+- `tool_call_repair_max_extended` (0-10, default `0` = unlimited): opt-in cap on extended ACP tool-call repair and inspection replanning rounds beyond `tool_call_repair_attempts`, and on repeated identical failure signatures.
+- Replanning read-only tool matching is now case-insensitive and covers Claude Code names (`Read`, `Grep`, `Glob`, `LS`, `WebFetch`, `WebSearch`), so mixed-batch replanning no longer skips those clients.
+
+### Changed
+
+- Unknown/unstructured agy failures (`agy_execution_error`, including ACP RPC errors) are retryable so the host can rotate credentials; only classified classes stay non-retryable.
+- Credential-wide quota cooldowns (`agy_rate_limit`, `agy_quota_exhausted`) are capped at 300 seconds; RESOURCE_EXHAUSTED without a parsable reset defaults to 60 seconds and stays retryable.
+- Structured `UNAUTHENTICATED`/`PERMISSION_DENIED` (401/403) are retryable so failover happens before the client sees the error; the text auth heuristic only matches explicit sign-in wording and ignores timeout/telemetry messages.
+- `agy_account_home_missing` / `agy_account_home_invalid` are retryable without cooldown.
+- Structured `UNAVAILABLE`/`DEADLINE_EXCEEDED`/5xx stay retryable even when the payload says `retryable:false`; the 120s cooldown remains only for recognized capacity failures.
+- Model discovery no longer evicts or trims warm conversation workers (it may still start and share a pooled worker) and the model catalog TTL is 15 minutes.
+- Local JSX and parameter-tag repairs are composable; `<invoke`/`<function_calls>` counts ignore literal text inside parameter values; duplicate-call rejection accepts duplicates matching the reference batch and only applies the legacy check on extended attempts.
+- Schema validation for parsed tool batches now runs even when `acp_recovery_timeout` is disabled.
+
+### Fixed
+
+- A retryable failure of a repair, continuation or replan turn before any output now triggers the normal full-transcript replay instead of surfacing the raw error.
+
 ## [0.18.0] - 2026-12-28
 
 ### Added

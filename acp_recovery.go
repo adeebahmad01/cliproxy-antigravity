@@ -124,10 +124,8 @@ func (r *acpRecovery) waitForRepair(round int) error {
 			return r.check()
 		}
 		delay -= step
-		if delay > 0 {
-			if err := r.check(); err != nil {
-				return err
-			}
+		if err := r.check(); err != nil {
+			return err
 		}
 	}
 	return nil
