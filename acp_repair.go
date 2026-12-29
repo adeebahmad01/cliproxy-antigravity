@@ -3,12 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"strings"
 	"time"
 )
+
+func carryACPNativeActivity(next, previous agyResult) agyResult {
+	next.nativeActivity = next.nativeActivity || next.completion.nativeActivity() || previous.nativeActivity || previous.completion.nativeActivity()
+	return next
+}
 
 // The receiver is the newest turn. A missing usage report must not
 // destroy the last known context or turn cumulative counts into context.
@@ -49,6 +55,7 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 			return result, nil, classifyAgyError(err, "")
 		}
 		next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, result)
 		next.Usage.addTurn(result.Usage)
 		log.Printf("cliproxy-antigravity: ACP empty response continuation attempt=%d failed=%t empty=%t", attempt, err != nil, strings.TrimSpace(next.Response) == "")
 		if err != nil {
@@ -65,6 +72,7 @@ func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	const note = `No tool was executed from the malformed batch. This was a formatting failure, not a permission denial. Preserve all actual permissions and restrictions. This is a non-interactive handoff. Return only JSON: {"status":"blocked","findings":["verified fact","work remaining"]}. Use status "complete" only if the original assignment is already complete from existing evidence. Write one declarative finding per item in the original language, keeping quoted examples intact. Do not address the user, ask questions, seek permission, execute actions, include tool markup or claim unperformed work. If there are no verified findings, use an empty array and status "blocked".`
 	ctx = opts.recovery.begin(ctx)
 	next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+	next = carryACPNativeActivity(next, result)
 	next.Usage.addTurn(result.Usage)
 	if err != nil {
 		return next, session, acpRepairReplayError(err, retryable)
@@ -88,6 +96,21 @@ func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	return next, session, nil
 }
 
+// acpRepairReplayFailure retains the original repair-turn error while marking it
+// eligible for a pre-output full replay. It keeps a single Unwrap so callers can
+// remove the marker without losing the underlying error or its retry metadata.
+type acpRepairReplayFailure struct{ err error }
+
+func (e *acpRepairReplayFailure) Error() string {
+	return errACPRepairReplay.Error() + ": " + e.err.Error()
+}
+
+func (e *acpRepairReplayFailure) Unwrap() error { return e.err }
+
+func (e *acpRepairReplayFailure) Is(target error) bool {
+	return target == errACPRepairReplay || errors.Is(e.err, target)
+}
+
 // acpRepairReplayError wraps a retryable runACPOnce failure from a repair,
 // continuation or replan turn so runACP can replay the full transcript before
 // any answer text was sent, instead of surfacing the raw upstream error.
@@ -95,7 +118,17 @@ func acpRepairReplayError(err error, retryable bool) error {
 	if err == nil || !retryable {
 		return err
 	}
-	return fmt.Errorf("%w: %w", errACPRepairReplay, err)
+	return &acpRepairReplayFailure{err: err}
+}
+
+// stripACPRepairReplay removes the pre-output replay marker while preserving the
+// original failure and its retry metadata.
+func stripACPRepairReplay(err error) error {
+	var replay *acpRepairReplayFailure
+	if errors.As(err, &replay) {
+		return replay.err
+	}
+	return err
 }
 
 // releaseRejected hands an idle session whose turn ended in a rejected tool
@@ -396,6 +429,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
 		next, session, err, runRetryable := runACPOnce(ctx, cfg, opts, blocks, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, previous)
 		if cfg.ACPCacheMetricsFile != "" {
 			log.Printf("cliproxy-antigravity: ACP model repair attempt=%d elapsed_ms=%d failed=%t prompt_tokens=%d cached_tokens=%d output_tokens=%d", attempt, time.Since(start).Milliseconds(), err != nil, next.Usage.InputTokens, next.Usage.CacheReadTokens, next.Usage.OutputTokens)
 		}

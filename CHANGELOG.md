@@ -14,7 +14,7 @@ All notable changes to this project will be documented here.
 ### Changed
 
 - Unknown/unstructured agy failures (`agy_execution_error`, including ACP RPC errors) are retryable so the host can rotate credentials; only classified classes stay non-retryable.
-- Credential-wide quota cooldowns (`agy_rate_limit`, `agy_quota_exhausted`) are capped at 300 seconds; RESOURCE_EXHAUSTED without a parsable reset defaults to 60 seconds and stays retryable.
+- Credential-wide quota cooldowns (`agy_rate_limit`, `agy_quota_exhausted`) are capped at 300 seconds; structured RESOURCE_EXHAUSTED failures without a parsable reset default to a 60-second cooldown and stay retryable, while unstructured quota/rate-limit failures without a reset stay retryable without a cooldown.
 - Structured `UNAUTHENTICATED`/`PERMISSION_DENIED` (401/403) are retryable so failover happens before the client sees the error; the text auth heuristic only matches explicit sign-in wording and ignores timeout/telemetry messages.
 - `agy_account_home_missing` / `agy_account_home_invalid` are retryable without cooldown.
 - Structured `UNAVAILABLE`/`DEADLINE_EXCEEDED`/5xx stay retryable even when the payload says `retryable:false`; the 120s cooldown remains only for recognized capacity failures.

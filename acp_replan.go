@@ -200,6 +200,7 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 			break
 		}
 		next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, result)
 		next.Usage.addTurn(result.Usage)
 		if err != nil {
 			return next, session, acpRepairReplayError(err, retryable)

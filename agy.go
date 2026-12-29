@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -57,6 +58,8 @@ type agyResult struct {
 	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
 	completion        acpCompletion
+	// nativeActivity records tool work observed anywhere in a recovery chain.
+	nativeActivity bool
 	// confirmedReference marks an explicit YES that confirms the exact original
 	// reference batch after a drifted confirmation reply.
 	confirmedReference bool
@@ -1456,8 +1459,11 @@ func agyCapacityBanner(body string) bool {
 const quotaCooldownCapSeconds = 300
 
 func cappedQuotaRetryAfter(reset time.Duration) int {
-	secs := int(reset.Seconds())
-	if reset > 0 && secs < 1 {
+	if reset <= 0 {
+		return 0
+	}
+	secs := int(math.Ceil(reset.Seconds()))
+	if secs < 1 {
 		secs = 1
 	}
 	if secs > quotaCooldownCapSeconds {

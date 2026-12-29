@@ -799,6 +799,26 @@ func TestClassifyAgyErrorStructuredQuotaCarriesReset(t *testing.T) {
 	}
 }
 
+func TestCappedQuotaRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset time.Duration
+		want  int
+	}{
+		{"zero", 0, 0},
+		{"negative", -time.Second, 0},
+		{"tiny positive", 50 * time.Millisecond, 1},
+		{"exact second", time.Second, 1},
+		{"fractional rounds up", 1900 * time.Millisecond, 2},
+		{"fractional over cap rounds up then caps", time.Duration(quotaCooldownCapSeconds)*time.Second + 500*time.Millisecond, quotaCooldownCapSeconds},
+		{"weeks cap", 100 * time.Hour, quotaCooldownCapSeconds},
+	} {
+		if got := cappedQuotaRetryAfter(tc.reset); got != tc.want {
+			t.Errorf("%s: cappedQuotaRetryAfter(%v) = %d, want %d", tc.name, tc.reset, got, tc.want)
+		}
+	}
+}
+
 func TestAgyQuotaResetAbsolute(t *testing.T) {
 	resetAt := time.Now().Add(93*time.Hour + 25*time.Minute).UTC().Truncate(time.Second)
 	msg := "Antigravity weekly limit for Gemini Models is exhausted; resets at " + resetAt.Format(time.RFC3339) + " (in 93h25m0s)"

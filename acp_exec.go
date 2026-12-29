@@ -446,6 +446,15 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	var reasoningGuard acpReasoningGuard
+	resetBuffers := func() {
+		streamed.Reset()
+		thoughts.Reset()
+		reasoningGuard = acpReasoningGuard{}
+		graceElapsed = false
+		isToolCallStream = false
+		toolDecisionPending = opts.HasTools
+		emittedLen = 0
+	}
 	var processUpdate func(acpUpdate, bool) error
 	processUpdate = func(u acpUpdate, guarded bool) error {
 		if opts.HasTools && guarded && u.Kind == "agent_thought_chunk" {
@@ -548,16 +557,19 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			if out.hasSent() || emittedLen != 0 || !deferred {
 				return false
 			}
-			streamed.Reset()
-			thoughts.Reset()
-			reasoningGuard = acpReasoningGuard{}
-			graceElapsed = false
-			isToolCallStream = false
-			toolDecisionPending = opts.HasTools
+			resetBuffers()
 			return true
 		}
 	}
 	plan.canRepair = func() bool { return emittedLen == 0 }
+	plan.outputCommitted = out.hasSent
+	plan.resetOutput = func() bool {
+		if out.hasSent() || emittedLen != 0 {
+			return false
+		}
+		resetBuffers()
+		return true
+	}
 	// A rejected batch's idle session waits here until the outcome is known.
 	var parked *acpConv
 	opts.parkConv = func(c *acpConv) bool {
@@ -729,10 +741,12 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 	}
 	// livePooledACP and acquireACPDiscovery return an already-reserved worker.
 	defer func() {
-		c.busy.Add(-1)
-		if !discoveryStarted {
-			trimACPAfterWork()
+		if discoveryStarted {
+			releaseACPDiscovery(c)
+			return
 		}
+		c.busy.Add(-1)
+		trimACPAfterWork()
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
