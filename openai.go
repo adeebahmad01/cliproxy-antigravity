@@ -853,6 +853,268 @@ var (
 	parameterPattern = regexp.MustCompile(`^<parameter[ \t\r\n]+name[ \t\r\n]*=[ \t\r\n]*(?:"([^"<>]+)"|'([^'<>]+)')[ \t\r\n]*>`)
 )
 
+var (
+	mismatchedParamClosePattern = regexp.MustCompile(`</([A-Za-z_][A-Za-z0-9_.-]*)[ \t\r\n]*>[ \t\r\n]*(?:<parameter(?:[ \t\r\n>/]|$)|<invoke(?:[ \t\r\n>/]|$)|</invoke(?:[ \t\r\n>/]|$)|</function_calls(?:[ \t\r\n>/]|$))`)
+	xmlCloseBeforeOpenPattern   = regexp.MustCompile(`</([A-Za-z_][A-Za-z0-9_.-]*)[ \t\r\n]*>[ \t\r\n]*<([A-Za-z_][A-Za-z0-9_.-]*)[ \t\r\n>/]`)
+)
+
+// hasMismatchedParameterClose detects an explicit closing tag that appears
+// before an adjacent parameter or wrapper boundary inside a scanned value so
+// the parser fails closed instead of swallowing subsequent arguments.
+func hasMismatchedParameterClose(value, key string, props map[string]json.RawMessage, kinds parameterKinds) bool {
+	if kinds&parameterContainer != 0 {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid([]byte(trimmed)) {
+			return false
+		}
+	}
+	if mismatchedParamClosePattern.MatchString(value) {
+		return true
+	}
+	if len(props) > 0 {
+		for _, m := range xmlCloseBeforeOpenPattern.FindAllStringSubmatch(value, -1) {
+			closeTag, openTag := m[1], m[2]
+			_, openDeclared := props[openTag]
+			if !openDeclared {
+				continue
+			}
+			_, closeDeclared := props[closeTag]
+			if closeTag == key || closeDeclared {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const (
+	bridgeUserRequestedOpen       = "<user_requested>"
+	bridgeUserRequestedClose      = "</user_requested>"
+	bridgeUserRequestOpen         = "<USER_REQUEST>"
+	bridgeUserRequestClose        = "</USER_REQUEST>"
+	bridgeAdditionalMetadataOpen  = "<ADDITIONAL_METADATA>"
+	bridgeAdditionalMetadataClose = "</ADDITIONAL_METADATA>"
+)
+
+func hasBridgeMetadataMarker(text string) bool {
+	for _, marker := range []string{
+		bridgeUserRequestedOpen,
+		bridgeUserRequestedClose,
+		bridgeUserRequestOpen,
+		bridgeUserRequestClose,
+		bridgeAdditionalMetadataOpen,
+		bridgeAdditionalMetadataClose,
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCleanBridgeMetadataBody(body string) bool {
+	return !containsToolProtocolMarkup(body) &&
+		!simulatedTurnMarker(body) &&
+		!strings.Contains(body, "[The client-side tools") &&
+		!strings.Contains(body, bridgeAdditionalMetadataOpen) &&
+		!strings.Contains(body, bridgeAdditionalMetadataClose) &&
+		!strings.Contains(body, bridgeUserRequestOpen) &&
+		!strings.Contains(body, bridgeUserRequestClose) &&
+		!strings.Contains(body, bridgeUserRequestedOpen) &&
+		!strings.Contains(body, bridgeUserRequestedClose)
+}
+
+func consumeBridgeAdditionalMetadata(suffix string) (string, bool) {
+	rest, ok := strings.CutPrefix(suffix, bridgeAdditionalMetadataOpen)
+	if !ok {
+		return suffix, false
+	}
+	closeAt := strings.Index(rest, bridgeAdditionalMetadataClose)
+	if closeAt < 0 || !isCleanBridgeMetadataBody(rest[:closeAt]) {
+		return "", false
+	}
+	return strings.TrimSpace(rest[closeAt+len(bridgeAdditionalMetadataClose):]), true
+}
+
+func consumeBridgeUserRequestBlock(suffix, openTag, closeTag string) (string, bool) {
+	rest, ok := strings.CutPrefix(suffix, openTag)
+	if !ok {
+		return suffix, false
+	}
+	closeAt := strings.Index(rest, closeTag)
+	if closeAt < 0 {
+		return "", false
+	}
+	inner := strings.TrimSpace(rest[:closeAt])
+	for inner != "" {
+		next, consumed := consumeBridgeAdditionalMetadata(inner)
+		if !consumed {
+			return "", false
+		}
+		inner = next
+	}
+	return strings.TrimSpace(rest[closeAt+len(closeTag):]), true
+}
+
+func consumeBridgeMetadataSuffix(suffix string) bool {
+	sawMetadata := false
+	for suffix != "" {
+		switch {
+		case strings.HasPrefix(suffix, bridgeUserRequestedClose):
+			sawMetadata = true
+			suffix = strings.TrimSpace(strings.TrimPrefix(suffix, bridgeUserRequestedClose))
+		case strings.HasPrefix(suffix, bridgeUserRequestClose):
+			sawMetadata = true
+			suffix = strings.TrimSpace(strings.TrimPrefix(suffix, bridgeUserRequestClose))
+		case strings.HasPrefix(suffix, bridgeUserRequestOpen):
+			next, ok := consumeBridgeUserRequestBlock(suffix, bridgeUserRequestOpen, bridgeUserRequestClose)
+			if !ok {
+				return false
+			}
+			sawMetadata = true
+			suffix = next
+		case strings.HasPrefix(suffix, bridgeUserRequestedOpen):
+			next, ok := consumeBridgeUserRequestBlock(suffix, bridgeUserRequestedOpen, bridgeUserRequestedClose)
+			if !ok {
+				return false
+			}
+			sawMetadata = true
+			suffix = next
+		case strings.HasPrefix(suffix, bridgeAdditionalMetadataOpen):
+			next, ok := consumeBridgeAdditionalMetadata(suffix)
+			if !ok {
+				return false
+			}
+			sawMetadata = true
+			suffix = next
+		default:
+			return false
+		}
+	}
+	return sawMetadata
+}
+
+func containsToolProtocolMarkup(text string) bool {
+	lower := strings.ToLower(text)
+	for _, marker := range []string{
+		"<function_calls", "</function_calls", "<invoke", "</invoke", "<parameter", "</parameter", "```tool_calls",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeBridgeToolFrame removes only the bridge metadata that can follow a
+// complete XML tool wrapper. Unknown trailing content is deliberately left
+// untouched so the caller's strict parser can reject it.
+func normalizeBridgeToolFrame(response string) (string, bool) {
+	text := strings.TrimSpace(response)
+	if !strings.HasPrefix(text, "<function_calls>") {
+		return response, false
+	}
+	closeAt := strings.LastIndex(text, "</function_calls>")
+	if closeAt < len("<function_calls>") {
+		return response, false
+	}
+	frameEnd := closeAt + len("</function_calls>")
+	suffix := strings.TrimSpace(text[frameEnd:])
+	if suffix == "" {
+		return text[:frameEnd], true
+	}
+	if !consumeBridgeMetadataSuffix(suffix) {
+		return response, false
+	}
+	frame := text[:frameEnd]
+	// When recognized bridge metadata follows a duplicate closing wrapper,
+	// collapse only excess closing tags outside parameter values.
+	for {
+		prefix, dup := strings.CutSuffix(strings.TrimRightFunc(frame[:len(frame)-len("</function_calls>")], unicode.IsSpace), "</function_calls>")
+		if !dup {
+			break
+		}
+		candidate := prefix + "</function_calls>"
+		if countOutsideParameterValues(candidate, "<function_calls>") < countOutsideParameterValues(candidate, "</function_calls>") {
+			break
+		}
+		frame = candidate
+	}
+	return frame, true
+}
+
+func ordinaryToolExamplePrefix(prefix string) bool {
+	lines := strings.Split(prefix, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			return true
+		}
+		for _, word := range strings.Fields(line) {
+			word = strings.Trim(word, "*_~`\"'.,:;!?()[]{}<>")
+			if strings.EqualFold(word, "example") || strings.EqualFold(word, "sample") || strings.EqualFold(word, "documentation") {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// completeToolFramePrefix reports the end of a complete, declared batch at
+// the start of frame. It tries each structural wrapper close so a literal close
+// tag inside a parameter value remains argument data.
+func completeToolFramePrefix(frame string, tools []json.RawMessage) (int, bool) {
+	text := strings.TrimSpace(frame)
+	if !strings.HasPrefix(text, "<function_calls>") {
+		return 0, false
+	}
+	search := len("<function_calls>")
+	for search < len(text) {
+		closeAt := strings.Index(text[search:], "</function_calls>")
+		if closeAt < 0 {
+			return 0, false
+		}
+		end := search + closeAt + len("</function_calls>")
+		if _, ok := parseToolCalls(text[:end], tools); ok {
+			return end, true
+		}
+		search = end
+	}
+	return 0, false
+}
+
+// bridgeToolProtocolCandidate distinguishes a structural tool suffix from a
+// wrapper shown as ordinary prose. It is recognition only; parsing and
+// confirmation still decide whether a call is safe to dispatch.
+func bridgeToolProtocolCandidate(prefix, frame string, tools []json.RawMessage) bool {
+	if ordinaryToolExamplePrefix(prefix) {
+		return false
+	}
+	text := strings.TrimSpace(frame)
+	if !strings.HasPrefix(text, "<function_calls>") {
+		return false
+	}
+	if end, complete := completeToolFramePrefix(text, tools); complete {
+		suffix := strings.TrimSpace(text[end:])
+		if suffix == "" {
+			// Recovery-disabled mixed replies historically remain literal text;
+			// only a trailing bridge/protocol suffix needs this final guard.
+			return false
+		}
+		if strings.HasPrefix(suffix, "<") || strings.HasPrefix(suffix, "```tool_calls") {
+			return true
+		}
+		// A non-structural suffix is unsafe only when this is a genuinely
+		// mixed reply. Leading wrapper examples intentionally remain text.
+		return strings.TrimSpace(prefix) != ""
+	}
+	return hasBridgeMetadataMarker(text)
+}
+
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
 // block before returning any calls.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
@@ -869,6 +1131,9 @@ func parseToolFrame(response string, tools []json.RawMessage, names []string, po
 		return nil, ""
 	}
 	text := strings.TrimSpace(response)
+	if normalized, ok := normalizeBridgeToolFrame(text); ok {
+		text = normalized
+	}
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
@@ -901,6 +1166,10 @@ func invalidToolCallError() error {
 	return pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusUnprocessableEntity)
 }
 
+func unsafeToolFrameError() error {
+	return pError(errorCodeRequestScoped, "Could not safely complete this step. No actions from the rejected batch were sent.", http.StatusUnprocessableEntity)
+}
+
 // decodeToolReply separates rejected tool attempts from ordinary text without
 // exposing arguments in either logs or the client error.
 func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
@@ -927,7 +1196,7 @@ func decodeToolFrame(response string, tools []json.RawMessage, rejection *string
 					suffix := body[end+len(wrapper.close):]
 					if simulatedToolTurn(suffix) {
 						reason = "simulated_tool_turn"
-					} else if acpToolBoundary(suffix) < 0 {
+					} else if acpToolBoundary(suffix) == -1 {
 						return nil, false, nil
 					}
 				}
@@ -1196,6 +1465,9 @@ func parseInvokeBatch(body string, tools []json.RawMessage, names []string, fixe
 			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
 			if !recovered && kinds&^parameterContainer != 0 && hasInvocationTransition(valueText) {
 				return nil, "invalid_unclosed_parameter_value"
+			}
+			if !recovered && hasMismatchedParameterClose(text[valueStart:valueEnd], key, propertiesByTool[name], kinds) {
+				return nil, "invalid_parameter_tag"
 			}
 			args[key] = valueText
 			value := strings.TrimSpace(valueText)

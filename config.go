@@ -79,6 +79,7 @@ func defaultConfig() pluginConfig {
 	return pluginConfig{
 		BinaryPath:                  "agy",
 		ToolCallRepairAttempts:      2,
+		ToolCallRepairMaxExtended:   1,
 		EmptyResponseRepairAttempts: 1,
 		PrintTimeout:                "30m",
 		LimitsTracking:              true,

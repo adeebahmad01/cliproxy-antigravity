@@ -177,15 +177,13 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 	note := base
 	lastFailure := ""
 	stalled := false
-	baselineFrame := result.Response
+	baseline, _ := parseToolCalls(strings.TrimSpace(result.Response), plan.tools)
 	for attempt := 1; ; attempt++ {
-		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 {
-			if stalled && attempt-1 >= cfg.ToolCallRepairAttempts {
-				break
-			}
-			if attempt > cfg.ToolCallRepairAttempts+maxExt {
-				break
-			}
+		if stalled && attempt > cfg.ToolCallRepairAttempts && cfg.ToolCallRepairMaxExtended == 0 {
+			break
+		}
+		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 && attempt > cfg.ToolCallRepairAttempts+maxExt {
+			break
 		}
 		if round := attempt - cfg.ToolCallRepairAttempts; round > 0 {
 			if err := opts.recovery.waitForRepair(round); err != nil {
@@ -219,7 +217,6 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 		} else {
 			// Inspect the entire batch before deciding to retry its shape. Never
 			// select a subset of a batch, or retry a prohibited or repeated action.
-			baseline, _ := parseToolCalls(strings.TrimSpace(baselineFrame), plan.tools)
 			unsafe := duplicateRepairCallsBeyond(calls, baseline) || (attempt > cfg.ToolCallRepairAttempts && duplicateRepairCalls(calls))
 			for _, call := range calls {
 				if !slices.Contains(allowed, call.Function.Name) || alreadyRequested(plan.messages, call) {

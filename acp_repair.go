@@ -254,15 +254,18 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	tools := plan.tools
 	var reason string
 	var position int
-	calls, valid, rejected := decodeToolFrame(result.Response, tools, &reason, &position)
-	originalCalls := calls
-	if expected != nil {
-		originalCalls = expected
-	}
+	var calls []openAIToolCall
+	var valid bool
+	var rejected error
+	originalCalls := expected
 	schemaRejected := false
 	if expected != nil {
 		reason, rejected = "confirmation", invalidToolCallError()
-	} else if valid {
+	} else {
+		calls, valid, rejected = decodeToolFrame(result.Response, tools, &reason, &position)
+		originalCalls = calls
+	}
+	if expected == nil && valid {
 		if schemaReason, pos := acpSchemaRejectionAt(calls, tools); schemaReason != "" {
 			reason, position = schemaReason, pos
 			rejected = invalidToolCallError()
@@ -349,15 +352,13 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	for {
 		attempt := attempts + 1
-		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 {
-			if stalled && attempts >= immediate {
-				break
-			}
-			if attempt > immediate+maxExt {
-				break
-			}
+		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 && attempt > immediate+maxExt {
+			break
 		}
 		if !opts.recovery.permitCorrection(previous, reason, retryable, attempt, immediate, opts.WebSearch) {
+			break
+		}
+		if stalled && attempts >= immediate && (cfg.ToolCallRepairMaxExtended == 0 || expected != nil) {
 			break
 		}
 		// After the immediate repair budget, discard a still-invalid batch and ask
@@ -471,6 +472,15 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		calls, valid, err = decodeToolFrame(next.Response, tools, &reason, &position)
 		if err == nil {
 			position = 0
+		}
+		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
+			if echoed := normalizeSelfCorrectedBatchFromTrailingFrame(next.Response, tools); len(echoed) > 0 {
+				if sameMixedBatch(expected, echoed) {
+					log.Printf("cliproxy-antigravity: confirmation reproduced normalized trailing batch calls=%d", len(echoed))
+					next.confirmedReference = true
+					return next, conv, nil
+				}
+			}
 		}
 		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
 			if fixed, echoed := normalizedMixedTags(next.Response, tools); len(echoed) > 0 {

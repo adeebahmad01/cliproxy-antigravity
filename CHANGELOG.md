@@ -4,11 +4,45 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.18.6] - 2026-12-31
+
+### Fixed
+
+- Reject mismatched parameter closing tags at the parser source (including tag repair and checked batch paths) so adjacent arguments are never swallowed.
+- Close `ambiguousACPBoundary` leaks in both stream and non-stream finalization and `decodeToolFrame`.
+- Harden bridge metadata normalization for complete uppercase/lowercase forms and duplicate closing wrappers accompanied by recognized metadata while rejecting unsafe/unclosed suffixes.
+- Unify trailing self-corrected batch normalization with strict code-span masking, unclosed-parameter checks, metadata normalization, and `acp_repair_parameter_tags` gating.
+- Eliminate redundant reference-frame decoding on confirmation and replan paths and stop stalled confirmations/non-replan repair loops at the immediate budget.
+
+## [0.18.5] - 2026-12-31
+
+### Fixed
+
+- Recover valid trailing ACP tool batches after malformed self-correction and keep bounded repair fail-closed without leaking protocol XML to clients.
+
+## [0.18.4] - 2026-12-30
+
+### Fixed
+
+- Prevent valid Claude Code ACP XML tool calls followed by bridge metadata from leaking into assistant text or stopping the task; normalize only the recognized metadata suffix and fail safely on malformed protocol.
+
+## [0.18.3] - 2026-12-30
+
+### Fixed
+
+- Bound repeated malformed ACP tool repair and inspection-replan loops so Helium failures terminate promptly instead of consuming the recovery deadline and accumulating large hidden prompts.
+
+## [0.18.2] - 2026-12-29
+
+### Fixed
+
+- Keep the source plugin metadata and Makefile default aligned with v0.18.2 release artifacts.
+
 ## [0.18.1] - 2026-12-29
 
 ### Added
 
-- `tool_call_repair_max_extended` (0-10, default `0` = unlimited): opt-in cap on extended ACP tool-call repair and inspection replanning rounds beyond `tool_call_repair_attempts`, and on repeated identical failure signatures.
+- `tool_call_repair_max_extended` (0-10, default `1`): positive values bound extended ACP tool-call repair and inspection replanning rounds; explicit `0` makes an unchanged failure stop after the immediate repair budget instead of waiting for the recovery deadline.
 - Replanning read-only tool matching is now case-insensitive and covers Claude Code names (`Read`, `Grep`, `Glob`, `LS`, `WebFetch`, `WebSearch`), so mixed-batch replanning no longer skips those clients.
 
 ### Changed

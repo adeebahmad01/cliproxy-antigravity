@@ -163,6 +163,9 @@ func TestMixedReplan(t *testing.T) {
 			}
 			if tc.name == "consecutive faults" || strings.HasPrefix(tc.name, "leading repeated") {
 				cfg.ACPRecoveryTimeout = 15 * time.Second
+				// Preserve explicit multi-step recovery cases while the bounded
+				// default avoids waiting on unchanged failures indefinitely.
+				cfg.ToolCallRepairMaxExtended = 4
 			}
 			if tc.name == "large write batch" || tc.name == "large permission" || tc.name == "repeated call one" || tc.name == "repeated call one after wrapper" || tc.name == "repeated schema" {
 				script := strings.Replace(fakeACPAgy, `if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then`, `if false; then`, 1)

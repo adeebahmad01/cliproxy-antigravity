@@ -129,7 +129,7 @@ plugins:
       acp_max_workers: 0 # 0 = one resident per account (no cap)
       acp_cache_metrics_file: "" # optional privacy-preserving ACP cache/token JSONL
       tool_call_repair_attempts: 2 # ACP only; 0 disables repair
-      tool_call_repair_max_extended: 0 # ACP only; 0 = unlimited extended repair until recovery deadline
+      tool_call_repair_max_extended: 1 # ACP only; 0 stops unchanged failures after immediate repairs; positive values bound extended rounds
       empty_response_repair_attempts: 1 # ACP only; 0 disables continuation
       print_timeout: "30m"
       dangerously_skip_permissions: false
@@ -402,7 +402,7 @@ acp_hybrid_staging: true
 acp_reference_repeated_results: true
 acp_repair_jsx_spaces: true
 tool_call_repair_attempts: 2
-tool_call_repair_max_extended: 0
+tool_call_repair_max_extended: 1 # 0 stops unchanged failures after the immediate repair budget
 empty_response_repair_attempts: 1
 # acp_cache_metrics_file: "/absolute/private/directory/acp-cache.jsonl"
 ```

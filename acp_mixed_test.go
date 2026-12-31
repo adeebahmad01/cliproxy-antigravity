@@ -369,6 +369,36 @@ func TestCheckedBatchAllowsLiteralProtocolTextAndResolvesAliases(t *testing.T) {
 	}
 }
 
+func TestNormalizeSelfCorrectedTrailingBatch(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	bad := `<function_calls><invoke name="edit"><other>{"text":"draft"}</other></invoke></function_calls>`
+	good := `<function_calls><invoke name="edit"><parameter name="change">{"text":"final"}</parameter></invoke></function_calls>`
+	frame := bad + " I corrected the format. " + strings.Replace(good, `<parameter name="change">`, `<change">`, 1)
+	calls := normalizeSelfCorrectedBatchFromTrailingFrame(frame, tools)
+	if len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"final"}}` {
+		t.Fatalf("normalized trailing calls = %+v", calls)
+	}
+	strictEarlier := good + " prose " + good
+	if calls := normalizeSelfCorrectedBatchFromTrailingFrame(strictEarlier, tools); len(calls) != 0 {
+		t.Fatalf("accepted earlier valid wrapper: %+v", calls)
+	}
+	// Earlier valid batch inside a code span must not block a trailing correction.
+	codeSpanEarlier := "`" + good + "` oops " + strings.Replace(good, `<parameter name="change">`, `<change">`, 1)
+	if calls := normalizeSelfCorrectedBatchFromTrailingFrame(codeSpanEarlier, tools); len(calls) != 1 {
+		t.Fatalf("code-span earlier batch blocked valid trailing correction: %+v", calls)
+	}
+	// Unclosed parameter in head must reject.
+	unclosedHead := `<function_calls><invoke name="edit"><parameter name="change">{"text":"draft"} ` + strings.Replace(good, `<parameter name="change">`, `<change">`, 1)
+	if calls := normalizeSelfCorrectedBatchFromTrailingFrame(unclosedHead, tools); len(calls) != 0 {
+		t.Fatalf("accepted trailing batch after unclosed parameter: %+v", calls)
+	}
+	// Trailing batch with metadata suffix must still normalize strictly.
+	withMeta := frame + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA> ... </ADDITIONAL_METADATA>"
+	if calls := normalizeSelfCorrectedBatchFromTrailingFrame(withMeta, tools); len(calls) != 1 {
+		t.Fatalf("trailing batch with bridge metadata rejected: %+v", calls)
+	}
+}
+
 func TestConfirmedInvokeBatchEcho(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
 	call := func(v, tag string) string {
