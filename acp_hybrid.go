@@ -17,7 +17,7 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		if cut > limit-4096 {
 			continue
 		}
-		tail := staged[cut:]
+		tail := stagedText(staged[cut:])
 		path, err := writePromptFile(tail)
 		if err != nil {
 			return "", false
@@ -36,7 +36,7 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		p.staged = append(p.staged, path)
 		p.stagedBytes = len(tail)
 		p.stagedLayout = newACPStagedLayout(tail)
-		log.Printf("cliproxy-antigravity: hybrid ACP replay (total_bytes=%d inline_bytes=%d staged_bytes=%d)", len(staged), b.Len(), len(tail))
+		log.Printf("cliproxy-antigravity: hybrid ACP replay (total_bytes=%d inline_bytes=%d staged_bytes=%d)", cut+len(tail), b.Len(), len(tail))
 		return b.String(), true
 	}
 	return "", false
