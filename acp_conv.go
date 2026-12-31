@@ -359,6 +359,7 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool, pat
 	if !followUp || len(paths) > 0 {
 		text = withStagedPreamble(text)
 	}
+	text = stagedText(text)
 	path, err := writePromptFile(text)
 	if err != nil {
 		return "", pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)

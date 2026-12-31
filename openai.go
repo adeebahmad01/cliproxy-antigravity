@@ -414,6 +414,27 @@ func sweepStaleStagingDirs(base string) {
 	}
 }
 
+// stagedText keeps read_file from treating a transcript containing raw tool
+// output as binary. Use the same text for the file, read plan and byte counts.
+func stagedText(text string) string {
+	text = strings.ToValidUTF8(text, "�")
+	var b strings.Builder
+	start := 0
+	for i, r := range text {
+		if r == '\t' || r == '\n' || r == '\r' || (r >= ' ' && r != 0x7f) {
+			continue
+		}
+		b.WriteString(text[start:i])
+		fmt.Fprintf(&b, `\u%04x`, r)
+		start = i + 1
+	}
+	if start == 0 {
+		return text
+	}
+	b.WriteString(text[start:])
+	return b.String()
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {

@@ -1880,7 +1880,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 		}
 		// Reuse the rendered message body and its held attachments instead of
 		// downloading or staging them again to change the preamble.
-		staged := withStagedPreamble(prompt)
+		staged := stagedText(withStagedPreamble(prompt))
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
 			releaseMediaRefs(mediaRefs)

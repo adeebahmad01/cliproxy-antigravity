@@ -4,6 +4,10 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Escape binary control characters in staged ACP and print prompts so `read_file` can read transcripts containing raw tool output.
+
 ## [0.18.0] - 2026-12-28
 
 ### Added
