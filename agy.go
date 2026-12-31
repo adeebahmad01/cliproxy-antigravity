@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -57,6 +58,8 @@ type agyResult struct {
 	DeniedActions     []agyDeniedAction `json:"denied_actions"`
 	cacheMetricsUsage *acpCacheMetricsUsage
 	completion        acpCompletion
+	// nativeActivity records tool work observed anywhere in a recovery chain.
+	nativeActivity bool
 	// confirmedReference marks an explicit YES that confirms the exact original
 	// reference batch after a drifted confirmation reply.
 	confirmedReference bool
@@ -138,7 +141,7 @@ func (r *processRegistry) killAll() {
 	}
 }
 
-const catalogTTL = time.Minute
+const catalogTTL = 15 * time.Minute
 
 var catalogRetryAfter = 10 * time.Second
 
@@ -1449,6 +1452,45 @@ func agyCapacityBanner(body string) bool {
 // agyQuotaReset extracts the reset delay from a quota banner. It understands
 // the relative form ("Resets in 98h43m51s.") and the absolute form agy uses
 // for the weekly model limit ("resets at 2026-12-08T14:15:22Z (in 93h25m0s)").
+// quotaCooldownCapSeconds bounds credential-wide cooldowns derived from
+// group-scoped quota resets. CLIProxyAPI applies RetryAfterSeconds to the
+// whole credential, so a weekly reset (100+ hours) would lock every model of
+// that account; the quota group is re-checked per request instead.
+const quotaCooldownCapSeconds = 300
+
+func cappedQuotaRetryAfter(reset time.Duration) int {
+	if reset <= 0 {
+		return 0
+	}
+	secs := int(math.Ceil(reset.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	if secs > quotaCooldownCapSeconds {
+		secs = quotaCooldownCapSeconds
+	}
+	return secs
+}
+
+// agyAuthRequired narrows the unauthenticated text heuristic to explicit
+// sign-in wording. A message that merely mentions a credential (for example a
+// timeout while refreshing one) stays transient.
+func agyAuthRequired(lower string) bool {
+	if strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out") || strings.Contains(lower, "deadline") || strings.Contains(lower, "telemetry") {
+		return false
+	}
+	for _, marker := range []string{
+		"please sign in", "sign in to", "sign in again", "not signed in", "not logged in",
+		"login required", "unauthenticated", "authentication required", "authentication failed",
+		"invalid credential", "invalid credentials", "credential expired", "credentials expired",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func agyQuotaReset(msg string) time.Duration {
 	const atMarker = "resets at "
 	if idx := agyIndexFoldASCII(msg, atMarker); idx >= 0 {
@@ -1740,24 +1782,30 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 			if structured.Retryable || agyTransientUnavailable(detail) {
 				return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 			}
-			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
+			// Still retryable so the host fails over to another credential,
+			// without the long cooldown reserved for recognized capacity.
+			return pRetryableError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
 			// Structured quota errors still carry the reset wording; attach it as
 			// the cooldown so the host rests this credential until the quota renews
 			// instead of retrying a dead account on every request.
 			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
 			if reset := agyQuotaReset(detail); reset > 0 {
-				return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+				return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, cappedQuotaRetryAfter(reset))
 			}
-			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
+			// No parsable reset: assume a short cooldown and stay retryable so
+			// the host rotates away from the exhausted credential right away.
+			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, 60)
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
-			return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+			// Credential-scoped: retryable so the host rotates to another
+			// account before reporting the failure to the client.
+			return pRetryableError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 		case structured.Status == "PERMISSION_DENIED" || structured.ErrorCode == http.StatusForbidden:
-			return pError("agy_permission_denied", nonEmpty(msg, "Antigravity denied the request"), http.StatusForbidden)
+			return pRetryableError("agy_permission_denied", nonEmpty(msg, "Antigravity denied the request"), http.StatusForbidden)
 		case structured.Status == "DEADLINE_EXCEEDED" || structured.Reason == "print_timeout":
-			return &pluginError{Code: "agy_timeout", Message: nonEmpty(msg, "Antigravity CLI print timeout reached"), HTTPStatus: http.StatusGatewayTimeout, Retryable: structured.Retryable}
+			return pRetryableError("agy_timeout", nonEmpty(msg, "Antigravity CLI print timeout reached"), http.StatusGatewayTimeout)
 		case structured.ErrorCode >= 500 && structured.ErrorCode <= 599:
-			return &pluginError{Code: "agy_upstream_error", Message: nonEmpty(msg, "Antigravity upstream error"), HTTPStatus: http.StatusBadGateway, Retryable: structured.Retryable}
+			return pRetryableError("agy_upstream_error", nonEmpty(msg, "Antigravity upstream error"), http.StatusBadGateway)
 		}
 	}
 
@@ -1772,22 +1820,25 @@ func classifyAgyFailure(err error, structured agyStructuredError, hasStructured 
 		// An exhausted individual quota can report days until reset; cool the
 		// credential until then so every request does not retry a dead account.
 		if reset := agyQuotaReset(msg); reset > 0 {
-			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, cappedQuotaRetryAfter(reset))
 		}
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pError(errorCodeRequestScoped, nonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
 	case strings.Contains(lower, "invalid model selection"), strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "unknown") || strings.Contains(lower, "not recognized")):
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
-	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
-		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case agyAuthRequired(lower):
+		return pRetryableError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
 	case agyTransientUnavailable(msg):
 		// Check capacity after the more specific quota, request, and credential
 		// classes so an unrelated error that merely quotes capacity wording does
 		// not get misclassified as a retryable 503.
 		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	default:
-		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
+		// Unknown failures (unstructured crashes, ACP RPC errors) are treated
+		// as transient so the host can rotate credentials; only classified
+		// classes above stay non-retryable.
+		return pRetryableError("agy_execution_error", nonEmpty(msg, "Antigravity CLI execution failed"), http.StatusBadGateway)
 	}
 }
 

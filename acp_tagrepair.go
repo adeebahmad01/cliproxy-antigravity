@@ -69,9 +69,14 @@ func repairParameterTags(response string, tools []json.RawMessage) (string, int)
 		b.WriteString(invoke[0])
 		rest = rest[len(invoke[0]):]
 		for space(); !strings.HasPrefix(rest, "</invoke>"); space() {
-			if open := parameterPattern.FindString(rest); open != "" {
+			if m := parameterPattern.FindStringSubmatch(rest); m != nil {
+				open := m[0]
+				canonKey := m[1]
+				if canonKey == "" {
+					canonKey = m[2]
+				}
 				value, after, closed := strings.Cut(rest[len(open):], "</parameter>")
-				if !closed {
+				if !closed || hasMismatchedParameterClose(value, canonKey, declared, parameterSchemaKinds(declared[canonKey])) {
 					return "", 0
 				}
 				b.WriteString(open + value + "</parameter>")
@@ -110,6 +115,9 @@ func repairParameterTags(response string, tools []json.RawMessage) (string, int)
 				if strings.Contains(value, marker) {
 					return "", 0
 				}
+			}
+			if hasMismatchedParameterClose(value, key, declared, parameterSchemaKinds(declared[key])) {
+				return "", 0
 			}
 			b.WriteString(`<parameter name="` + key + `">` + value + "</parameter>")
 			rest = after[end+closeLen:]

@@ -51,6 +51,7 @@ type pluginConfig struct {
 	// ACPMaxWorkers caps resident processes; zero leaves the pool uncapped.
 	ACPMaxWorkers               int
 	ToolCallRepairAttempts      int
+	ToolCallRepairMaxExtended   int
 	EmptyResponseRepairAttempts int
 	ConvDebugFile               string
 	ACPCacheMetricsFile         string
@@ -78,6 +79,7 @@ func defaultConfig() pluginConfig {
 	return pluginConfig{
 		BinaryPath:                  "agy",
 		ToolCallRepairAttempts:      2,
+		ToolCallRepairMaxExtended:   1,
 		EmptyResponseRepairAttempts: 1,
 		PrintTimeout:                "30m",
 		LimitsTracking:              true,
@@ -162,10 +164,10 @@ func withAccount(cfg pluginConfig, authMetadata map[string]any) (pluginConfig, e
 	}
 	home, err := validateWorkdir(raw)
 	if err != nil {
-		return cfg, pError("agy_account_home_invalid", "invalid agy account home "+strconv.Quote(raw)+": "+err.Error(), http.StatusServiceUnavailable)
+		return cfg, pRetryableError("agy_account_home_invalid", "invalid agy account home "+strconv.Quote(raw)+": "+err.Error(), http.StatusServiceUnavailable)
 	}
 	if stat, err := os.Stat(home); err != nil || !stat.IsDir() {
-		return cfg, pError("agy_account_home_missing", "agy account home does not exist: "+home, http.StatusServiceUnavailable)
+		return cfg, pRetryableError("agy_account_home_missing", "agy account home does not exist: "+home, http.StatusServiceUnavailable)
 	}
 	cfg.AccountHome = home
 	return cfg, nil
@@ -544,6 +546,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 			} else {
 				cfg.ToolCallRepairAttempts = parsed
 			}
+		case "tool_call_repair_max_extended":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 || parsed > 10 {
+				return pluginConfig{}, fmt.Errorf("line %d: tool_call_repair_max_extended must be an integer from 0 to 10", lineNo+1)
+			}
+			cfg.ToolCallRepairMaxExtended = parsed
 		case "acp_max_workers":
 			parsed, err := strconv.Atoi(value)
 			if err != nil || parsed < 0 {

@@ -141,11 +141,29 @@ func malformedBatchNeedsReplan(frame string) bool {
 	return isReplanCandidate(frame) && strings.Count(frame, "<invoke ") > 8
 }
 
+var replanReadOnlyTools = map[string]bool{
+	"read_file":      true,
+	"search_files":   true,
+	"web_search":     true,
+	"websearch":      true,
+	"web_extract":    true,
+	"skills_list":    true,
+	"skill_view":     true,
+	"find_path":      true,
+	"grep":           true,
+	"list_directory": true,
+	"diagnostics":    true,
+	"read":           true,
+	"glob":           true,
+	"ls":             true,
+	"web_fetch":      true,
+	"webfetch":       true,
+}
+
 func replanTools(tools []json.RawMessage) []string {
 	var allowed []string
 	for _, name := range toolNamesFromSpecs(tools) {
-		switch name {
-		case "read_file", "search_files", "web_search", "web_extract", "skills_list", "skill_view", "find_path", "grep", "list_directory", "diagnostics":
+		if replanReadOnlyTools[lastToolNameSegment(name)] {
 			allowed = append(allowed, name)
 		}
 	}
@@ -157,7 +175,16 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 	ctx = opts.recovery.begin(ctx)
 	base := instruction + strings.Join(allowed, ", ")
 	note := base
+	lastFailure := ""
+	stalled := false
+	baseline, _ := parseToolCalls(strings.TrimSpace(result.Response), plan.tools)
 	for attempt := 1; ; attempt++ {
+		if stalled && attempt > cfg.ToolCallRepairAttempts && cfg.ToolCallRepairMaxExtended == 0 {
+			break
+		}
+		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 && attempt > cfg.ToolCallRepairAttempts+maxExt {
+			break
+		}
 		if round := attempt - cfg.ToolCallRepairAttempts; round > 0 {
 			if err := opts.recovery.waitForRepair(round); err != nil {
 				if err == errACPClientGone {
@@ -170,10 +197,11 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 		if ctx.Err() != nil {
 			break
 		}
-		next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, result)
 		next.Usage.addTurn(result.Usage)
 		if err != nil {
-			return next, session, err
+			return next, session, acpRepairReplayError(err, retryable)
 		}
 		result, conv = next, session
 		if !next.completion.canContinue() {
@@ -183,12 +211,13 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 		calls := checkedInvokeBatch(frame, plan.tools, false)
 		retry := false
 		hint := "Return only the XML wrapper, without progress text or Markdown fences. Check every name and closing tag."
+		signature := "wrapper"
 		if len(calls) == 0 {
 			retry = retryableInspectionFrame(frame)
 		} else {
 			// Inspect the entire batch before deciding to retry its shape. Never
 			// select a subset of a batch, or retry a prohibited or repeated action.
-			unsafe := duplicateRepairCalls(calls)
+			unsafe := duplicateRepairCallsBeyond(calls, baseline) || (attempt > cfg.ToolCallRepairAttempts && duplicateRepairCalls(calls))
 			for _, call := range calls {
 				if !slices.Contains(allowed, call.Function.Name) || alreadyRequested(plan.messages, call) {
 					unsafe = true
@@ -201,8 +230,11 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 			switch {
 			case len(calls) > 1:
 				hint = "The last batch contained multiple inspections. Choose only one and wait for its result."
+				signature = "multiple"
 			case acpSchemaRejection(calls, plan.tools) != "":
 				hint = "Include all required arguments with their declared types. Never guess missing values."
+				schemaReason, _ := acpSchemaRejectionAt(calls, plan.tools)
+				signature = "schema:" + schemaReason
 			default:
 				plan.mixedCalls = calls
 				result.Response = prefix
@@ -214,6 +246,15 @@ func replanMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, plan
 		if !opts.recovery.permitCorrection(next, "", retry, attempt+1, cfg.ToolCallRepairAttempts, false) {
 			break
 		}
+		if signature == lastFailure {
+			if !stalled && attempt >= cfg.ToolCallRepairAttempts {
+				log.Printf("cliproxy-antigravity: ACP inspection replan stalled reason=%s", signature)
+			}
+			stalled = true
+		} else {
+			stalled = false
+		}
+		lastFailure = signature
 		note = base + ". " + hint
 	}
 	releaseRejected(opts, conv)

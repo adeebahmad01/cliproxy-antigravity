@@ -3,12 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"strings"
 	"time"
 )
+
+func carryACPNativeActivity(next, previous agyResult) agyResult {
+	next.nativeActivity = next.nativeActivity || next.completion.nativeActivity() || previous.nativeActivity || previous.completion.nativeActivity()
+	return next
+}
 
 // The receiver is the newest turn. A missing usage report must not
 // destroy the last known context or turn cumulative counts into context.
@@ -48,11 +54,12 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 			}
 			return result, nil, classifyAgyError(err, "")
 		}
-		next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, result)
 		next.Usage.addTurn(result.Usage)
 		log.Printf("cliproxy-antigravity: ACP empty response continuation attempt=%d failed=%t empty=%t", attempt, err != nil, strings.TrimSpace(next.Response) == "")
 		if err != nil {
-			return next, session, err
+			return next, session, acpRepairReplayError(err, retryable)
 		}
 		result, conv = next, session
 	}
@@ -64,10 +71,11 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, result agyResult, conv *acpConv, prefix string) (agyResult, *acpConv, error) {
 	const note = `No tool was executed from the malformed batch. This was a formatting failure, not a permission denial. Preserve all actual permissions and restrictions. This is a non-interactive handoff. Return only JSON: {"status":"blocked","findings":["verified fact","work remaining"]}. Use status "complete" only if the original assignment is already complete from existing evidence. Write one declarative finding per item in the original language, keeping quoted examples intact. Do not address the user, ask questions, seek permission, execute actions, include tool markup or claim unperformed work. If there are no verified findings, use an empty array and status "blocked".`
 	ctx = opts.recovery.begin(ctx)
-	next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+	next, session, err, retryable := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
+	next = carryACPNativeActivity(next, result)
 	next.Usage.addTurn(result.Usage)
 	if err != nil {
-		return next, session, err
+		return next, session, acpRepairReplayError(err, retryable)
 	}
 	answer := strings.TrimSpace(next.Response)
 	if !next.completion.canContinue() || strings.TrimSpace(prefix) == answer || !isContinuationAnswer(answer) {
@@ -86,6 +94,41 @@ func continueRejectedACP(ctx context.Context, cfg pluginConfig, opts agyOptions,
 	opts.recovery.continued = true
 	log.Printf("cliproxy-antigravity: ACP text-only continuation blocked=%t", strings.HasPrefix(strings.ToLower(answer), "blocked:"))
 	return next, session, nil
+}
+
+// acpRepairReplayFailure retains the original repair-turn error while marking it
+// eligible for a pre-output full replay. It keeps a single Unwrap so callers can
+// remove the marker without losing the underlying error or its retry metadata.
+type acpRepairReplayFailure struct{ err error }
+
+func (e *acpRepairReplayFailure) Error() string {
+	return errACPRepairReplay.Error() + ": " + e.err.Error()
+}
+
+func (e *acpRepairReplayFailure) Unwrap() error { return e.err }
+
+func (e *acpRepairReplayFailure) Is(target error) bool {
+	return target == errACPRepairReplay || errors.Is(e.err, target)
+}
+
+// acpRepairReplayError wraps a retryable runACPOnce failure from a repair,
+// continuation or replan turn so runACP can replay the full transcript before
+// any answer text was sent, instead of surfacing the raw upstream error.
+func acpRepairReplayError(err error, retryable bool) error {
+	if err == nil || !retryable {
+		return err
+	}
+	return &acpRepairReplayFailure{err: err}
+}
+
+// stripACPRepairReplay removes the pre-output replay marker while preserving the
+// original failure and its retry metadata.
+func stripACPRepairReplay(err error) error {
+	var replay *acpRepairReplayFailure
+	if errors.As(err, &replay) {
+		return replay.err
+	}
+	return err
 }
 
 // releaseRejected hands an idle session whose turn ended in a rejected tool
@@ -211,11 +254,18 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	tools := plan.tools
 	var reason string
 	var position int
-	calls, valid, rejected := decodeToolFrame(result.Response, tools, &reason, &position)
+	var calls []openAIToolCall
+	var valid bool
+	var rejected error
+	originalCalls := expected
 	schemaRejected := false
 	if expected != nil {
 		reason, rejected = "confirmation", invalidToolCallError()
-	} else if valid && opts.recovery != nil {
+	} else {
+		calls, valid, rejected = decodeToolFrame(result.Response, tools, &reason, &position)
+		originalCalls = calls
+	}
+	if expected == nil && valid {
 		if schemaReason, pos := acpSchemaRejectionAt(calls, tools); schemaReason != "" {
 			reason, position = schemaReason, pos
 			rejected = invalidToolCallError()
@@ -237,24 +287,30 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		return agyResult{ConversationID: result.ConversationID, Usage: result.Usage}, nil, rejected
 	}
 	localRepair := result.completion.canContinue()
-	if localRepair && cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
+	if localRepair && ctx.Err() == nil {
 		start := time.Now()
-		if fixed, count := repairJSXReply(result.Response, tools); count > 0 {
-			fixedCalls, _ := parseToolCalls(fixed, tools)
-			if opts.recovery == nil || acpSchemaRejection(fixedCalls, tools) == "" {
-				result.Response = fixed
-				log.Printf("cliproxy-antigravity: local JSX repair parameters=%d elapsed_us=%d", count, time.Since(start).Microseconds())
-				return result, conv, nil
+		fixed, paramFixes, jsxFixes := result.Response, 0, 0
+		if cfg.ACPRepairParameterTags && expected == nil {
+			if repaired, count := repairParameterTags(result.Response, tools); count > 0 {
+				fixed, paramFixes = repaired, count
 			}
 		}
-	}
-	if localRepair && cfg.ACPRepairParameterTags && expected == nil && ctx.Err() == nil {
-		start := time.Now()
-		if fixed, count := repairParameterTags(result.Response, tools); count > 0 {
+		tryJSX := cfg.ACPRepairJSXSpaces && (paramFixes > 0 || reason == "invalid_parameter_value") && !parseSucceeds(fixed, tools)
+		if tryJSX {
+			if repaired, count := repairJSXReply(fixed, tools); count > 0 {
+				fixed, jsxFixes = repaired, count
+			}
+		}
+		if paramFixes > 0 || jsxFixes > 0 {
 			fixedCalls, ok := parseToolCalls(fixed, tools)
-			if ok && len(fixedCalls) == strings.Count(fixed, "<invoke ") && (opts.recovery == nil || acpSchemaRejection(fixedCalls, tools) == "") {
+			if ok && len(fixedCalls) == countOutsideParameterValues(fixed, "<invoke ") && acpSchemaRejection(fixedCalls, tools) == "" {
 				result.Response = fixed
-				log.Printf("cliproxy-antigravity: local parameter tag repair fixes=%d reason=%s elapsed_us=%d", count, reason, time.Since(start).Microseconds())
+				if paramFixes > 0 {
+					log.Printf("cliproxy-antigravity: local parameter tag repair fixes=%d reason=%s elapsed_us=%d", paramFixes, reason, time.Since(start).Microseconds())
+				}
+				if jsxFixes > 0 {
+					log.Printf("cliproxy-antigravity: local JSX repair parameters=%d elapsed_us=%d", jsxFixes, time.Since(start).Microseconds())
+				}
 				return result, conv, nil
 			}
 		}
@@ -296,7 +352,13 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 	for {
 		attempt := attempts + 1
+		if maxExt := cfg.ToolCallRepairMaxExtended; maxExt > 0 && attempt > immediate+maxExt {
+			break
+		}
 		if !opts.recovery.permitCorrection(previous, reason, retryable, attempt, immediate, opts.WebSearch) {
+			break
+		}
+		if stalled && attempts >= immediate && (cfg.ToolCallRepairMaxExtended == 0 || expected != nil) {
 			break
 		}
 		// After the immediate repair budget, discard a still-invalid batch and ask
@@ -367,7 +429,8 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		attempts = attempt
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
-		next, session, err, _ := runACPOnce(ctx, cfg, opts, blocks, func(acpUpdate) error { return nil }, nil, conv)
+		next, session, err, runRetryable := runACPOnce(ctx, cfg, opts, blocks, func(acpUpdate) error { return nil }, nil, conv)
+		next = carryACPNativeActivity(next, previous)
 		if cfg.ACPCacheMetricsFile != "" {
 			log.Printf("cliproxy-antigravity: ACP model repair attempt=%d elapsed_ms=%d failed=%t prompt_tokens=%d cached_tokens=%d output_tokens=%d", attempt, time.Since(start).Milliseconds(), err != nil, next.Usage.InputTokens, next.Usage.CacheReadTokens, next.Usage.OutputTokens)
 		}
@@ -375,7 +438,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			if opts.recovery != nil {
 				next.Usage.addTurn(usage)
 			}
-			return next, session, err
+			return next, session, acpRepairReplayError(err, runRetryable)
 		}
 		conv = session
 		next.Usage.addTurn(usage)
@@ -386,7 +449,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 				break
 			}
 			if strings.EqualFold(strings.TrimSpace(next.Response), "YES") {
-				if duplicateRepairCalls(expected) || acpSchemaRejection(expected, tools) != "" {
+				if acpSchemaRejection(expected, tools) != "" {
 					break
 				}
 				next.confirmedReference = true
@@ -411,6 +474,15 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			position = 0
 		}
 		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
+			if echoed := normalizeSelfCorrectedBatchFromTrailingFrame(next.Response, tools); len(echoed) > 0 {
+				if sameMixedBatch(expected, echoed) {
+					log.Printf("cliproxy-antigravity: confirmation reproduced normalized trailing batch calls=%d", len(echoed))
+					next.confirmedReference = true
+					return next, conv, nil
+				}
+			}
+		}
+		if !valid && expected != nil && next.completion.canContinue() && opts.recovery != nil && cfg.ACPRepairParameterTags && !opts.WebSearch {
 			if fixed, echoed := normalizedMixedTags(next.Response, tools); len(echoed) > 0 {
 				if !sameMixedBatch(expected, echoed) {
 					break
@@ -430,7 +502,7 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		if err != nil {
 			markFailure(reason, position, false)
 		}
-		if valid && opts.recovery != nil {
+		if valid {
 			if schemaReason, pos := acpSchemaRejectionAt(calls, tools); schemaReason != "" {
 				reason, position = schemaReason, pos
 				markFailure(reason, position, true)
@@ -453,7 +525,12 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 					continue
 				}
 			}
-			if opts.recovery != nil && (!next.completion.canContinue() || duplicateRepairCalls(calls)) {
+			if opts.recovery != nil && !next.completion.canContinue() {
+				log.Print("cliproxy-antigravity: rejected ambiguous extended tool correction")
+				break
+			}
+			if opts.recovery != nil && expected == nil &&
+				(duplicateRepairCallsBeyond(calls, originalCalls) || (attempt > immediate && duplicateRepairCalls(calls))) {
 				log.Print("cliproxy-antigravity: rejected ambiguous extended tool correction")
 				break
 			}
@@ -469,17 +546,62 @@ func recoverACPBatch(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	return agyResult{ConversationID: result.ConversationID, Usage: usage}, nil, rejected
 }
 
+// countOutsideParameterValues counts marker occurrences that are structural
+// rather than argument content. Literal protocol text inside a parameter value
+// (for example editing documentation about this protocol) is skipped.
+func countOutsideParameterValues(frame, marker string) int {
+	count := 0
+	for frame != "" {
+		open := parameterOpenIndex(frame)
+		if open < 0 {
+			return count + strings.Count(frame, marker)
+		}
+		count += strings.Count(frame[:open], marker)
+		body := frame[open:]
+		closeAt := strings.Index(body, "</parameter>")
+		if closeAt < 0 {
+			return count
+		}
+		frame = body[closeAt+len("</parameter>"):]
+	}
+	return count
+}
+
+func parseSucceeds(response string, tools []json.RawMessage) bool {
+	calls, ok := parseToolCalls(response, tools)
+	return ok && len(calls) > 0
+}
+
 // Fresh call IDs cannot distinguish an accidental repeated action. Reject
 // the entire extended correction rather than silently dropping one call.
 func duplicateRepairCalls(calls []openAIToolCall) bool {
-	seen := make(map[openAIFunctionCallDesc]bool, len(calls))
+	for _, count := range callMultiplicity(calls) {
+		if count > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// callMultiplicity counts identical canonical calls in a batch.
+func callMultiplicity(calls []openAIToolCall) map[openAIFunctionCallDesc]int {
+	counts := make(map[openAIFunctionCallDesc]int, len(calls))
 	for _, call := range calls {
 		key := call.Function
 		key.Arguments = canonJSON(json.RawMessage(key.Arguments))
-		if seen[key] {
+		counts[key]++
+	}
+	return counts
+}
+
+// duplicateRepairCallsBeyond rejects only duplicates whose multiplicity grew
+// beyond the original rejected batch. A nil baseline keeps the strict policy.
+func duplicateRepairCallsBeyond(calls, baseline []openAIToolCall) bool {
+	base := callMultiplicity(baseline)
+	for key, count := range callMultiplicity(calls) {
+		if count > 1 && count > base[key] {
 			return true
 		}
-		seen[key] = true
 	}
 	return false
 }

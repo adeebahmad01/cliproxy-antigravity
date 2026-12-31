@@ -226,6 +226,9 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 		return result, conv, nil
 	}
 	prefix, block := result.Response[:i], strings.TrimSpace(result.Response[i:])
+	if normalized, ok := normalizeBridgeToolFrame(block); ok {
+		block = normalized
+	}
 	reject := func(session *acpConv) (agyResult, *acpConv, error) {
 		releaseRejected(opts, session)
 		return agyResult{Usage: result.Usage}, nil, invalidToolCallError()
@@ -280,9 +283,6 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 			}
 		}
 	}
-	if reason == "" && duplicateRepairCalls(calls) {
-		return reject(conv)
-	}
 	if reason == "" {
 		reason = acpSchemaRejection(calls, plan.tools)
 	}
@@ -320,7 +320,11 @@ func confirmMixedACP(ctx context.Context, cfg pluginConfig, opts agyOptions, pla
 	}
 
 	result.Usage = next.Usage
-	confirmed := confirmedInvokeBatch(strings.TrimSpace(next.Response), plan.tools, calls)
+	confirmation := strings.TrimSpace(next.Response)
+	if normalized, ok := normalizeBridgeToolFrame(confirmation); ok {
+		confirmation = normalized
+	}
+	confirmed := confirmedInvokeBatch(confirmation, plan.tools, calls)
 	if next.confirmedReference {
 		confirmed = calls
 	}
@@ -339,7 +343,7 @@ var referenceParameter = regexp.MustCompile(`^<(?:parameter\s+name\s*=\s*([a-zA-
 
 func normalizedMixedTags(frame string, tools []json.RawMessage) (string, []openAIToolCall) {
 	// Never collapse multiple batches or accept a missing wrapper here.
-	if strings.Count(frame, "<function_calls>") != 1 || strings.Count(frame, "</function_calls>") != 1 {
+	if countOutsideParameterValues(frame, "<function_calls>") != 1 || countOutsideParameterValues(frame, "</function_calls>") != 1 {
 		return "", nil
 	}
 	fixed, n := repairParameterTags(frame, tools)
@@ -347,7 +351,7 @@ func normalizedMixedTags(frame string, tools []json.RawMessage) (string, []openA
 		return "", nil
 	}
 	calls := checkedInvokeBatch(fixed, tools, false)
-	if len(calls) == 0 || len(calls) != strings.Count(frame, "<invoke ") {
+	if len(calls) == 0 || len(calls) != countOutsideParameterValues(frame, "<invoke ") {
 		return "", nil
 	}
 	return fixed, calls
@@ -437,7 +441,7 @@ func checkedBatch(frame string, tools []json.RawMessage, reference, boundary boo
 				break
 			}
 			value, rest, closed := strings.Cut(body[len(tag):], "</parameter>")
-			if !closed {
+			if !closed || hasMismatchedParameterClose(value, key, propertiesByTool[toolName], parameterSchemaKinds(propertiesByTool[toolName][key])) {
 				return nil
 			}
 			if strings.Contains(value, "<parameter") {
@@ -527,6 +531,18 @@ func selfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall 
 // same-session confirmation.
 func normalizedSelfCorrectedBatch(block string, tools []json.RawMessage) []openAIToolCall {
 	return selfCorrectedBatchMode(block, tools, true)
+}
+
+// normalizeSelfCorrectedBatchFromTrailingFrame recovers a complete trailing
+// wrapper after Gemini's prose includes an earlier malformed draft. It is
+// deliberately narrow: the suffix must be the final complete frame, and the
+// normalized calls must validate against the declared schema.
+func normalizeSelfCorrectedBatchFromTrailingFrame(block string, tools []json.RawMessage) []openAIToolCall {
+	trimmed := strings.TrimSpace(block)
+	if normalized, ok := normalizeBridgeToolFrame(trimmed); ok {
+		trimmed = normalized
+	}
+	return selfCorrectedBatchMode(trimmed, tools, true)
 }
 
 func selfCorrectedBatchMode(block string, tools []json.RawMessage, repairTags bool) []openAIToolCall {

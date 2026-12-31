@@ -287,24 +287,26 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	canRepair     func() bool      // Streaming only: false after answer text is sent.
-	mixedCalls    []openAIToolCall // Confirmed separately from the streamed prose.
-	full          []acpPromptBlock
-	hasFull       bool
-	follow        []acpPromptBlock
-	reuse         *acpConv
-	scope         string
-	tools         []json.RawMessage
-	messages      []chatMessage
-	chatReq       chatCompletionRequest
-	opts          agyOptions
-	cfg           pluginConfig
-	debug         string
-	cacheMetric   string
-	followupSaved int
-	replay        replayDiagnostic
-	fingerprint   transcriptFingerprint
-	mediaRefs     []string
+	canRepair       func() bool      // Streaming only: false after answer text is sent.
+	outputCommitted func() bool      // Streaming only: true once any chunk was sent to the client.
+	resetOutput     func() bool      // Streaming only: drops uncommitted buffered output before replay.
+	mixedCalls      []openAIToolCall // Confirmed separately from the streamed prose.
+	full            []acpPromptBlock
+	hasFull         bool
+	follow          []acpPromptBlock
+	reuse           *acpConv
+	scope           string
+	tools           []json.RawMessage
+	messages        []chatMessage
+	chatReq         chatCompletionRequest
+	opts            agyOptions
+	cfg             pluginConfig
+	debug           string
+	cacheMetric     string
+	followupSaved   int
+	replay          replayDiagnostic
+	fingerprint     transcriptFingerprint
+	mediaRefs       []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
 	staged       []string
 	stagedBytes  int

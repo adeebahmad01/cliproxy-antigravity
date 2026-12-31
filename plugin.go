@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.18.0"
+var pluginVersion = "0.18.6"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -641,6 +641,7 @@ func pluginRegistration() registration {
 				{Name: "acp_defer_stream_start", Type: "boolean", Default: defaults.ACPDeferStreamStart, Description: "Hold initial ACP thoughts (up to 64 KiB) and keepalives until answer text or a validated tool call so the host can retry early errors. May increase time to first byte and cause idle timeouts."},
 				{Name: "empty_response_repair_attempts", Type: "integer", Default: defaults.EmptyResponseRepairAttempts, Description: "Extra same-session ACP turns for eligible empty replies (0–5; 0 disables recovery)."},
 				{Name: "tool_call_repair_attempts", Type: "integer", Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for malformed tool calls (0–5; 0 disables repair)."},
+				{Name: "tool_call_repair_max_extended", Type: "integer", Default: defaults.ToolCallRepairMaxExtended, Description: "Cap extended ACP tool-call repair rounds beyond tool_call_repair_attempts (0–10; default 1; explicit 0 stops an unchanged failure after the immediate budget, while a positive value permits that many bounded extended rounds)."},
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
 				{Name: "acp_repair_jsx_spaces", Type: "boolean", Default: false, Description: "Try a local JSON escape correction for literal JSX spaces before model-assisted repair."},

@@ -387,7 +387,7 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 		msg := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(b.Window, b.ID), group.Name)
 		reset, _ := b.resetAt()
 		msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
-		retryAfter := int(math.Ceil(reset.Sub(now).Seconds()))
+		retryAfter := cappedQuotaRetryAfter(reset.Sub(now))
 		err := &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
 		return err
 	}

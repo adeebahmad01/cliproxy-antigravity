@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -312,8 +311,16 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	}
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err == nil {
-		toolCalls, isToolCall, toolErr := decodeToolReply(result.Response, declaredTools(req.Payload))
+		declared := declaredTools(req.Payload)
+		toolCalls, isToolCall, toolErr := decodeToolReply(result.Response, declared)
 		if toolErr == nil {
+			if !isToolCall && len(declared) > 0 {
+				if boundary := acpToolBoundary(result.Response); boundary == ambiguousACPBoundary || (boundary >= 0 && bridgeToolProtocolCandidate(result.Response[:boundary], result.Response[boundary:], declared)) {
+					releaseRejected(opts, conv)
+					plan.parkFailed(parked, "")
+					return agyResult{ConversationID: result.ConversationID, Usage: result.Usage}, 0, unsafeToolFrameError()
+				}
+			}
 			if parked != nil {
 				closeConvs([]*acpConv{parked})
 			}
@@ -321,6 +328,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 			return result, plan.stagedBytes, nil
 		}
 		releaseRejected(opts, conv)
+		result = agyResult{ConversationID: result.ConversationID, Usage: result.Usage}
 		err = toolErr
 	} else {
 		result = agyResult{ConversationID: result.ConversationID}
@@ -447,6 +455,15 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
 	var reasoningGuard acpReasoningGuard
+	resetBuffers := func() {
+		streamed.Reset()
+		thoughts.Reset()
+		reasoningGuard = acpReasoningGuard{}
+		graceElapsed = false
+		isToolCallStream = false
+		toolDecisionPending = opts.HasTools
+		emittedLen = 0
+	}
 	var processUpdate func(acpUpdate, bool) error
 	processUpdate = func(u acpUpdate, guarded bool) error {
 		if opts.HasTools && guarded && u.Kind == "agent_thought_chunk" {
@@ -549,16 +566,19 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			if out.hasSent() || emittedLen != 0 || !deferred {
 				return false
 			}
-			streamed.Reset()
-			thoughts.Reset()
-			reasoningGuard = acpReasoningGuard{}
-			graceElapsed = false
-			isToolCallStream = false
-			toolDecisionPending = opts.HasTools
+			resetBuffers()
 			return true
 		}
 	}
 	plan.canRepair = func() bool { return emittedLen == 0 }
+	plan.outputCommitted = out.hasSent
+	plan.resetOutput = func() bool {
+		if out.hasSent() || emittedLen != 0 {
+			return false
+		}
+		resetBuffers()
+		return true
+	}
 	// A rejected batch's idle session waits here until the outcome is known.
 	var parked *acpConv
 	opts.parkConv = func(c *acpConv) bool {
@@ -634,13 +654,22 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		fullResponse = result.Response
 	}
 	isToolCall := len(toolCalls) > 0
+	declared := declaredTools(req.Payload)
 	if opts.HasTools && emittedLen == 0 && !isToolCall {
 		var toolErr error
-		toolCalls, isToolCall, toolErr = decodeToolReply(fullResponse, declaredTools(req.Payload))
+		toolCalls, isToolCall, toolErr = decodeToolReply(fullResponse, declared)
 		if toolErr != nil {
 			releaseRejected(opts, conv)
 			parkFailed()
 			closeFailure(toolErr)
+			return
+		}
+	}
+	if opts.HasTools && !isToolCall {
+		if boundary := acpToolBoundary(fullResponse); boundary == ambiguousACPBoundary || (boundary >= 0 && bridgeToolProtocolCandidate(fullResponse[:boundary], fullResponse[boundary:], declared)) {
+			releaseRejected(opts, conv)
+			parkFailed()
+			closeFailure(unsafeToolFrameError())
 			return
 		}
 	}
@@ -717,28 +746,26 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 	}
 	defer endACPWork()
 
+	// Discovery reuses a live pooled worker (sharing it with execution) and may
+	// start one, but it never evicts warm conversation workers.
 	c := livePooledACP(cfg)
-	switch {
-	case c != nil:
-	case cfg.AccountHome != "" || processHomeServesRequests():
+	discoveryStarted := false
+	if c == nil {
 		var err error
-		if c, err = acquireACP(cfg); err != nil {
+		if c, err = acquireACPDiscovery(cfg); err != nil {
 			return nil, nil, err
 		}
-	default:
-		temp, err := startACP(cfg, "discovery", true)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer func() {
-			untrackTempACP(temp)
-			temp.shutdown(errors.New("discovery finished"))
-		}()
-		c = temp
-		c.busy.Add(1) // temp residents are not pooled; keep the same usage contract
+		discoveryStarted = true
 	}
-	// livePooledACP and acquireACP return an already-reserved worker.
-	defer func() { c.busy.Add(-1); trimACPAfterWork() }()
+	// livePooledACP and acquireACPDiscovery return an already-reserved worker.
+	defer func() {
+		if discoveryStarted {
+			releaseACPDiscovery(c)
+			return
+		}
+		c.busy.Add(-1)
+		trimACPAfterWork()
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
 	cwd := resolveSessionWorkdir(cfg.Workdir)

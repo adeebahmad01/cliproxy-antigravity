@@ -36,6 +36,10 @@ func (c acpCompletion) canContinue() bool {
 	return c.stop == "end_turn" && !c.unsupportedRequest && c.calls == 0 && c.updates == 0 && c.permissions == 0
 }
 
+func (c acpCompletion) nativeActivity() bool {
+	return c.calls > 0 || c.updates > 0
+}
+
 // Retain only the metadata needed to distinguish a prompt handoff from
 // unrelated actions. Never rely on a display title or log paths or call IDs.
 type acpReadEvent struct {

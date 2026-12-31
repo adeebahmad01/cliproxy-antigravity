@@ -208,6 +208,64 @@ func TestACPMaxWorkersZeroKeepsUnlimited(t *testing.T) {
 // acquireACP must return the worker already reserved. A caller that has not
 // incremented busy itself cannot be protected from a concurrent acquire
 // evicting the just-returned worker.
+func TestACPDiscoveryDoesNotAccumulateIdleWorkers(t *testing.T) {
+	base, _, _, _ := setupFakeACP(t)
+	base.ACPMaxWorkers = 1
+	setConfig(base)
+
+	cfgFor := func(home string) pluginConfig {
+		cfg := base
+		cfg.AccountHome = home
+		return cfg
+	}
+	for i := 0; i < 3; i++ {
+		if _, _, err := discoverModelsACP(cfgFor(t.TempDir())); err != nil {
+			t.Fatal(err)
+		}
+		acpPool.Lock()
+		poolLen := len(acpPool.clients)
+		acpPool.Unlock()
+		if poolLen != 1 {
+			t.Fatalf("pool len after discovery %d = %d, want 1", i+1, poolLen)
+		}
+	}
+}
+
+func TestACPDiscoveryRetiresItsOwnSurplusWorker(t *testing.T) {
+	base, _, _, _ := setupFakeACP(t)
+	base.ACPMaxWorkers = 1
+	setConfig(base)
+
+	cfgFor := func(home string) pluginConfig {
+		cfg := base
+		cfg.AccountHome = home
+		return cfg
+	}
+	conversationCfg := cfgFor(t.TempDir())
+	conversation, err := acquireACP(conversationCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conversation.lastUsed.Store(time.Now().Add(-time.Minute).UnixNano())
+	defer releaseACPReservation(conversation)
+
+	discoveryCfg := cfgFor(t.TempDir())
+	if _, _, err := discoverModelsACP(discoveryCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	acpPool.Lock()
+	_, conversationPooled := acpPool.clients[conversation.key]
+	_, discoveryPooled := acpPool.clients[acpPoolKey(discoveryCfg)]
+	acpPool.Unlock()
+	if !conversationPooled || !conversation.alive() {
+		t.Fatal("busy conversation worker was evicted")
+	}
+	if discoveryPooled {
+		t.Fatal("surplus discovery worker remained pooled")
+	}
+}
+
 func TestACPAcquireReservesWorkerUnderPoolLock(t *testing.T) {
 	base, _, _, _ := setupFakeACP(t)
 	base.ACPMaxWorkers = 1
